@@ -23,7 +23,9 @@ not from the depth image: depth cameras see clear plastic badly. Set the
 `diameter` parameter (m) to your bottle's; a 10% error there is a 10% error in
 distance. Moving the robot is up to whoever subscribes (handoff_ros --camera).
 
-Needs: pip install ultralytics (YOLO; the yolov8n.pt weights download on first run).
+Needs YOLO, installed WITHOUT upgrading NumPy (ROS Humble's cv_bridge needs NumPy 1.x):
+    pip3 install ultralytics "numpy<2" "opencv-python<4.12"
+The yolov8n.pt weights download on the first run.
 """
 import sys
 import time
