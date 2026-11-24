@@ -67,6 +67,7 @@ class RosRobot(RobotInterface):
         self.runstopped = False
         self._lock = threading.Lock()
         self.base_future = None    # result of the last base goal (translate), None = no base motion
+        self.results = []          # (goal, result future) of goals sent: the driver's verdict on each
         self.camera = None         # (seq, (x, y, z) in base_link, wall time) from /gripper_bottle/point
         self._cam_seq = 0
 
@@ -191,6 +192,7 @@ class RosRobot(RobotInterface):
                 time.sleep(0.01)
             handle = fut.result() if fut is not None else None
             if handle is not None and handle.accepted:
+                self.results.append((goal, handle.get_result_async()))
                 return handle
             if time.time() - t0 > self.GOAL_RETRY_S:
                 raise Abort(f"driver rejected the goal {goal} (is it in position mode?)")
@@ -204,7 +206,23 @@ class RosRobot(RobotInterface):
             print("halt:", e)
 
     # --- waiting ---
+    def check_results(self):
+        """Raise if the driver aborted a goal it had accepted (it then just doesn't move, so
+        without this all you'd see is a timeout). The reason is in its error_string."""
+        pending = []
+        for goal, fut in self.results:
+            if not fut.done():
+                pending.append((goal, fut))
+                continue
+            res = fut.result()
+            r = getattr(res, "result", None)
+            code = getattr(r, "error_code", 0)
+            if code != 0:
+                raise Abort(f"the driver refused the move {goal}: {getattr(r, 'error_string', '') or code}")
+        self.results = pending
+
     def motion_done(self):
+        self.check_results()
         if self.base_future is not None:
             if not self.base_future.done():
                 return False
@@ -259,6 +277,19 @@ def make_node():
     return node, Bool
 
 
+def preflight(homed, camera, n_detectors):
+    """Why the handoff can't start, or None. homed: /is_homed messages received so far."""
+    if homed and not homed[-1]:
+        # the driver accepts moves on an unhomed robot and then just doesn't make them
+        return ("the robot isn't homed (driver's /is_homed is false). Home it, then try again:\n"
+                "  ros2 service call /home_the_robot std_srvs/srv/Trigger    # MOVES the robot\n"
+                "or stop the driver and run stretch_robot_home.py")
+    if camera and n_detectors == 0:
+        return ("--camera, but nothing publishes /gripper_bottle/point: start the gripper camera "
+                "(ros2 launch stretch_core d405_basic.launch.py) and gripper_bottle_detector first")
+    return None
+
+
 def main(argv=None):
     from rclpy.utilities import remove_ros_args
     argv = remove_ros_args(sys.argv if argv is None else ["handoff_ros"] + list(argv))[1:]
@@ -286,6 +317,8 @@ def main(argv=None):
     def on_runstop(msg):
         rr.runstopped = bool(msg.data)
     node.create_subscription(Bool, "/is_runstopped", on_runstop, 1)
+    homed = []
+    node.create_subscription(Bool, "/is_homed", lambda m: homed.append(bool(m.data)), 1)
     if args.camera:
         rr.enable_camera()
     try:
@@ -298,6 +331,10 @@ def main(argv=None):
         time.sleep(0.5)   # let /is_runstopped arrive
         if rr.runstopped:
             print("run-stop is pressed: release it and try again.")
+            return 1
+        problem = preflight(homed, args.camera, node.count_publishers("/gripper_bottle/point"))
+        if problem:
+            print(problem)
             return 1
         node.switch_to_position_mode()
         if not args.yes and not confirm():

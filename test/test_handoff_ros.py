@@ -40,6 +40,7 @@ class FakeNode:
                     "joint_wrist_pitch": -0.4, "joint_wrist_roll": 0.0, "joint_gripper_finger_left": 0.0}
         self.goals, self.stopped, self.reject_left = [], 0, reject_first
         self.base_x = 0.0   # how far the base has driven (translate_mobile_base goals)
+        self.error_code, self.error_string = 0, ""   # the driver's verdict on every goal
 
     @property
     def joint_state(self):
@@ -57,8 +58,10 @@ class FakeNode:
         if accepted and "translate_mobile_base" in pose:
             v = pose["translate_mobile_base"]
             self.base_x += v[0] if isinstance(v, tuple) else v
-        handle = types.SimpleNamespace(accepted=accepted,
-                                       get_result_async=lambda: types.SimpleNamespace(done=lambda: True))
+        verdict = types.SimpleNamespace(result=types.SimpleNamespace(error_code=self.error_code,
+                                                                     error_string=self.error_string))
+        handle = types.SimpleNamespace(accepted=accepted, get_result_async=lambda: types.SimpleNamespace(
+            done=lambda: True, result=lambda: verdict))
         fut = types.SimpleNamespace(done=lambda: True, result=lambda: handle)
         return fut
 
@@ -195,3 +198,18 @@ def test_align_without_a_camera_estimate_fails_safely(clock):
     res, node, planned, arm = align_run(clock, visible=False)
     assert not res.ok and "doesn't see" in res.reason
     assert node.pos["wrist_extension"] == pytest.approx(0.0) and node.base_x == 0.0
+
+
+def test_driver_aborting_a_goal_stops_with_its_reason(clock):
+    node = FakeNode()
+    node.error_code, node.error_string = -4, "joint_lift: robot not homed"
+    rr, kin, lim = make(node)
+    with pytest.raises(handoff_real.Abort, match="not homed"):
+        handoff_real.run(rr, kin, lim, dry_run=True)
+
+
+def test_preflight():
+    assert handoff_ros.preflight([], False, 0) is None              # older driver without /is_homed: go on
+    assert handoff_ros.preflight([True], True, 1) is None
+    assert "isn't homed" in handoff_ros.preflight([False], False, 0)
+    assert "gripper_bottle_detector" in handoff_ros.preflight([True], True, 0)
