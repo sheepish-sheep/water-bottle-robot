@@ -44,7 +44,8 @@ class TableSpec:
 class PickupScene:
     bottle: BottleSpec = field(default_factory=lambda: BottleSpec(radius=0.0235, body_height=0.20, mass=0.06))
     # base look (clear | mesh[:<robocasa folder>]) plus extras, comma-separated:
-    #   markers (4 small ArUco on the bottle), tag (one larger flat ArUco card clipped on),
+    #   markers (4 small ArUco on the bottle), tag (one larger flat ArUco card clipped on, printed both
+    #   sides: edge-on from the side!), collar (4 tag cards forming a square sleeve: a marker faces every way),
     #   coaster (a big ArUco the bottle stands on: the "fixed spot"), sleeve (green band)
     look: str = "clear,markers"
     bottle_xy: Tuple[float, float] = (1.0, 0.0)   # where it stands (world), if not held by the person
@@ -53,6 +54,7 @@ class PickupScene:
     marker_id: int = 10
     marker_size: float = 0.03    # m, black square side (markers on the bottle)
     tag_size: float = 0.05       # m, the clip-on tag's marker
+    collar_size: float = 0.04    # m, the collar's markers
     coaster_size: float = 0.12   # m, the coaster's marker
     coaster_id: int = 20
     coaster_offset: float = 0.12  # m from the marker's center to the bottle spot, along the marker's +y
@@ -71,6 +73,17 @@ def marker_png(marker_id=10, px=200, border=0.25):
     img = cv2.cvtColor(img, cv2.COLOR_GRAY2RGB)
     ok, buf = cv2.imencode(".png", img)
     return buf.tobytes()
+
+
+def collar_center(sc: PickupScene):
+    """Height of the collar's center above the bottle's bottom (its top at the body's top)."""
+    return sc.bottle.body_height - sc.collar_size * 1.5 / 2
+
+
+def collar_detector_spec(sc: PickupScene):
+    h = sc.collar_size * 1.5 / 2
+    below = collar_center(sc) - sc.bottle.total_height / 2
+    return f"aruco:{sc.marker_id}@{sc.collar_size}/behind={h + 0.0005:.4f},below={below:.4f}"
 
 
 def features(sc: PickupScene):
@@ -130,6 +143,17 @@ def _looks_xml(sc: PickupScene, assets: dict):
             x, y = (r + 0.002) * math.cos(a), (r + 0.002) * math.sin(a)
             geoms.append(f'<geom name="tag{k}" type="mesh" mesh="tag_plate" pos="{x} {y} {b.body_height * 0.6}" '
                          f'quat="{_facing_out(a)}" material="tag_mat" contype="0" conaffinity="0" mass="0" group="1"/>')
+    if "collar" in extras:
+        # four cards forming a square sleeve near the top (above where it's grasped): one always
+        # faces the camera. Detector: aruco:<id>@<collar_size>/behind=<h>,below=<center - mid height>
+        asset.append(_marker_asset(assets, "collar", sc.marker_id))
+        h = sc.collar_size * 1.5 / 2
+        asset.append(_plate_mesh("collar_plate", h))
+        for k in range(4):
+            a = k * math.pi / 2
+            x, y = (h + 0.0005) * math.cos(a), (h + 0.0005) * math.sin(a)
+            geoms.append(f'<geom name="collar{k}" type="mesh" mesh="collar_plate" pos="{x} {y} {collar_center(sc)}" '
+                         f'quat="{_facing_out(a)}" material="collar_mat" contype="0" conaffinity="0" mass="0" group="1"/>')
     if "sleeve" in extras:
         geoms.append(f'<geom name="sleeve" type="cylinder" size="{r + 0.0008} 0.03" pos="0 0 {b.body_height * 0.5}" '
                      'rgba="0.1 0.85 0.15 1" contype="0" conaffinity="0" mass="0" group="1"/>')

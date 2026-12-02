@@ -80,6 +80,7 @@ class FakeRobot(PickupRobot):
             ok = np.linalg.norm(pb[:2] - axis_expected[:2]) < 0.025
             self.grasps += 1
             self.holding = ok
+            self.held_offset = pb - axis_expected          # the bottle keeps its place in the fingers
 
     def gripper_holding(self):
         return self.holding and self.grip == "closed"
@@ -122,9 +123,8 @@ class FakeRobot(PickupRobot):
             if self.slips and self.j["lift"] > 0:
                 self.holding = False
             else:
-                gp_w = self._R() @ (self.grasp_point_base() + np.array([0, LIM.grasp_depth, 0])) + \
-                    np.array([self.pose[0], self.pose[1], 0])
-                self.bottle_w = gp_w + np.array([0, 0, 0.0])
+                held = self.grasp_point_base() + np.array([0, LIM.grasp_depth, 0]) + self.held_offset
+                self.bottle_w = self._R() @ held + np.array([self.pose[0], self.pose[1], 0])
         self._update_seen()
 
     def _waitgen(self, ticks):

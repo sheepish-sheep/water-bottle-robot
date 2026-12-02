@@ -97,6 +97,8 @@ class CameraPipeline:
         view = UprightView.make(K, up)
         img = view.image(bgr)
         up_v = view.up(up)
+        if hasattr(self.detector, "up"):
+            self.detector.up = up_v                               # for gravity-relative offsets (ArUco collar)
         t0 = time.perf_counter()
         dets = self._detect(img, view.K)
         self.last_ms = (time.perf_counter() - t0) * 1000

@@ -69,7 +69,7 @@ class PickupConfig:
     final_wait: float = 2.0                      # s to wait for the gripper camera at the pre-grasp
     lift_tol: float = 0.015                      # m: re-aim the lift during the reach if the height estimate moves more
     # grasp
-    grasp_frac: float = 0.45                     # table: grasp at this fraction of the bottle's height
+    grasp_frac: float = 0.40                     # table: grasp at this fraction of the bottle's height
     verify_lift: float = 0.03                    # m: lift this much to check the bottle comes along
     attempts: int = 3
     lift_clear: float = 0.06                     # m: table: lift this much before pulling in

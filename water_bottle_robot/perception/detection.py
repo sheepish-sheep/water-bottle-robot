@@ -11,6 +11,9 @@ short spec string (so a ROS parameter or a command-line flag can pick one):
                                               fixed spot): "/x,y,z" = the bottle's axis point in the
                                               marker's frame (x right, y up in the printed image,
                                               z out of the paper), m.
+    aruco:10@0.04/behind=0.03,below=0.035     markers on a collar around the bottle: its axis is
+                                              `behind` the card and `below` it (along gravity, so it
+                                              doesn't matter which way the card was taped on).
     color:35-85                               a colored sleeve/tape: hue range (OpenCV 0-180),
     color:35-85@100                           "@100" = minimum saturation.
 
@@ -79,7 +82,7 @@ class ArucoDetector(Detector):
     fixed_cost = True
 
     def __init__(self, ids=(10,), marker_size=0.03, bottle_radius=0.0235, dictionary="DICT_6X6_250",
-                 offset=None):
+                 offset=None, behind=None, below=0.0):
         import cv2
         self.cv2 = cv2
         d = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, dictionary))
@@ -88,6 +91,8 @@ class ArucoDetector(Detector):
         self.det = cv2.aruco.ArucoDetector(d, params)
         self.ids, self.size, self.radius = set(ids), marker_size, bottle_radius
         self.offset = None if offset is None else np.asarray(offset, float)
+        self.behind, self.below = behind, below
+        self.up = None             # world "up" in the camera frame; set by the pipeline each frame
         s = marker_size / 2.0
         # marker corners in its own frame (OpenCV order: top-left, top-right, bottom-right, bottom-left)
         self.obj = np.array([[-s, s, 0], [s, s, 0], [s, -s, 0], [-s, -s, 0]], np.float32)
@@ -118,13 +123,16 @@ class ArucoDetector(Detector):
                         normal = R[:, 2]                 # out of the marker, toward the camera
                         if normal[2] > 0:                # IPPE ambiguity: the normal must face the camera
                             normal = -normal
-                        axis = tvec.ravel() - self.radius * normal
+                        depth = self.radius if self.behind is None else self.behind
+                        axis = tvec.ravel() - depth * normal
+                        if self.below and self.up is not None:
+                            axis = axis - self.below * np.asarray(self.up, float) / np.linalg.norm(self.up)
                     point = tuple(float(v) for v in axis)
                     # pose error grows with distance / marker size in pixels (~0.6 px of corner noise),
                     # and a marker BESIDE the bottle turns its small angle error into position error
                     side_px = max(4.0, float(np.mean(np.linalg.norm(pts - np.roll(pts, 1, axis=0), axis=1))))
                     z = float(axis[2])
-                    lever = float(np.linalg.norm(self.offset)) if self.offset is not None else 0.0
+                    lever = float(np.linalg.norm(self.offset)) if self.offset is not None else abs(self.below)
                     sxy = 0.003 + z * 0.5 / K.fx + 0.04 * lever
                     sz = 0.004 + z * 0.6 / side_px + 0.04 * lever
             extra = {"corners": pts.tolist()}
@@ -187,8 +195,12 @@ def make_detector(spec, bottle_radius=0.0235):
     if kind == "aruco":
         ids = tuple(int(v) for v in arg.split(",")) if arg else (10,)
         size, _, off = opt.partition("/")
-        offset = tuple(float(v) for v in off.split(",")) if off else None
-        return ArucoDetector(ids, float(size) if size else 0.03, bottle_radius, offset=offset)
+        kw = {}
+        if "=" in off:                                       # behind=..,below=..
+            kw = {k: float(v) for k, v in (p.split("=") for p in off.split(","))}
+        elif off:
+            kw["offset"] = tuple(float(v) for v in off.split(","))
+        return ArucoDetector(ids, float(size) if size else 0.03, bottle_radius, **kw)
     if kind == "color":
         lo, _, hi = (arg or "35-85").partition("-")
         return ColorDetector((int(lo), int(hi)), int(opt) if opt else 100)
