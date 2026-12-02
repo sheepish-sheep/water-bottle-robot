@@ -132,8 +132,7 @@ def test_ros_pickup_robot_turns_reads_and_looks(ros, monkeypatch):
     assert v.position == pytest.approx((1.0, 0.0, 0.9), abs=1e-6)
     assert v.generation == 2 and v.seen_by("head")
 
-    rr.look_at(v.position)
-    rr.flush()
+    rr.look_at(v.position)                                           # sent at once, no flush needed
     g = node.goals[-1]
     assert g["joint_head_pan"][0] == pytest.approx(0.0, abs=1e-6)                       # straight ahead
     assert g["joint_head_tilt"][0] == pytest.approx(math.atan2(0.9 - 1.35, 1.0), abs=1e-6)   # looking down

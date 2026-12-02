@@ -127,6 +127,9 @@ class RosPickupRobot(RosRobot, PickupRobot):
         if abs(pan - cur[0]) > 0.04 or abs(tilt - cur[1]) > 0.04:   # don't spam the driver with tiny moves
             self.move("head_pan", pan, speed)
             self.move("head_tilt", max(-1.5, min(0.7, tilt)), speed)
+            # send it now: the task calls this while WAITING on other motions, and queued moves are
+            # otherwise only sent when the next wait starts (the head would never get there)
+            self.flush()
 
     def _unfinished(self):
         out = []
