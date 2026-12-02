@@ -1,0 +1,181 @@
+"""
+Bottle detectors: image in, bottle detections out. Interchangeable, chosen by a
+short spec string (so a ROS parameter or a command-line flag can pick one):
+
+    yolo:yolo11n_320_openvino_model          YOLO (COCO "bottle"), any ultralytics format:
+    yolo:yolo11n.pt@320                       .pt (PyTorch), .onnx, or an OpenVINO model folder.
+                                              "@320" = input size (default 320, see below).
+    aruco:10                                  an ArUco marker (DICT_6X6_250, Stretch's dictionary)
+    aruco:10,11@0.03                          taped on the bottle; "@0.03" = marker side (m).
+    color:35-85                               a colored sleeve/tape: hue range (OpenCV 0-180),
+    color:35-85@100                           "@100" = minimum saturation.
+
+Which to use (measured on the VM, 4 ARM cores; the robot's Intel NUC 12 is faster
+and OpenVINO is built for it):
+
+    yolov8n  PyTorch  640 px   0.8 fps     <- what gripper_bottle_detector ran before
+    yolov8n  OpenVINO 320 px    26 fps
+    yolo11n  OpenVINO 320 px    46 fps     <- default for YOLO
+    ArUco / color                ~1-3 ms   <- for a bottle you prepare (marker / sleeve)
+
+Most of the YOLO speed-up is the input size: the gripper camera's frames are only
+424x240, and 640 px pads them to 640x640, ~4x the work of 320. Export once with
+`ros2 run water_bottle_robot export_detector` (see tools/export_detector.py).
+"""
+import math
+from dataclasses import dataclass, field
+from typing import Optional, Tuple
+
+import numpy as np
+
+COCO_BOTTLE = 39
+
+
+@dataclass
+class Detection:
+    box: Tuple[float, float, float, float]   # x1, y1, x2, y2 (px) in the image given to detect()
+    score: float
+    label: str = "bottle"
+    # The bottle's AXIS point in the camera optical frame (m), when the detector measures it
+    # itself (ArUco does, from the marker's pose). Otherwise the geometry estimates it.
+    point: Optional[Tuple[float, float, float]] = None
+    extra: dict = field(default_factory=dict)
+
+
+class Detector:
+    """detect(bgr, K) -> [Detection]. K (Intrinsics) is only needed by detectors that
+    measure 3D themselves."""
+    name = "detector"
+    fixed_cost = False   # True: cheap enough to run on every frame
+
+    def detect(self, bgr, K=None):
+        raise NotImplementedError
+
+
+class YoloDetector(Detector):
+    """Ultralytics YOLO, any backend it supports (PyTorch .pt, ONNX, OpenVINO folder)."""
+    name = "yolo"
+
+    def __init__(self, model="yolo11n.pt", imgsz=320, conf=0.25, device=None, classes=(COCO_BOTTLE,)):
+        from ultralytics import YOLO   # only on machines that run YOLO
+        self.model = YOLO(model, task="detect")
+        self.imgsz, self.conf, self.device, self.classes = imgsz, conf, device, list(classes)
+
+    def detect(self, bgr, K=None):
+        kw = {"device": self.device} if self.device else {}
+        res = self.model(bgr, imgsz=self.imgsz, classes=self.classes, conf=self.conf, verbose=False, **kw)[0]
+        boxes = res.boxes.xyxy.cpu().numpy() if hasattr(res.boxes.xyxy, "cpu") else np.asarray(res.boxes.xyxy)
+        scores = res.boxes.conf.cpu().numpy() if hasattr(res.boxes.conf, "cpu") else np.asarray(res.boxes.conf)
+        return [Detection(tuple(float(v) for v in b), float(s)) for b, s in zip(boxes, scores)]
+
+
+class ArucoDetector(Detector):
+    """An ArUco marker taped on the bottle. Gives the bottle's axis point directly: the
+    marker's pose (solvePnP) moved back by the bottle's radius along the marker's normal."""
+    name = "aruco"
+    fixed_cost = True
+
+    def __init__(self, ids=(10,), marker_size=0.03, bottle_radius=0.0235, dictionary="DICT_6X6_250"):
+        import cv2
+        self.cv2 = cv2
+        d = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, dictionary))
+        params = cv2.aruco.DetectorParameters()
+        params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+        self.det = cv2.aruco.ArucoDetector(d, params)
+        self.ids, self.size, self.radius = set(ids), marker_size, bottle_radius
+        s = marker_size / 2.0
+        # marker corners in its own frame (OpenCV order: top-left, top-right, bottom-right, bottom-left)
+        self.obj = np.array([[-s, s, 0], [s, s, 0], [s, -s, 0], [-s, -s, 0]], np.float32)
+
+    def detect(self, bgr, K=None):
+        cv2 = self.cv2
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if bgr.ndim == 3 else bgr
+        corners, ids, _ = self.det.detectMarkers(gray)
+        out = []
+        if ids is None:
+            return out
+        for c, i in zip(corners, ids.ravel()):
+            if int(i) not in self.ids:
+                continue
+            pts = c.reshape(4, 2)
+            x1, y1 = pts.min(0)
+            x2, y2 = pts.max(0)
+            point = None
+            if K is not None:
+                Km = np.array([[K.fx, 0, K.cx], [0, K.fy, K.cy], [0, 0, 1]], np.float64)
+                ok, rvec, tvec = cv2.solvePnP(self.obj, pts.astype(np.float32), Km, None,
+                                              flags=cv2.SOLVEPNP_IPPE_SQUARE)
+                if ok:
+                    R, _ = cv2.Rodrigues(rvec)
+                    normal = R[:, 2]                     # out of the marker, toward the camera
+                    if normal[2] > 0:                    # IPPE ambiguity: the normal must face the camera
+                        normal = -normal
+                    axis = tvec.ravel() - self.radius * normal
+                    point = tuple(float(v) for v in axis)
+            out.append(Detection((float(x1), float(y1), float(x2), float(y2)), 1.0, f"aruco{int(i)}", point,
+                                 {"corners": pts.tolist()}))
+        return out
+
+
+class ColorDetector(Detector):
+    """A colored sleeve or tape band on the bottle: the largest blob in a hue range."""
+    name = "color"
+    fixed_cost = True
+
+    def __init__(self, hue=(35, 85), min_sat=100, min_val=60, min_area=150):
+        import cv2
+        self.cv2 = cv2
+        self.hue, self.min_sat, self.min_val, self.min_area = hue, min_sat, min_val, min_area
+
+    def detect(self, bgr, K=None):
+        cv2 = self.cv2
+        hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+        lo, hi = self.hue
+        if lo <= hi:
+            mask = cv2.inRange(hsv, (lo, self.min_sat, self.min_val), (hi, 255, 255))
+        else:   # wraps around red
+            mask = cv2.inRange(hsv, (lo, self.min_sat, self.min_val), (180, 255, 255)) | \
+                   cv2.inRange(hsv, (0, self.min_sat, self.min_val), (hi, 255, 255))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        n, _, stats, _ = cv2.connectedComponentsWithStats(mask)
+        out = []
+        for i in range(1, n):
+            x, y, w, h, area = stats[i]
+            if area >= self.min_area:
+                out.append(Detection((float(x), float(y), float(x + w), float(y + h)), min(1.0, area / 2000.0), "color"))
+        return sorted(out, key=lambda d: -d.score)
+
+
+class CallableDetector(Detector):
+    """Wrap a function bgr -> [(x1, y1, x2, y2, score)] (tests, sim oracles)."""
+    name = "callable"
+    fixed_cost = True
+
+    def __init__(self, fn, name="callable"):
+        self.fn, self.name = fn, name
+
+    def detect(self, bgr, K=None):
+        out = []
+        for d in self.fn(bgr):
+            out.append(d if isinstance(d, Detection) else Detection(tuple(d[:4]), float(d[4]) if len(d) > 4 else 1.0))
+        return out
+
+
+def make_detector(spec, bottle_radius=0.0235):
+    """Detector from a spec string (see the module docstring)."""
+    kind, _, rest = spec.partition(":")
+    arg, _, opt = rest.partition("@")
+    if kind == "yolo":
+        return YoloDetector(arg or "yolo11n.pt", imgsz=int(opt) if opt else 320)
+    if kind == "aruco":
+        ids = tuple(int(v) for v in arg.split(",")) if arg else (10,)
+        return ArucoDetector(ids, float(opt) if opt else 0.03, bottle_radius)
+    if kind == "color":
+        lo, _, hi = (arg or "35-85").partition("-")
+        return ColorDetector((int(lo), int(hi)), int(opt) if opt else 100)
+    raise ValueError(f"unknown detector '{spec}' (yolo:..., aruco:..., color:...)")
+
+
+def angle_between(u, v):
+    u, v = np.asarray(u, float), np.asarray(v, float)
+    return math.degrees(math.acos(np.clip(u @ v / (np.linalg.norm(u) * np.linalg.norm(v)), -1, 1)))
