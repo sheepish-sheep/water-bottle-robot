@@ -119,6 +119,17 @@ class SimCamera:
             self.depth_renderer.update_scene(d, camera=self.cam)
             depth = self.depth_renderer.render().astype(np.float32)
             depth = self.r.depth_model(depth, self)
+        if depth is not None and self.r.map is not None and self.r.arm_stowed():
+            # (only while the arm is in: the head camera would see the arm itself as an obstacle)
+            # obstacles for the base planner: everything but the bottle and the robot itself
+            bx, by, _ = self.r.base_pose()
+            ignore = [(bx, by)]
+            e = tracker.estimate(t)
+            if e is not None:
+                ignore.append(tuple(e.position[:2]))
+            self.r.map.add_depth(depth, self.K, R, p,
+                                 ignore=[ignore[-1]] if len(ignore) > 1 else [], stride=8)
+            self.r.map.clear_disk(bx, by, 0.36)                    # the robot's own body
         m = self.pipeline.process(bgr, self.K, up, depth=depth, stamp=t)
         self.last = m
         if m is None:
@@ -147,7 +158,7 @@ class SimStretch(PickupRobot):
     dt = CTRL_DT
 
     def __init__(self, m, d, bottle_geoms, cameras, diameter, rng=None, tracker_cfg: Optional[TrackerConfig] = None,
-                 depth_mode="opaque", senses_holding=True):
+                 depth_mode="opaque", senses_holding=True, use_map=True):
         self.m, self.d = m, d
         self.rng = rng or np.random.default_rng(0)
         self.bottle_geoms = list(bottle_geoms)
@@ -163,6 +174,8 @@ class SimStretch(PickupRobot):
         self.tracker = BottleTracker(tracker_cfg or TrackerConfig())
         self.depth_mode = depth_mode   # "opaque" (depth sees the bottle) | "clear" (sees through it)
         self.senses_holding = senses_holding   # False = like our real gripper: vision must check the grasp
+        from water_bottle_robot.perception.occupancy import LocalMap
+        self.map = LocalMap(size=8.0) if use_map else None
         self.cameras = [SimCamera(self, CameraSpec(**c) if isinstance(c, dict) else c, diameter, self.rng)
                         for c in cameras]
         self.log = []
@@ -203,6 +216,12 @@ class SimStretch(PickupRobot):
 
     def forget_bottle(self):
         self.tracker.reset()
+
+    def obstacle_map(self):
+        return self.map
+
+    def arm_stowed(self):
+        return self.joint("arm") < 0.03 and self.joint("wrist_yaw") > 2.5
 
     def depth_model(self, depth, cam):
         """What the depth camera reports on the bottle. "clear": it sees through clear plastic, so

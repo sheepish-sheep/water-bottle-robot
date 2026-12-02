@@ -60,6 +60,7 @@ class PickupConfig:
     reach_band: tuple = (0.22, 0.38)             # m: no base move if the grasp arm falls in here (narrow:
                                                  # the head camera's distance can be a few cm off)
     turn_speed: float = 0.4                      # rad/s
+    use_map: bool = True                         # plan the base route on the robot's obstacle map, if it has one
     drive_speed: float = 0.12                    # m/s
     # reach (closed loop)
     arm_step: float = 0.06                       # m per closed-loop step
@@ -174,6 +175,54 @@ def grasp_arm_for(kin, lim, p):
     return kin.gy0 - p[1] + lim.grasp_depth
 
 
+def to_odom(pose, p):
+    x, y, yaw = pose
+    c, s = math.cos(yaw), math.sin(yaw)
+    return x + c * p[0] - s * p[1], y + s * p[0] + c * p[1]
+
+
+def drive_route(ctx: Ctx, waypoints, final):
+    """Turn to face each point and drive straight to it; at the end turn to final[2]."""
+    r, c = ctx.robot, ctx.cfg
+    for wx, wy in list(waypoints) + [final[:2]]:
+        x, y, yaw = r.base_pose()
+        dist = math.hypot(wx - x, wy - y)
+        if dist < 0.02:
+            continue
+        face = math.atan2(wy - y, wx - x)
+        turn = (face - yaw + math.pi) % (2 * math.pi) - math.pi
+        if abs(turn) > math.radians(1):
+            r.turn_base(turn, c.turn_speed)
+            yield from ctx.settle()
+        x, y, yaw = r.base_pose()
+        r.translate_base(math.hypot(wx - x, wy - y), c.drive_speed)
+        yield from ctx.settle(40.0)
+    x, y, yaw = r.base_pose()
+    turn = (final[2] - yaw + math.pi) % (2 * math.pi) - math.pi
+    if abs(turn) > math.radians(1):
+        r.turn_base(turn, c.turn_speed)
+        yield from ctx.settle()
+
+
+def place_base_mapped(ctx: Ctx, v, grid):
+    """Plan a clear route to a grasp pose with the obstacle map (any side of a table). Returns
+    True if it drove one, False if the map shows no need / no route (caller falls back)."""
+    from water_bottle_robot.perception.occupancy import plan_base_route
+    r, c, kin, lim = ctx.robot, ctx.cfg, ctx.cfg.kin, ctx.cfg.lim
+    pose = r.base_pose()
+    b = to_odom(pose, v.position)
+    reach = -(kin.gy0 - c.reach_arm + lim.grasp_depth)            # base center -> bottle along -y
+    route = plan_base_route(grid, b, pose, reach)
+    if route is None:
+        ctx.note("NO_ROUTE", "the obstacle map shows no clear spot to grasp from: going straight")
+        return False
+    wps, final = route
+    ctx.note("ROUTE", f"{len(wps)} waypoint(s) to ({final[0]:.2f}, {final[1]:.2f}), "
+                      f"heading {math.degrees(final[2]):.0f} deg")
+    yield from drive_route(ctx, wps, final)
+    return True
+
+
 def place_base(ctx: Ctx):
     """Move the base so the bottle is on the arm's line with the arm needing ~reach_arm."""
     r, c, kin, lim = ctx.robot, ctx.cfg, ctx.cfg.kin, ctx.cfg.lim
@@ -182,12 +231,22 @@ def place_base(ctx: Ctx):
     if v is None:
         raise BottleLost("couldn't localize the bottle well enough to plan")
     p = v.position
+    rho_for0 = lambda a: math.hypot(kin.gx, kin.gy0 - a + lim.grasp_depth)   # noqa: E731
+    in_band = rho_for0(c.reach_band[0]) <= math.hypot(p[0], p[1]) <= rho_for0(c.reach_band[1])
+    grid = r.obstacle_map() if c.use_map else None
+    if grid is not None and not in_band:
+        drove = yield from place_base_mapped(ctx, v, grid)
+        if drove:
+            v = yield from localize(ctx)
+            if v is None:
+                raise BottleLost("lost the bottle while driving")
+            p = v.position
     rho = math.hypot(p[0], p[1])
     # radius at which the bottle sits on the arm's line with arm = a
     rho_for = lambda a: math.hypot(kin.gx, kin.gy0 - a + lim.grasp_depth)   # noqa: E731
     lo, hi = rho_for(c.reach_band[0]), rho_for(c.reach_band[1])
     if not (lo <= rho <= hi):
-        # turn to face it, drive so it ends up at the preferred radius, (then turn below)
+        # no map: turn to face it, drive so it ends up at the preferred radius, (then turn below)
         face = math.atan2(p[1], p[0])
         drive = rho - rho_for(c.reach_arm)
         ctx.note("DRIVE", f"bottle {rho:.2f} m away: face it ({math.degrees(face):+.0f} deg), drive {drive:+.2f} m")

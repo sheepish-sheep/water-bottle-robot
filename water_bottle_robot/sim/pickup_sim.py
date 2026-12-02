@@ -44,6 +44,8 @@ class Trial:
     depth: str = "opaque"                # opaque | clear (the depth camera sees through the bottle)
     oracle_miss: float = 0.1
     senses_holding: bool = True          # False: like our real robot, the grasp is checked by vision
+    bottle_side: int = 0                 # table edge the bottle stands at: 0 = facing the robot, 1-3 the others
+    use_map: bool = True                 # plan the base route on the head camera's obstacle map
     scenario: str = "table"              # table | handoff (a person holds it out)
     person_dist: float = 1.3             # handoff: m from the robot to the bottle
     person_dir: float = 0.0              # handoff: rad
@@ -55,7 +57,7 @@ class Trial:
 
 
 def random_trial(rng: random.Random, seed, look, head_detector, gripper_detector="", depth="opaque",
-                 senses_holding=True, scenario="table"):
+                 senses_holding=True, scenario="table", any_side=False):
     if scenario == "handoff":
         return Trial(look=look, head_detector=head_detector, gripper_detector=gripper_detector,
                      senses_holding=senses_holding, scenario="handoff", person_dist=rng.uniform(0.9, 1.6),
@@ -63,7 +65,7 @@ def random_trial(rng: random.Random, seed, look, head_detector, gripper_detector
                      tremor=rng.uniform(0.0, 0.006), release_delay=rng.uniform(0.3, 1.0),
                      start_yaw=rng.uniform(-math.pi, math.pi), depth=depth, seed=seed)
     return Trial(look=look, head_detector=head_detector, gripper_detector=gripper_detector,
-                 senses_holding=senses_holding,
+                 senses_holding=senses_holding, bottle_side=rng.randrange(4) if any_side else 0,
                  table_dist=rng.uniform(1.0, 2.0), table_dir=rng.uniform(-math.pi, math.pi),
                  table_yaw=rng.uniform(-0.5, 0.5), bottle_edge=rng.uniform(0.08, 0.18),
                  bottle_slide=rng.uniform(-0.2, 0.2), table_height=rng.uniform(0.6, 0.8),
@@ -76,11 +78,15 @@ def scene_for(t: Trial):
         return PickupScene(look=t.look, person=True)
     size = (0.8, 0.5)
     c = (t.table_dist * math.cos(t.table_dir), t.table_dist * math.sin(t.table_dir))
-    # the table's edge facing the robot: turn the table so its -x side faces the robot (+ table_yaw)
+    # the table's edge facing the robot: turn the table so its -x side faces the robot (+ table_yaw);
+    # bottle_side picks which edge the bottle is at (0 = that near edge, 2 = the far one, 1/3 = the ends)
     yaw = t.table_dir + t.table_yaw
-    edge_out = np.array([-math.cos(yaw), -math.sin(yaw)])          # outward normal of the near edge
-    along = np.array([-math.sin(yaw), math.cos(yaw)])
-    b = np.array(c) + edge_out * (size[0] / 2 - t.bottle_edge) + along * t.bottle_slide
+    a = yaw + math.pi + t.bottle_side * math.pi / 2
+    edge_out = np.array([math.cos(a), math.sin(a)])                 # outward normal of that edge
+    along = np.array([-math.sin(a), math.cos(a)])
+    half = size[0] / 2 if t.bottle_side % 2 == 0 else size[1] / 2
+    slide = t.bottle_slide if t.bottle_side % 2 == 0 else t.bottle_slide * 0.4
+    b = np.array(c) + edge_out * (half - t.bottle_edge) + along * slide
     return PickupScene(look=t.look, bottle_xy=(float(b[0]), float(b[1])),
                        table=TableSpec(x=c[0], y=c[1], yaw=yaw, size=size, height=t.table_height),
                        coaster_yaw=yaw)
@@ -179,7 +185,7 @@ def run_trial(t: Trial, video=None, verbose=False, cfg=None):
             CameraSpec(**{**GRIPPER, "detector": gd, "oracle_miss": t.oracle_miss})]
     robot = SimStretch(m, d, info["bottle_geoms"], cams, diameter=2 * sc.bottle.radius, rng=rng,
                        tracker_cfg=TrackerConfig(q=0.01 if person is None else 0.03), depth_mode=t.depth,
-                       senses_holding=t.senses_holding)
+                       senses_holding=t.senses_holding, use_map=t.use_map)
     cfg = cfg or PickupConfig(scenario=t.scenario, bottle_height=sc.bottle.total_height,
                               hand_top_above_bottom=person.hand_top_above_bottom if person else None)
     res = Result()
@@ -340,6 +346,7 @@ def main(argv=None):
     ap.add_argument("--gripper-detector", default="", help="gripper camera detector spec (default: same)")
     ap.add_argument("--depth", default="opaque", choices=["opaque", "clear"])
     ap.add_argument("--scenario", default="table", choices=["table", "handoff"])
+    ap.add_argument("--any-side", action="store_true", help="table: the bottle at any edge (incl. the far side)")
     ap.add_argument("--no-holding-sense", action="store_true",
                     help="like our real gripper: the grasp is checked by vision only")
     ap.add_argument("--trials", type=int, default=0)
@@ -352,7 +359,7 @@ def main(argv=None):
         results = []
         for i in range(args.trials):
             t = random_trial(rng, args.seed * 1000 + i, args.look, args.detector, args.gripper_detector, args.depth,
-                             not args.no_holding_sense, args.scenario)
+                             not args.no_holding_sense, args.scenario, args.any_side)
             r = run_trial(t)
             results.append(r)
             bad = [k for k, v in r["checks"].items() if not v]
@@ -365,7 +372,7 @@ def main(argv=None):
         print(f"\n{n}/{len(results)} passed  (details: {args.out})")
         return 0 if n == len(results) else 1
     t = random_trial(random.Random(args.seed), args.seed, args.look, args.detector, args.gripper_detector, args.depth,
-                     not args.no_holding_sense, args.scenario)
+                     not args.no_holding_sense, args.scenario, args.any_side)
     r = run_trial(t, video=args.video, verbose=True)
     return 0 if r["passed"] else 1
 

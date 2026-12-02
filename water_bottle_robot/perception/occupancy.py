@@ -56,8 +56,34 @@ class LocalMap:
         cam = np.stack([x, y, z], 1)
         self.add_points(cam @ np.asarray(R).T + np.asarray(t), ignore)
 
+    def clear_disk(self, x, y, r):
+        """Forget obstacles within r of (x, y) (the robot's own body seen by its head camera)."""
+        i0, j0 = self.cell(x, y)
+        k = int(math.ceil(r / self.res))
+        ii, jj = np.mgrid[-k:k + 1, -k:k + 1]
+        m = (ii ** 2 + jj ** 2) * self.res ** 2 <= r * r
+        ii, jj = ii[m] + i0, jj[m] + j0
+        ok = (ii >= 0) & (ii < self.n) & (jj >= 0) & (jj < self.n)
+        self.hits[ii[ok], jj[ok]] = 0
+
     def occupied(self, min_hits=2):
         return self.hits >= min_hits
+
+    def inflated(self, radius, occ=None):
+        """Obstacles grown by `radius` (m): a circle of that radius is clear where this is False."""
+        import cv2
+        occ = self.occupied() if occ is None else occ
+        k = int(math.ceil(radius / self.res))
+        disk = (np.hypot(*np.mgrid[-k:k + 1, -k:k + 1]) <= radius / self.res).astype(np.uint8)
+        return cv2.dilate(occ.astype(np.uint8), disk) > 0
+
+    def _lookup(self, grid, xs, ys):
+        i = ((np.asarray(xs) - self.origin[0]) / self.res).astype(int)
+        j = ((np.asarray(ys) - self.origin[1]) / self.res).astype(int)
+        inside = (i >= 0) & (i < self.n) & (j >= 0) & (j < self.n)
+        out = np.zeros(np.shape(i), bool)
+        out[inside] = grid[i[inside], j[inside]]
+        return out
 
     def free_footprint(self, x, y, yaw, margin=0.05, occ=None):
         """Is the base's footprint at pose (x, y, yaw) clear?"""
@@ -65,38 +91,37 @@ class LocalMap:
         x0, x1, y0, y1 = FOOTPRINT
         c, s = math.cos(yaw), math.sin(yaw)
         step = self.res / 2
-        for bx in np.arange(x0 - margin, x1 + margin + 1e-9, step):
-            for by in np.arange(y0 - margin, y1 + margin + 1e-9, step):
-                i, j = self.cell(x + c * bx - s * by, y + s * bx + c * by)
-                if 0 <= i < self.n and 0 <= j < self.n and occ[i, j]:
-                    return False
-        return True
+        bx, by = np.meshgrid(np.arange(x0 - margin, x1 + margin + 1e-9, step),
+                             np.arange(y0 - margin, y1 + margin + 1e-9, step))
+        return not self._lookup(occ, x + c * bx - s * by, y + s * bx + c * by).any()
 
     def free_turn(self, x, y, margin=0.04, occ=None):
         """Can the base turn in place at (x, y)? (its sweep is a circle)"""
-        occ = self.occupied() if occ is None else occ
-        x0, x1, y0, y1 = FOOTPRINT
-        r = max(math.hypot(a, b) for a in (x0, x1) for b in (y0, y1)) + margin
-        k = int(math.ceil(r / self.res))
-        i0, j0 = self.cell(x, y)
-        for di in range(-k, k + 1):
-            for dj in range(-k, k + 1):
-                if (di * self.res) ** 2 + (dj * self.res) ** 2 <= r * r:
-                    i, j = i0 + di, j0 + dj
-                    if 0 <= i < self.n and 0 <= j < self.n and occ[i, j]:
-                        return False
-        return True
+        return not self._lookup(self._turn_grid(margin, occ), [x], [y])[0]
+
+    def _turn_grid(self, margin, occ):
+        key = (margin, id(occ))
+        if getattr(self, "_tg_key", None) != key:
+            x0, x1, y0, y1 = FOOTPRINT
+            r = max(math.hypot(a, b) for a in (x0, x1) for b in (y0, y1)) + margin
+            self._tg, self._tg_key = self.inflated(r, self.occupied() if occ is None else occ), key
+        return self._tg
 
     def free_path(self, a, b, occ=None):
         """Straight drive from base pose a=(x, y, yaw) to point b, facing the way it drives."""
-        occ = self.occupied() if occ is None else occ
-        yaw = math.atan2(b[1] - a[1], b[0] - a[0])
-        n = max(2, int(math.hypot(b[0] - a[0], b[1] - a[1]) / 0.05))
-        for k in range(n + 1):
-            s = k / n
-            if not self.free_footprint(a[0] + s * (b[0] - a[0]), a[1] + s * (b[1] - a[1]), yaw, margin=0.03, occ=occ):
-                return False
-        return True
+        # while driving straight the base sweeps its footprint along the line: checked with the
+        # footprint's half-width (+3 cm) around the path's centerline, a point lookup per step
+        g = self._path_grid(occ)
+        n = max(2, int(math.hypot(b[0] - a[0], b[1] - a[1]) / (self.res / 2)))
+        s = np.linspace(0, 1, n + 1)
+        return not self._lookup(g, a[0] + s * (b[0] - a[0]), a[1] + s * (b[1] - a[1])).any()
+
+    def _path_grid(self, occ):
+        if getattr(self, "_pg_key", None) != id(occ):
+            x0, x1, y0, y1 = FOOTPRINT
+            self._pg = self.inflated(max(abs(y0), abs(y1)) + 0.03, self.occupied() if occ is None else occ)
+            self._pg_key = id(occ)
+        return self._pg
 
 
 def grasp_pose_for(bottle_xy, approach, reach, gx=-0.021):

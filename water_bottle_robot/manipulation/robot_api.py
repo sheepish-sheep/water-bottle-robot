@@ -69,6 +69,11 @@ class PickupRobot(RobotInterface):
         """Drop the current estimate (e.g. after a failed grasp it may have moved)."""
         raise NotImplementedError
 
+    def obstacle_map(self):
+        """Optional: a perception.occupancy.LocalMap of what's around (in odom), or None. With
+        one, the base is placed on a clear route (e.g. around a table to its far side)."""
+        return None
+
     def lift_effort(self):
         """Lift motor effort (for feeling contact when placing). Units are the robot's own."""
         return 0.0
