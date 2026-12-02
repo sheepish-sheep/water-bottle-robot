@@ -37,6 +37,8 @@ def yaw_of(q):
 class RosPickupRobot(RosRobot, PickupRobot):
     JOINTS = {**RosRobot.JOINTS, "head_pan": "joint_head_pan", "head_tilt": "joint_head_tilt"}
     TOL = {**RosRobot.TOL, "head_pan": 0.06, "head_tilt": 0.06}
+    STILL = {**RosRobot.STILL, "head_pan": 0.2, "head_tilt": 0.2}     # rad/s: head velocity readings jitter
+    HEAD = ("head_pan", "head_tilt")
     STATE_MAX_AGE = 0.5          # s: /bottle/state older than this = localizer not running
 
     def __init__(self, node, close_pct=-80.0, holding_pct=None, log=None, gripper_speed=None, open_pct=None):
@@ -125,6 +127,30 @@ class RosPickupRobot(RosRobot, PickupRobot):
         if abs(pan - cur[0]) > 0.04 or abs(tilt - cur[1]) > 0.04:   # don't spam the driver with tiny moves
             self.move("head_pan", pan, speed)
             self.move("head_tilt", max(-1.5, min(0.7, tilt)), speed)
+
+    def _unfinished(self):
+        out = []
+        for j, tgt in self.targets.items():
+            pos, vel, _ = self._js(self.JOINTS[j])
+            if abs(pos - tgt) > self.TOL[j] or abs(vel) > self.STILL.get(j, 0.05):
+                out.append(j)
+        return out
+
+    def wait_motion(self, timeout=15.0):
+        """As RosRobot's, but a head that doesn't settle isn't a safety stop: the task just
+        carries on (it logs a TIMEOUT). Anything else still aborts."""
+        self.flush()
+        t0, ok = time.time(), 0
+        while time.time() - t0 < timeout:
+            ok = ok + 1 if self.motion_done() else 0
+            if ok >= 4:
+                return True
+            yield
+        if self.base_done() and set(self._unfinished()) <= set(self.HEAD):
+            return False
+        now = {j: round(self.joint(j), 3) for j in self.targets}
+        raise Abort(f"motion didn't finish in {timeout:.0f} s (targets {self.targets}, now {now}): "
+                    "something is in the way or a joint is stuck")
 
     def lift_effort(self):
         return float(self._js("joint_lift")[2])
