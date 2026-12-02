@@ -216,3 +216,16 @@ def test_handoff_grasps_above_the_hand_and_waits_for_the_release():
     prepare = [s for n, s in res.log if n == "PREPARE"][-1]
     lift = float(prepare.split()[-1])
     assert lift + KIN.gz0 == pytest.approx(0.88 - 0.27 / 2 + 0.09 + 0.07, abs=0.02)
+
+
+def test_no_clear_way_fails_cleanly():
+    from water_bottle_robot.perception.occupancy import LocalMap
+    r = FakeRobot((1.5, 0.0, 0.88))
+    grid = LocalMap(center=(1.0, 0.0))
+    for rad in np.linspace(0.3, 1.2, 20):              # clutter all around the bottle
+        a = np.linspace(0, 2 * math.pi, 120)
+        grid.add_points(np.stack([1.5 + rad * np.cos(a), rad * np.sin(a), np.full(a.size, 0.5)], 1))
+    r.obstacle_map = lambda: grid
+    res = run(r)
+    assert not res.ok and "no clear way" in res.reason
+    assert r.base_moves == [] and r.j["arm"] == 0.0

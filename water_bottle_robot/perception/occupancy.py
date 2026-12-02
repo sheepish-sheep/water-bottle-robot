@@ -17,8 +17,9 @@ import math
 
 import numpy as np
 
-# Stretch's base, seen from above: about 0.34 m long (x) by 0.33 m wide (y), centered near base_link
-FOOTPRINT = (-0.25, 0.10, -0.17, 0.17)      # x_min, x_max, y_min, y_max in base_link (the mast/arm side included)
+# Stretch's base seen from above, in base_link: measured from the MuJoCo model's collision geoms
+# (x -0.276..0.052, y +-0.209; wheels included), rounded out
+FOOTPRINT = (-0.28, 0.06, -0.21, 0.21)      # x_min, x_max, y_min, y_max
 
 
 class LocalMap:

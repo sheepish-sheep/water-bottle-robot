@@ -257,13 +257,28 @@ def place_base(ctx: Ctx):
     rho_for0 = lambda a: math.hypot(kin.gx, kin.gy0 - a + lim.grasp_depth)   # noqa: E731
     in_band = rho_for0(c.reach_band[0]) <= math.hypot(p[0], p[1]) <= rho_for0(c.reach_band[1])
     grid = r.obstacle_map() if c.use_map else None
-    if grid is not None and not in_band:
-        drove = yield from place_base_mapped(ctx, v, grid)
-        if drove:
+    if grid is not None:
+        for _ in range(3):                     # a drive can fall short (blocked, slipping): re-plan
+            if in_band:
+                break
+            drove = yield from place_base_mapped(ctx, v, grid)
             v = yield from localize(ctx)
             if v is None:
                 raise BottleLost("lost the bottle while driving")
             p = v.position
+            in_band = rho_for0(c.reach_band[0]) <= math.hypot(p[0], p[1]) <= rho_for0(c.reach_band[1])
+            if not drove:
+                break
+        if not in_band:
+            # the map has no clear spot: only drive straight at it if the map says that's clear
+            from water_bottle_robot.perception.occupancy import grasp_pose_for
+            pose = r.base_pose()
+            b = to_odom(pose, p)
+            face = math.atan2(b[1] - pose[1], b[0] - pose[0])
+            reach = math.hypot(kin.gx, kin.gy0 - c.reach_arm + lim.grasp_depth)
+            goal = (b[0] - reach * math.cos(face), b[1] - reach * math.sin(face))
+            if not grid.free_path(pose, goal):
+                raise TaskFailed("no clear way to get next to the bottle (the obstacle map is blocked)")
     rho = math.hypot(p[0], p[1])
     # radius at which the bottle sits on the arm's line with arm = a
     rho_for = lambda a: math.hypot(kin.gx, kin.gy0 - a + lim.grasp_depth)   # noqa: E731
@@ -469,6 +484,13 @@ def pickup(robot, cfg: PickupConfig = PickupConfig(), res: Result = None):
                 break
             ctx.note("MISS", f"attempt {attempt}: {why}")
             yield from back_off(ctx)
+        except TaskFailed as e:
+            ctx.note("FAIL", str(e))
+            robot.set_gripper("open")
+            robot.move("arm", 0.0, lim.arm_speed)
+            yield from ctx.settle()
+            res.ok, res.reason = False, str(e)
+            return res
         except BottleLost as e:
             ctx.note("REPLAN", f"attempt {attempt}: {e}")
             robot.move("arm", 0.0, lim.arm_speed)
