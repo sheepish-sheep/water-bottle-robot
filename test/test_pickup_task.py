@@ -205,3 +205,14 @@ def test_stop_after_a_stage(stage, moved_arm):
     res = run(r, stop_after=stage)
     assert res.ok and "stopped after" in res.reason and r.grasps == 0
     assert r.j["arm"] == 0.0
+
+
+def test_handoff_grasps_above_the_hand_and_waits_for_the_release():
+    r = FakeRobot((1.1, -0.3, 0.88))
+    res = run(r, scenario="handoff", hand_top_above_bottom=0.09)
+    names = [n for n, _ in res.log]
+    assert res.ok and "TAKE" in names and "LIFT" not in names
+    # grasp height = the bottle's bottom (mid - H/2) + hand top + 7 cm clearance
+    prepare = [s for n, s in res.log if n == "PREPARE"][-1]
+    lift = float(prepare.split()[-1])
+    assert lift + KIN.gz0 == pytest.approx(0.88 - 0.27 / 2 + 0.09 + 0.07, abs=0.02)
