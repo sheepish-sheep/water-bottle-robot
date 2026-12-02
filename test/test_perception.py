@@ -196,3 +196,49 @@ def test_auto_labels_match_the_true_bottle_in_mujoco():
     ix = max(0, min(box[2], true[2]) - max(box[0], true[0])) * max(0, min(box[3], true[3]) - max(box[1], true[1]))
     iou = ix / ((box[2] - box[0]) * (box[3] - box[1]) + (true[2] - true[0]) * (true[3] - true[1]) - ix)
     assert iou > 0.75, (box, true)
+
+
+def _table_points(cx, cy, sx, sy, h, step=0.02):
+    xs, ys = np.meshgrid(np.arange(cx - sx / 2, cx + sx / 2, step), np.arange(cy - sy / 2, cy + sy / 2, step))
+    return np.stack([xs.ravel(), ys.ravel(), np.full(xs.size, h)], 1)
+
+
+def test_grasp_pose_puts_the_bottle_on_the_arm_line():
+    from water_bottle_robot.perception.occupancy import grasp_pose_for
+    for a in np.radians([0, 37, 90, 200, 300]):
+        x, y, yaw = grasp_pose_for((1.0, 0.5), a, 0.665)
+        c, s = math.cos(yaw), math.sin(yaw)
+        bx, by = c * (1.0 - x) + s * (0.5 - y), -s * (1.0 - x) + c * (0.5 - y)    # bottle in that base frame
+        assert bx == pytest.approx(-0.021, abs=1e-9) and by == pytest.approx(-0.665, abs=1e-9)
+
+
+def test_planner_approaches_from_the_open_side_of_the_table():
+    from water_bottle_robot.perception.occupancy import LocalMap, plan_base_pose
+    grid = LocalMap(center=(1.0, 0.0))
+    # table 0.8 x 0.5 m centered at (1.6, 0); the bottle stands near its FAR edge (x = 1.9)
+    grid.add_points(_table_points(1.6, 0.0, 0.8, 0.5, 0.74), ignore=[(1.9, 0.0)])
+    pose = plan_base_pose(grid, (1.9, 0.0), (0.0, 0.0, 0.0), reach=0.665)
+    assert pose is not None
+    x, y, yaw = pose
+    assert x > 2.0 + 0.1 or abs(y) > 0.25 + 0.15      # not on the table: behind it or off to a side
+    assert grid.free_footprint(x, y, yaw)
+    from water_bottle_robot.perception.occupancy import plan_base_route
+    wps, final = plan_base_route(grid, (1.9, 0.0), (0.0, 0.0, 0.0), reach=0.665)
+    assert final == pose
+    pts = [(0.0, 0.0)] + wps + [final[:2]]
+    for p, q in zip(pts, pts[1:]):                    # every leg of the route is clear
+        assert grid.free_path((p[0], p[1], 0.0), q)
+    # bottle on the NEAR edge: approach straight from our side, no detour
+    grid2 = LocalMap(center=(1.0, 0.0))
+    grid2.add_points(_table_points(1.6, 0.0, 0.8, 0.5, 0.74), ignore=[(1.3, 0.0)])
+    x2, y2, _ = plan_base_pose(grid2, (1.3, 0.0), (0.0, 0.0, 0.0), reach=0.665)
+    assert x2 < 1.2 and math.hypot(x2, y2) < 1.0
+
+
+def test_planner_gives_up_when_boxed_in():
+    from water_bottle_robot.perception.occupancy import LocalMap, plan_base_pose
+    grid = LocalMap(center=(1.0, 0.0))
+    for r in np.linspace(0.3, 1.2, 20):                # a ring of clutter all around the bottle
+        a = np.linspace(0, 2 * math.pi, 120)
+        grid.add_points(np.stack([1.5 + r * np.cos(a), r * np.sin(a), np.full(a.size, 0.5)], 1))
+    assert plan_base_pose(grid, (1.5, 0.0), (0.0, 0.0, 0.0), reach=0.665) is None

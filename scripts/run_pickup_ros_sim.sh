@@ -9,6 +9,10 @@
 # The sim's head camera is the 424x240 stream (f ~ 300 px): a 5 cm tag is ~15 px at 1 m, too
 # small to decode, so the head finds the 12 cm coaster and the gripper camera reads the tag.
 source "$(dirname "$0")/_env.sh"
+# rebuild first: the installed copy is NOT a link to the sources, a stale one tests old code
+(cd "$WS" && colcon build --symlink-install --base-paths "$REPO" --packages-select water_bottle_robot >/dev/null) \
+  || { echo "FAIL: colcon build"; exit 1; }
+source "$WS/install/setup.bash"
 ART=~/ros2_ws/artifacts/pickup_ros; mkdir -p "$ART"
 export MUJOCO_GL=egl
 export WBR_LOG_DIR=$ART

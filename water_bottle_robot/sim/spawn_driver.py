@@ -122,6 +122,8 @@ def fix_wheel_wait():
 
 def fix_lost_move_to():
     """
+    Also: base_translate / base_rotate move_to -> move_by (relative, like the real driver).
+
     stretch_mujoco race: each physics step reads the whole command record, marks
     the commands it used as done, and writes the whole record back. A move_to
     the driver writes in between is overwritten and silently dropped (seen as a
@@ -136,8 +138,14 @@ def fix_lost_move_to():
     original = StretchMujocoSimulator.move_to
 
     def move_to(self, actuator, pos):
-        original(self, actuator, pos)
         name = actuator.name if isinstance(actuator, Actuators) else Actuators[actuator].name
+        if name in ("base_translate", "base_rotate"):
+            # the sim driver's position mode sends base goals as ABSOLUTE positions, which the sim
+            # refuses for the continuous base joints ("Cannot set an absolute position for a
+            # continuous joint"); the real stretch_driver treats them as relative: do that
+            self.move_by(actuator, pos)
+            return
+        original(self, actuator, pos)
         for _ in range(25):
             time.sleep(0.02)
             cmd = self.data_proxies.get_command().move_to.get(name)

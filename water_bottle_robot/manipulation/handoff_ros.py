@@ -223,14 +223,17 @@ class RosRobot(RobotInterface):
             return
         pose = dict(self.pending)
         self.pending.clear()
-        speeds = [v for _, v in pose.values()]
-        if any(v is None for v in speeds):
-            if len(pose) > 1:
-                raise Abort(f"can't send joints with and without speeds in one goal: {pose}")
-            goal = {k: p for k, (p, _) in pose.items()}          # gripper alone: driver default speed
-        else:
-            goal = {k: (p, v) for k, (p, v) in pose.items()}     # every joint has an explicit speed
-        self._send(goal)
+        # A goal can't mix joints with and without speeds (a missing speed reaches the motors as
+        # "no limit"), so the speed-less ones (the gripper, at the driver's default speed) go first,
+        # as a goal of their own
+        plain = {k: p for k, (p, v) in pose.items() if v is None}
+        timed = {k: (p, v) for k, (p, v) in pose.items() if v is not None}
+        if plain:
+            self._send(plain)
+            if timed:
+                time.sleep(0.25)                                  # the driver rejects goals < 0.2 s apart
+        if timed:
+            self._send(timed)
 
     def _send(self, goal):
         """Send one goal, retrying while the driver rejects it. Returns the accepted goal handle."""
