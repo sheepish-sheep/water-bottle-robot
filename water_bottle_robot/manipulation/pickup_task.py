@@ -61,6 +61,7 @@ class PickupConfig:
                                                  # the head camera's distance can be a few cm off)
     turn_speed: float = 0.4                      # rad/s
     use_map: bool = True                         # plan the base route on the robot's obstacle map, if it has one
+    survey_dwell: float = 0.45                   # s per head pose when mapping around the bottle
     drive_speed: float = 0.12                    # m/s
     # reach (closed loop)
     arm_step: float = 0.06                       # m per closed-loop step
@@ -204,11 +205,33 @@ def drive_route(ctx: Ctx, waypoints, final):
         yield from ctx.settle()
 
 
+def survey(ctx: Ctx, v):
+    """Look around the bottle (and down toward the floor in between) so the obstacle map has
+    the table and anything on the way, before planning a route."""
+    r, c = ctx.robot, ctx.cfg
+    ctx.note("SURVEY", "mapping around the bottle")
+    ctx.track = False
+    try:
+        pan0, tilt0 = r.joint("head_pan"), r.joint("head_tilt")
+        for dt in (0.0, -0.3):
+            for dp in (-0.5, -0.25, 0.0, 0.25, 0.5):
+                r.move("head_pan", pan0 + dp, 2.0)
+                r.move("head_tilt", tilt0 + dt, 2.0)
+                yield from ctx.settle(4.0)
+                yield from ctx.pause(c.survey_dwell)
+    finally:
+        ctx.track = True
+    r.look_at(v.position)
+    yield from ctx.settle(4.0)
+
+
 def place_base_mapped(ctx: Ctx, v, grid):
     """Plan a clear route to a grasp pose with the obstacle map (any side of a table). Returns
     True if it drove one, False if the map shows no need / no route (caller falls back)."""
     from water_bottle_robot.perception.occupancy import plan_base_route
     r, c, kin, lim = ctx.robot, ctx.cfg, ctx.cfg.kin, ctx.cfg.lim
+    yield from survey(ctx, v)
+    v = r.bottle() or v
     pose = r.base_pose()
     b = to_odom(pose, v.position)
     reach = -(kin.gy0 - c.reach_arm + lim.grasp_depth)            # base center -> bottle along -y

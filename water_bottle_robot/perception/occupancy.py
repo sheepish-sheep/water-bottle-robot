@@ -66,6 +66,23 @@ class LocalMap:
         ok = (ii >= 0) & (ii < self.n) & (jj >= 0) & (jj < self.n)
         self.hits[ii[ok], jj[ok]] = 0
 
+    def clear_capsule(self, a, b, r):
+        """Forget obstacles within r of the segment a-b (the robot's own arm, seen by its head)."""
+        a, b = np.asarray(a[:2], float), np.asarray(b[:2], float)
+        lo, hi = np.minimum(a, b) - r, np.maximum(a, b) + r
+        i0, j0 = self.cell(*lo)
+        i1, j1 = self.cell(*hi)
+        i0, j0, i1, j1 = max(i0, 0), max(j0, 0), min(i1 + 1, self.n), min(j1 + 1, self.n)
+        if i0 >= i1 or j0 >= j1:
+            return
+        ii, jj = np.mgrid[i0:i1, j0:j1]
+        px = self.origin[0] + (ii + 0.5) * self.res
+        py = self.origin[1] + (jj + 0.5) * self.res
+        ab = b - a
+        t = np.clip(((px - a[0]) * ab[0] + (py - a[1]) * ab[1]) / max(1e-9, ab @ ab), 0, 1)
+        d = np.hypot(px - (a[0] + t * ab[0]), py - (a[1] + t * ab[1]))
+        self.hits[ii[d <= r], jj[d <= r]] = 0
+
     def occupied(self, min_hits=2):
         return self.hits >= min_hits
 

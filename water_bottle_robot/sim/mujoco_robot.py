@@ -51,14 +51,14 @@ class SimCamera:
         m = robot.m
         self.cam = m.camera(spec.mj_camera).id
         self.renderer = mujoco.Renderer(m, spec.height, spec.width)
+        # Depth by ray casting (mj_multiRay), not rendering: MuJoCo's depth render needs an OpenGL
+        # extension this VM's EGL lacks (it returns one constant value everywhere).
+        self.depth_stride = 4
         self.depth_renderer = None
-        if spec.depth:
-            self.depth_renderer = mujoco.Renderer(m, spec.height, spec.width)
-            self.depth_renderer.enable_depth_rendering()
         self.seg_renderer = None
         self._seg, self._oracle_k = None, 0
         det = spec.detector
-        if det == "oracle" or (spec.depth and robot.depth_mode == "clear"):
+        if det == "oracle":
             self.seg_renderer = mujoco.Renderer(m, spec.height, spec.width)
             self.seg_renderer.enable_segmentation_rendering()
         if det == "oracle":
@@ -76,6 +76,25 @@ class SimCamera:
         d = self.r.d
         R = d.cam_xmat[self.cam].reshape(3, 3) @ np.diag([1.0, -1.0, -1.0])
         return R, d.cam_xpos[self.cam].copy()
+
+    def ray_depth(self, R, p):
+        """Depth image (m, 0 = no return) at 1/depth_stride resolution, by ray casting, and its
+        intrinsics. Rays that hit the bottle read 0.5 m deeper when it's 'clear' (a depth camera
+        sees through clear plastic)."""
+        s_, sp = self.depth_stride, self.spec
+        vs, us = np.mgrid[0:sp.height:s_, 0:sp.width:s_]
+        K = self.K
+        dirs = np.stack([(us - K.cx) / K.fx, (vs - K.cy) / K.fy, np.ones(us.shape)], -1).reshape(-1, 3)
+        vec = (dirs @ R.T).ravel()
+        n = dirs.shape[0]
+        gid = np.zeros(n, np.int32)
+        dist = np.zeros(n, np.float64)
+        mujoco.mj_multiRay(self.r.m, self.r.d, np.asarray(p, float).copy(), vec, None, 1, -1, gid, dist, n, 6.0)
+        dist[(dist < 0) | (dist > 6.0)] = 0.0                     # (z = 1 in the camera: distance = depth)
+        if self.r.depth_mode == "clear":
+            dist[np.isin(gid, self.r.bottle_geoms) & (dist > 0)] += 0.5
+        Ks = Intrinsics(K.fx / s_, K.fy / s_, K.cx / s_, K.cy / s_, us.shape[1], us.shape[0])
+        return dist.reshape(us.shape).astype(np.float32), Ks
 
     def bottle_mask(self):
         seg = self._seg
@@ -114,22 +133,17 @@ class SimCamera:
             self._seg = self.seg_renderer.render()
             from water_bottle_robot.perception.views import quarter_turns_for_up
             self._oracle_k = quarter_turns_for_up(up) or 0
-        depth = None
-        if self.depth_renderer is not None:
-            self.depth_renderer.update_scene(d, camera=self.cam)
-            depth = self.depth_renderer.render().astype(np.float32)
-            depth = self.r.depth_model(depth, self)
-        if depth is not None and self.r.map is not None and self.r.arm_stowed():
-            # (only while the arm is in: the head camera would see the arm itself as an obstacle)
+        depth = depth_small = None
+        if self.spec.depth:
+            depth_small, K_small = self.ray_depth(R, p)
+            s_ = self.depth_stride
+            depth = np.repeat(np.repeat(depth_small, s_, 0), s_, 1)[:self.spec.height, :self.spec.width]
+        if depth_small is not None and self.r.map is not None:
             # obstacles for the base planner: everything but the bottle and the robot itself
-            bx, by, _ = self.r.base_pose()
-            ignore = [(bx, by)]
             e = tracker.estimate(t)
-            if e is not None:
-                ignore.append(tuple(e.position[:2]))
-            self.r.map.add_depth(depth, self.K, R, p,
-                                 ignore=[ignore[-1]] if len(ignore) > 1 else [], stride=8)
-            self.r.map.clear_disk(bx, by, 0.36)                    # the robot's own body
+            ignore = [tuple(e.position[:2])] if e is not None else []
+            self.r.map.add_depth(depth_small, K_small, R, p, ignore=ignore, stride=2)
+            self.r.clear_self_from_map()
         m = self.pipeline.process(bgr, self.K, up, depth=depth, stamp=t)
         self.last = m
         if m is None:
@@ -220,17 +234,18 @@ class SimStretch(PickupRobot):
     def obstacle_map(self):
         return self.map
 
-    def arm_stowed(self):
-        return self.joint("arm") < 0.03 and self.joint("wrist_yaw") > 2.5
+    def clear_self_from_map(self):
+        """The head camera sees the robot's own base, arm and gripper: erase them (whatever pose
+        they're in: base disk + a capsule from the mast along the arm to past the gripper)."""
+        bx, by, yaw = self.base_pose()
+        c, s = math.cos(yaw), math.sin(yaw)
+        self.map.clear_disk(bx, by, 0.36)
+        gx, gy = -0.021, -0.415 - self.joint("arm") - 0.12           # grasp point + fingertips
+        self.map.clear_capsule((bx + c * gx - s * (-0.1), by + s * gx + c * (-0.1)),
+                               (bx + c * gx - s * gy, by + s * gx + c * gy), 0.14)
 
     def depth_model(self, depth, cam):
-        """What the depth camera reports on the bottle. "clear": it sees through clear plastic, so
-        the bottle's pixels read ~0.5 m deeper (the realistic failure the pipeline must reject)."""
-        if self.depth_mode == "clear":
-            mask = cam.bottle_mask()
-            if mask is not None:
-                depth = depth.copy()
-                depth[mask] += 0.5
+        """(kept for compatibility: the clear-plastic effect is applied in SimCamera.ray_depth)"""
         return depth
 
     # ---------------- commands ----------------
@@ -343,6 +358,7 @@ class SimStretch(PickupRobot):
                     self.base_goal = None
                 return True
             yield
+        self.base_goal = None            # blocked / stuck: stop the base rather than keep pushing
         return False
 
     def wait_gripper(self, timeout=3.0):
