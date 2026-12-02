@@ -77,6 +77,7 @@ def draw(bgr, m, fps, name):
 
 def main(argv=None):
     import rclpy
+    import rclpy.duration
     import rclpy.time
     import tf2_ros
     from cv_bridge import CvBridge
@@ -138,7 +139,13 @@ def main(argv=None):
                 return
             frame = msg.header.frame_id
             try:
-                tf = n.tf_buffer.lookup_transform(n.fixed_frame, frame, rclpy.time.Time())
+                # the camera's pose WHEN THE IMAGE WAS TAKEN: with the latest transform instead, a
+                # frame captured while the base moved lands a few cm off (and the tracker re-locks)
+                try:
+                    tf = n.tf_buffer.lookup_transform(n.fixed_frame, frame, rclpy.time.Time.from_msg(msg.header.stamp),
+                                                      timeout=rclpy.duration.Duration(seconds=0.1))
+                except Exception:
+                    tf = n.tf_buffer.lookup_transform(n.fixed_frame, frame, rclpy.time.Time())
             except Exception as e:
                 n.get_logger().warn(f"{self.name}: no TF {n.fixed_frame} <- {frame}: {e}", throttle_duration_sec=5.0)
                 return
