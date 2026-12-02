@@ -2,9 +2,9 @@
 Find and pick up a water bottle on the real Stretch (or the MuJoCo ROS sim), with
 both cameras. Same task logic as the MuJoCo sim (pickup_task.py).
 
-    # robot: driver (position mode), cameras, the localizer, then this
-    ros2 launch stretch_core stretch_driver.launch.py mode:=position
-    ros2 launch stretch_core d435i_low_resolution.launch.py        # head camera (+ aligned depth)
+    # robot: driver (position mode, publishing odom), cameras, the localizer, then this
+    ros2 launch stretch_core stretch_driver.launch.py mode:=position broadcast_odom_tf:=True
+    ros2 launch stretch_core d435i_high_resolution.launch.py       # head camera 1280x720 (+ aligned depth)
     ros2 launch stretch_core d405_basic.launch.py                  # gripper camera
     ros2 run water_bottle_robot bottle_localizer --ros-args -p diameter:=0.047 \\
         -p head.detector:=aruco:10@0.05 -p gripper.detector:=aruco:10@0.05
@@ -178,6 +178,15 @@ def main(argv=None):
         problem = preflight(homed, False, 1)
         if problem or robot.runstopped:
             print(problem or "run-stop is pressed")
+            return 1
+        try:
+            robot.base_pose()
+        except Exception:
+            print("no odom -> base_link transform: start the driver with broadcast_odom_tf:=True")
+            return 1
+        if robot.state.get("frame") != "odom":
+            print(f"the localizer is tracking in '{robot.state.get('frame')}', not odom: restart it after the "
+                  "driver is publishing odom (broadcast_odom_tf:=True)")
             return 1
         node.switch_to_position_mode()
         if not args.yes:

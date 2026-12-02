@@ -125,7 +125,7 @@ This starts Hello Robot's MuJoCo driver with a table and a marked bottle, then
 ### Real robot, in stages
 
 ```bash
-ros2 launch stretch_core stretch_driver.launch.py mode:=position           # 1
+ros2 launch stretch_core stretch_driver.launch.py mode:=position broadcast_odom_tf:=True   # 1 (odom: off by default)
 ros2 launch stretch_core d435i_high_resolution.launch.py                   # 2 head camera (1280x720)
 ros2 launch stretch_core d405_basic.launch.py                              # 3 gripper camera
 ros2 run water_bottle_robot bottle_localizer --ros-args -p diameter:=0.047 \

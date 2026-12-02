@@ -188,6 +188,7 @@ def main(argv=None):
             self.create_service(Trigger, "/bottle/reset", self.on_reset)
             self.create_timer(0.1, self.publish)
             self._checked_frame = False
+            self._t_start = time.time()
 
         def on_reset(self, req, resp):
             with self.lock:
@@ -198,10 +199,14 @@ def main(argv=None):
         def publish(self):
             if not self._checked_frame:
                 if not self.tf_buffer.can_transform(self.fixed_frame, "base_link", rclpy.time.Time()):
-                    if self.fixed_frame != "base_link" and self.get_clock().now().nanoseconds > 0:
-                        self.get_logger().warn(f"no '{self.fixed_frame}' frame in TF: using base_link "
-                                               "(the estimate then moves with the robot)",
-                                               throttle_duration_sec=10.0)
+                    if self.fixed_frame != "base_link" and time.time() - self._t_start > 5.0:
+                        # stretch_driver only publishes odom with broadcast_odom_tf:=True
+                        self.get_logger().warn(f"no '{self.fixed_frame}' frame in TF after 5 s: using base_link. "
+                                               "The estimate then moves with the robot; start the driver with "
+                                               "broadcast_odom_tf:=True for pickup_ros.")
+                        with self.lock:
+                            self.fixed_frame = "base_link"
+                            self.tracker.reset()
                     return
                 self._checked_frame = True
             with self.lock:
