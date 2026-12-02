@@ -5,6 +5,8 @@ short spec string (so a ROS parameter or a command-line flag can pick one):
     yolo:yolo11n_320_openvino_model          YOLO (COCO "bottle"), any ultralytics format:
     yolo:yolo11n.pt@320                       .pt (PyTorch), .onnx, or an OpenVINO model folder.
                                               "@320" = input size (default 320, see below).
+    yolo:best.pt@320#0                        "#0" = class id to keep (a model fine-tuned on your
+                                              bottle: 0; COCO "bottle" = 39, the default).
     aruco:10                                  an ArUco marker (DICT_6X6_250, Stretch's dictionary)
     aruco:10,11@0.03                          on the bottle; "@0.03" = marker side (m).
     aruco:20@0.12/0,0.12,0.11                 a marker NEXT TO the bottle (a "coaster"/mat marking a
@@ -191,7 +193,10 @@ def make_detector(spec, bottle_radius=0.0235):
     kind, _, rest = spec.partition(":")
     arg, _, opt = rest.partition("@")
     if kind == "yolo":
-        return YoloDetector(arg or "yolo11n.pt", imgsz=int(opt) if opt else 320)
+        rest2, _, cls = rest.partition("#")
+        arg, _, opt = rest2.partition("@")
+        return YoloDetector(arg or "yolo11n.pt", imgsz=int(opt) if opt else 320,
+                            classes=(int(cls),) if cls else (COCO_BOTTLE,))
     if kind == "aruco":
         ids = tuple(int(v) for v in arg.split(",")) if arg else (10,)
         size, _, off = opt.partition("/")

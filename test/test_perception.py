@@ -156,3 +156,43 @@ def test_camera_to_fixed_rotates_the_covariance():
     p, C = camera_to_fixed((0, 0, 2.0), (0.01, 0.01, 0.1), R, (0.1, 0, 1.0))
     assert p == pytest.approx((2.1, 0, 1.0))
     assert C[0, 0] == pytest.approx(0.01)                       # the camera's depth error is along fixed x
+
+
+def test_auto_labels_match_the_true_bottle_in_mujoco():
+    """collect_bottle_data's boxes (from the mat's marker) vs the bottle's true pixels
+    (segmentation), in the head and gripper cameras of the MuJoCo Stretch."""
+    import os
+    os.environ.setdefault("MUJOCO_GL", "egl")
+    mujoco = pytest.importorskip("mujoco")
+    from water_bottle_robot.sim.pickup_scene import PickupScene, TableSpec, build_pickup_model, place_bottle
+    from water_bottle_robot.tools.collect_bottle_data import cylinder_box, marker_pose
+    try:
+        sc = PickupScene(look="clear,coaster", table=TableSpec(x=0.95, y=0.0, height=0.74), bottle_xy=(0.85, 0.05))
+        m, info = build_pickup_model(sc)
+        d = mujoco.MjData(m)
+        place_bottle(m, d, sc)
+        d.qpos[m.joint("joint_head_tilt").qposadr[0]] = -0.65
+        mujoco.mj_forward(m, d)
+        W, H = 1280, 720
+        r = mujoco.Renderer(m, H, W)
+    except Exception as e:
+        pytest.skip(f"MuJoCo rendering unavailable: {e}")
+    cam = m.camera("d435i_camera_rgb").id
+    f = (H / 2) / math.tan(math.radians(m.cam_fovy[cam]) / 2)
+    Kc = Intrinsics(f, f, (W - 1) / 2, (H - 1) / 2, W, H)
+    r.update_scene(d, camera=cam)
+    bgr = r.render()[:, :, ::-1].copy()
+    r.enable_segmentation_rendering()
+    r.update_scene(d, camera=cam)
+    seg = r.render()
+    r.close()
+    pose = marker_pose(bgr, Kc, sc.coaster_id, sc.coaster_size)
+    assert pose is not None
+    view = UprightView.make(Kc, pose[0][:, 2])
+    box = cylinder_box(*pose, Kc, (0, sc.coaster_offset), sc.bottle.radius, sc.bottle.total_height, view=view)
+    mask = np.rot90(np.isin(seg[..., 0], info["bottle_geoms"]) & (seg[..., 1] == mujoco.mjtObj.mjOBJ_GEOM), view.k)
+    ys, xs = np.nonzero(mask)
+    true = (xs.min(), ys.min(), xs.max() + 1, ys.max() + 1)
+    ix = max(0, min(box[2], true[2]) - max(box[0], true[0])) * max(0, min(box[3], true[3]) - max(box[1], true[1]))
+    iou = ix / ((box[2] - box[0]) * (box[3] - box[1]) + (true[2] - true[0]) * (true[3] - true[1]) - ix)
+    assert iou > 0.75, (box, true)

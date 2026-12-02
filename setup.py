@@ -35,6 +35,7 @@ setup(
             "pickup_ros = water_bottle_robot.manipulation.pickup_ros:main",
             "pickup_sim = water_bottle_robot.sim.pickup_sim:main",
             "export_detector = water_bottle_robot.tools.export_detector:main",
+            "collect_bottle_data = water_bottle_robot.tools.collect_bottle_data:main",
             # sim test tools
             "nav_goal_test = water_bottle_robot.tools.nav_goal_test:main",
             "contact_replay = water_bottle_robot.tools.contact_replay:main",
