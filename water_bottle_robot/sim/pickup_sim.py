@@ -48,8 +48,10 @@ class Trial:
     time_limit: float = 300.0
 
 
-def random_trial(rng: random.Random, seed, look, head_detector, gripper_detector="", depth="opaque"):
+def random_trial(rng: random.Random, seed, look, head_detector, gripper_detector="", depth="opaque",
+                 senses_holding=True):
     return Trial(look=look, head_detector=head_detector, gripper_detector=gripper_detector,
+                 senses_holding=senses_holding,
                  table_dist=rng.uniform(1.0, 2.0), table_dir=rng.uniform(-math.pi, math.pi),
                  table_yaw=rng.uniform(-0.5, 0.5), bottle_edge=rng.uniform(0.08, 0.18),
                  bottle_slide=rng.uniform(-0.2, 0.2), table_height=rng.uniform(0.6, 0.8),
@@ -70,9 +72,12 @@ def scene_for(t: Trial):
                        coaster_yaw=yaw)
 
 
-def _detector(spec, radius):
+def _detector(spec, radius, sc=None):
     if spec == "oracle":
         return "oracle"
+    if spec == "collar":
+        from water_bottle_robot.sim.pickup_scene import collar_detector_spec
+        spec = collar_detector_spec(sc)
     from water_bottle_robot.perception.detection import make_detector
     return make_detector(spec, bottle_radius=radius)
 
@@ -87,8 +92,8 @@ def run_trial(t: Trial, video=None, verbose=False, cfg=None):
 
     sc = scene_for(t)
     # detectors FIRST (they crash if loaded after MuJoCo's EGL renderer)
-    hd = _detector(t.head_detector, sc.bottle.radius)
-    gd = _detector(t.gripper_detector or t.head_detector, sc.bottle.radius)
+    hd = _detector(t.head_detector, sc.bottle.radius, sc)
+    gd = _detector(t.gripper_detector or t.head_detector, sc.bottle.radius, sc)
     for det in (hd, gd):
         if det != "oracle":
             det.detect(np.zeros((480, 640, 3), np.uint8))
@@ -260,6 +265,8 @@ def main(argv=None):
     ap.add_argument("--detector", default="aruco:10@0.05", help="head camera detector spec (or 'oracle')")
     ap.add_argument("--gripper-detector", default="", help="gripper camera detector spec (default: same)")
     ap.add_argument("--depth", default="opaque", choices=["opaque", "clear"])
+    ap.add_argument("--no-holding-sense", action="store_true",
+                    help="like our real gripper: the grasp is checked by vision only")
     ap.add_argument("--trials", type=int, default=0)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--video")
@@ -269,7 +276,8 @@ def main(argv=None):
         rng = random.Random(args.seed)
         results = []
         for i in range(args.trials):
-            t = random_trial(rng, args.seed * 1000 + i, args.look, args.detector, args.gripper_detector, args.depth)
+            t = random_trial(rng, args.seed * 1000 + i, args.look, args.detector, args.gripper_detector, args.depth,
+                             not args.no_holding_sense)
             r = run_trial(t)
             results.append(r)
             bad = [k for k, v in r["checks"].items() if not v]
@@ -281,7 +289,8 @@ def main(argv=None):
         n = sum(r["passed"] for r in results)
         print(f"\n{n}/{len(results)} passed  (details: {args.out})")
         return 0 if n == len(results) else 1
-    t = random_trial(random.Random(args.seed), args.seed, args.look, args.detector, args.gripper_detector, args.depth)
+    t = random_trial(random.Random(args.seed), args.seed, args.look, args.detector, args.gripper_detector, args.depth,
+                     not args.no_holding_sense)
     r = run_trial(t, video=args.video, verbose=True)
     return 0 if r["passed"] else 1
 

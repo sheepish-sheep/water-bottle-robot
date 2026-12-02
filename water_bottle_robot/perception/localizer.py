@@ -21,7 +21,8 @@ import numpy as np
 class TrackerConfig:
     q: float = 0.05            # m/sqrt(s): how fast the bottle may wander (person-held)
     gate: float = 16.0         # chi-square, 3 dof (~99.9%): reject measurements farther than this
-    reacquire_after: int = 4   # consecutive rejected-but-consistent measurements -> restart there
+    reacquire_after: int = 8   # consecutive rejected-but-consistent measurements -> restart there
+                               # (high: a marker read through a clear bottle can give a few in a row)
     init_sigma: float = 0.5    # m, before the first measurement
     max_age: float = 3.0       # s without a measurement -> estimate is "lost"
     # Errors that DON'T average out (a slightly wrong diameter, a camera calibration offset): the

@@ -145,9 +145,9 @@ def test_tracker_rejects_outliers_and_reacquires_a_moved_bottle():
         tr.update(a, R, i * 0.1, "head")
     assert not tr.update(b, R, 1.1, "head")                       # one wild measurement: rejected
     assert np.linalg.norm(tr.estimate(1.1).position - a) < 0.01
-    for i in range(4):
+    for i in range(8):
         tr.update(b, R, 1.2 + i * 0.1, "head")                     # it keeps saying b: the bottle moved
-    assert np.linalg.norm(tr.estimate(1.6).position - b) < 0.01
+    assert np.linalg.norm(tr.estimate(2.0).position - b) < 0.01
     assert tr.estimate(10.0) is None                               # nothing for a long time: lost
 
 
