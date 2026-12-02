@@ -147,7 +147,7 @@ class SimStretch(PickupRobot):
     dt = CTRL_DT
 
     def __init__(self, m, d, bottle_geoms, cameras, diameter, rng=None, tracker_cfg: Optional[TrackerConfig] = None,
-                 depth_mode="opaque"):
+                 depth_mode="opaque", senses_holding=True):
         self.m, self.d = m, d
         self.rng = rng or np.random.default_rng(0)
         self.bottle_geoms = list(bottle_geoms)
@@ -162,6 +162,7 @@ class SimStretch(PickupRobot):
         self.closed_empty = -0.011
         self.tracker = BottleTracker(tracker_cfg or TrackerConfig())
         self.depth_mode = depth_mode   # "opaque" (depth sees the bottle) | "clear" (sees through it)
+        self.senses_holding = senses_holding   # False = like our real gripper: vision must check the grasp
         self.cameras = [SimCamera(self, CameraSpec(**c) if isinstance(c, dict) else c, diameter, self.rng)
                         for c in cameras]
         self.log = []

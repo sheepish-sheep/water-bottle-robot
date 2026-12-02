@@ -1,0 +1,240 @@
+"""
+ROS 2 node: find the bottle with BOTH cameras (head D435i + gripper D405) and
+publish one fused estimate in a fixed frame.
+
+    ros2 run water_bottle_robot bottle_localizer                       # defaults: real robot topics, YOLO
+    ros2 run water_bottle_robot bottle_localizer --ros-args \\
+        -p head.detector:=aruco:10@0.05 -p gripper.detector:=aruco:10@0.05 -p diameter:=0.047
+    ros2 run water_bottle_robot bottle_localizer --ros-args -p sim:=true   # stretch_simulation topic names
+
+Each camera runs in its own worker thread on the NEWEST frame only (a slow detector
+never queues up old images or blocks the other camera):
+    frame -> upright view (TF "up") -> detector -> 3D measurement + uncertainty (measure.py)
+          -> TF into the fixed frame -> BottleTracker (localizer.py, shared, locked)
+
+Publishes
+  /bottle/state            std_msgs/String (JSON): position + covariance in fixed_frame, age, which
+                           cameras see it, detector fps/ms per camera. What pickup_ros reads.
+  /bottle/estimate         geometry_msgs/PoseWithCovarianceStamped (for RViz)
+  /bottle/debug/head       sensor_msgs/Image, annotated (and /bottle/debug/gripper), if debug_images
+Service
+  /bottle/reset            std_srvs/Trigger: forget the bottle
+
+Parameters (per camera: head.* and gripper.*)
+  <cam>.enabled            true
+  <cam>.image_topic        /camera/color/image_raw | /gripper_camera/color/image_rect_raw
+  <cam>.info_topic         /camera/color/camera_info | /gripper_camera/color/camera_info
+  <cam>.depth_topic        /camera/aligned_depth_to_color/image_raw | "" (no depth)
+  <cam>.detector           detector spec (perception/detection.py), default "yolo:yolo11n.pt@320";
+                           use an exported OpenVINO model on the robot (export_detector)
+  <cam>.max_rate           Hz cap for the detector on this camera
+  diameter                 m, the bottle's (width-based distance depends on it)
+  fixed_frame              odom (falls back to base_link if odom isn't in TF)
+  q                        m/sqrt(s), how fast the bottle may wander (person-held ~0.05, table ~0.01)
+"""
+import json
+import threading
+import time
+
+import numpy as np
+
+from water_bottle_robot.perception.bottle_geometry import Intrinsics
+from water_bottle_robot.perception.localizer import BottleTracker, TrackerConfig, camera_to_fixed
+from water_bottle_robot.perception.measure import CameraPipeline
+
+DEFAULTS = {
+    "head": dict(image_topic="/camera/color/image_raw", info_topic="/camera/color/camera_info",
+                 depth_topic="/camera/aligned_depth_to_color/image_raw", max_rate=8.0),
+    "gripper": dict(image_topic="/gripper_camera/color/image_rect_raw", info_topic="/gripper_camera/color/camera_info",
+                    depth_topic="", max_rate=15.0),
+}
+SIM_TOPICS = {
+    "head": dict(image_topic="/camera/color/image_raw", info_topic="/camera/color/camera_info",
+                 depth_topic="/camera/depth/image_rect_raw"),
+    "gripper": dict(image_topic="/gripper_camera/image_raw", info_topic="/gripper_camera/camera_info", depth_topic=""),
+}
+
+
+def quat_to_R(x, y, z, w):
+    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                     [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+
+
+def draw(bgr, m, fps, name):
+    import cv2
+    img = bgr.copy()
+    if m is not None:
+        x1, y1, x2, y2 = (int(v) for v in m.box_raw)
+        cv2.rectangle(img, (x1, y1), (x2, y2), (0, 200, 0), 2)
+        cv2.putText(img, f"{m.method} {m.point[2] * 100:.0f}cm +-{m.sigma[2] * 100:.0f}", (x1, max(14, y1 - 4)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 200, 0), 1)
+    cv2.putText(img, f"{name} {fps:.1f} fps", (5, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2)
+    return img
+
+
+def main(argv=None):
+    import rclpy
+    import rclpy.time
+    import tf2_ros
+    from cv_bridge import CvBridge
+    from geometry_msgs.msg import PoseWithCovarianceStamped
+    from rclpy.node import Node
+    from rclpy.qos import QoSProfile, ReliabilityPolicy
+    from sensor_msgs.msg import CameraInfo, Image
+    from std_msgs.msg import String
+    from std_srvs.srv import Trigger
+
+    from water_bottle_robot.perception.detection import make_detector
+
+    class CameraWorker:
+        def __init__(self, node, name, cfg):
+            self.node, self.name, self.cfg = node, name, cfg
+            self.pipeline = CameraPipeline(name, make_detector(cfg["detector"], node.diameter / 2), node.diameter)
+            self.K, self.latest, self.latest_depth = None, None, None
+            self.cv = threading.Condition()
+            self.fps, self.ms, self._times = 0.0, 0.0, []
+            qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+            node.create_subscription(CameraInfo, cfg["info_topic"], self.on_info, qos)
+            node.create_subscription(Image, cfg["image_topic"], self.on_image, qos)
+            if cfg["depth_topic"]:
+                node.create_subscription(Image, cfg["depth_topic"], self.on_depth, qos)
+            self.debug = node.create_publisher(Image, f"/bottle/debug/{name}", 1) if node.debug_images else None
+            threading.Thread(target=self.loop, daemon=True).start()
+
+        def on_info(self, msg):
+            self.K = Intrinsics.from_camera_info(msg)
+
+        def on_image(self, msg):
+            with self.cv:
+                self.latest = msg
+                self.cv.notify()
+
+        def on_depth(self, msg):
+            self.latest_depth = msg
+
+        def loop(self):
+            period = 1.0 / max(0.1, self.cfg["max_rate"])
+            while rclpy.ok():
+                with self.cv:
+                    while self.latest is None:
+                        self.cv.wait(0.5)
+                    msg, self.latest = self.latest, None
+                t0 = time.monotonic()
+                try:
+                    self.process(msg)
+                except Exception as e:   # keep the worker alive; report
+                    self.node.get_logger().warn(f"{self.name}: {e}", throttle_duration_sec=5.0)
+                self._times = (self._times + [time.monotonic()])[-10:]
+                if len(self._times) > 1:
+                    self.fps = (len(self._times) - 1) / (self._times[-1] - self._times[0])
+                time.sleep(max(0.0, period - (time.monotonic() - t0)))
+
+        def process(self, msg):
+            n = self.node
+            if self.K is None:
+                return
+            frame = msg.header.frame_id
+            try:
+                tf = n.tf_buffer.lookup_transform(n.fixed_frame, frame, rclpy.time.Time())
+            except Exception as e:
+                n.get_logger().warn(f"{self.name}: no TF {n.fixed_frame} <- {frame}: {e}", throttle_duration_sec=5.0)
+                return
+            q, tr = tf.transform.rotation, tf.transform.translation
+            R = quat_to_R(q.x, q.y, q.z, q.w)
+            up = R.T @ np.array([0.0, 0.0, 1.0])            # fixed frame's up, in the camera
+            bgr = n.bridge.imgmsg_to_cv2(msg, "bgr8")
+            depth = None
+            dm = self.latest_depth
+            if dm is not None:
+                d = n.bridge.imgmsg_to_cv2(dm)
+                depth = d.astype(np.float32) / (1000.0 if d.dtype == np.uint16 else 1.0)
+                if depth.shape[:2] != bgr.shape[:2]:
+                    depth = None                             # not aligned to color: skip
+            m = self.pipeline.process(bgr, self.K, tuple(up), depth=depth, stamp=time.time())
+            self.ms = self.pipeline.last_ms
+            if m is not None:
+                z, C = camera_to_fixed(m.point, m.sigma, R, (tr.x, tr.y, tr.z))
+                with n.lock:
+                    n.tracker.update(z, C, time.time(), self.name)
+            if self.debug is not None and self.debug.get_subscription_count() > 0:
+                img = n.bridge.cv2_to_imgmsg(draw(bgr, m, self.fps, self.name), "bgr8")
+                img.header = msg.header
+                self.debug.publish(img)
+
+    class BottleLocalizer(Node):
+        def __init__(self):
+            super().__init__("bottle_localizer")
+            p = self.declare_parameter
+            sim = p("sim", False).value
+            self.diameter = p("diameter", 0.047).value
+            self.fixed_frame = p("fixed_frame", "odom").value
+            self.debug_images = p("debug_images", True).value
+            self.tracker = BottleTracker(TrackerConfig(q=p("q", 0.03).value))
+            self.lock = threading.Lock()
+            self.bridge = CvBridge()
+            self.tf_buffer = tf2_ros.Buffer()
+            self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
+            self.workers = []
+            for cam in ("head", "gripper"):
+                base = {**DEFAULTS[cam], **(SIM_TOPICS[cam] if sim else {})}
+                cfg = {k: p(f"{cam}.{k}", v).value for k, v in base.items()}
+                cfg["detector"] = p(f"{cam}.detector", "yolo:yolo11n.pt@320").value
+                if p(f"{cam}.enabled", True).value:
+                    self.workers.append(CameraWorker(self, cam, cfg))
+                    self.get_logger().info(f"{cam}: {cfg['image_topic']} with {cfg['detector']}")
+            self.pub_state = self.create_publisher(String, "/bottle/state", 10)
+            self.pub_est = self.create_publisher(PoseWithCovarianceStamped, "/bottle/estimate", 10)
+            self.create_service(Trigger, "/bottle/reset", self.on_reset)
+            self.create_timer(0.1, self.publish)
+            self._checked_frame = False
+
+        def on_reset(self, req, resp):
+            with self.lock:
+                self.tracker.reset()
+            resp.success, resp.message = True, "forgot the bottle"
+            return resp
+
+        def publish(self):
+            if not self._checked_frame:
+                if not self.tf_buffer.can_transform(self.fixed_frame, "base_link", rclpy.time.Time()):
+                    if self.fixed_frame != "base_link" and self.get_clock().now().nanoseconds > 0:
+                        self.get_logger().warn(f"no '{self.fixed_frame}' frame in TF: using base_link "
+                                               "(the estimate then moves with the robot)",
+                                               throttle_duration_sec=10.0)
+                    return
+                self._checked_frame = True
+            with self.lock:
+                e = self.tracker.estimate(time.time())
+            cams = {w.name: {"fps": round(w.fps, 1), "detect_ms": round(w.ms, 1),
+                             "method": (w.pipeline.last_box is not None)} for w in self.workers}
+            state = {"frame": self.fixed_frame, "seen": e is not None, "cameras": cams}
+            if e is not None:
+                state.update(position=e.position.tolist(), cov=e.cov.tolist(), age=round(e.age, 3),
+                             sources={k: round(v, 3) for k, v in e.sources.items()}, n=e.n,
+                             generation=e.generation, stamp=time.time())
+                msg = PoseWithCovarianceStamped()
+                msg.header.frame_id = self.fixed_frame
+                msg.header.stamp = self.get_clock().now().to_msg()
+                msg.pose.pose.position.x, msg.pose.pose.position.y, msg.pose.pose.position.z = e.position
+                msg.pose.pose.orientation.w = 1.0
+                cov = np.zeros((6, 6))
+                cov[:3, :3] = e.cov
+                cov[3:, 3:] = np.eye(3) * 1e3
+                msg.pose.covariance = cov.ravel().tolist()
+                self.pub_est.publish(msg)
+            self.pub_state.publish(String(data=json.dumps(state)))
+
+    rclpy.init(args=argv)
+    node = BottleLocalizer()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == "__main__":
+    main()

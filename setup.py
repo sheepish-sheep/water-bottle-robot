@@ -31,6 +31,10 @@ setup(
             # perception
             "offered_bottle_detector = water_bottle_robot.perception.offered_bottle_detector:main",
             "gripper_bottle_detector = water_bottle_robot.perception.gripper_bottle_detector:main",
+            "bottle_localizer = water_bottle_robot.perception.bottle_localizer:main",
+            "pickup_ros = water_bottle_robot.manipulation.pickup_ros:main",
+            "pickup_sim = water_bottle_robot.sim.pickup_sim:main",
+            "export_detector = water_bottle_robot.tools.export_detector:main",
             # sim test tools
             "nav_goal_test = water_bottle_robot.tools.nav_goal_test:main",
             "contact_replay = water_bottle_robot.tools.contact_replay:main",

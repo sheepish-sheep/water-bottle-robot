@@ -301,22 +301,43 @@ def reach(ctx: Ctx, v0):
 
 
 def grasp_and_verify(ctx: Ctx, arm_grasp):
-    r, c, lim = ctx.robot, ctx.cfg, ctx.cfg.lim
+    """Close and check we have it. Two independent checks, either can fail the grasp:
+    the gripper (stopped on something; only if the robot can sense that) and the cameras
+    (after a small lift the bottle is where the gripper is, and rose with it)."""
+    r, c, kin, lim = ctx.robot, ctx.cfg, ctx.cfg.kin, ctx.cfg.lim
+    senses = getattr(r, "senses_holding", True)
     ctx.phase("GRASP")
+    v0 = r.bottle()
     r.set_gripper("closed")
     yield from ctx.wait(r.wait_gripper())
     yield from ctx.pause(0.3)
-    if getattr(r, "senses_holding", True) and not r.gripper_holding():
+    if senses and not r.gripper_holding():
         return False, "gripper closed on nothing"
     if c.scenario == "handoff":
         return True, ""
-    # lift a little: the bottle must come with the gripper
     lift0 = r.joint("lift")
     r.move("lift", lift0 + c.verify_lift, 0.05)
     yield from ctx.settle()
     yield from ctx.pause(0.5)
-    if getattr(r, "senses_holding", True) and not r.gripper_holding():
+    if senses and not r.gripper_holding():
         return False, "bottle slipped out when lifted"
+    # vision: where the cameras see the bottle now (a fresh measurement, not the old estimate)
+    t, v = 0.0, None
+    while t < 2.0:
+        v = r.bottle()
+        if v is not None and v.age < 0.4:
+            break
+        yield
+        t += r.dt
+    if v is None or v.age >= 0.4:
+        ctx.note("VERIFY", "no fresh camera view of the bottle: trusting the gripper")
+        return True, ""
+    expect_y = kin.gy0 - arm_grasp + lim.grasp_depth
+    off = math.hypot(v.position[0] - kin.gx, v.position[1] - expect_y)
+    rose = (v.position[2] - v0.position[2]) if v0 is not None else c.verify_lift
+    ctx.note("VERIFY", f"bottle {off * 100:.1f} cm from the gripper, rose {rose * 100:+.1f} cm")
+    if off > 0.05 or rose < 0.4 * c.verify_lift:
+        return False, f"the cameras say it's not in the gripper ({off * 100:.0f} cm away, rose {rose * 100:+.0f} cm)"
     return True, ""
 
 

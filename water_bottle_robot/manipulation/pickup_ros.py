@@ -1,0 +1,217 @@
+"""
+Find and pick up a water bottle on the real Stretch (or the MuJoCo ROS sim), with
+both cameras. Same task logic as the MuJoCo sim (pickup_task.py).
+
+    # robot: driver (position mode), cameras, the localizer, then this
+    ros2 launch stretch_core stretch_driver.launch.py mode:=position
+    ros2 launch stretch_core d435i_low_resolution.launch.py        # head camera (+ aligned depth)
+    ros2 launch stretch_core d405_basic.launch.py                  # gripper camera
+    ros2 run water_bottle_robot bottle_localizer --ros-args -p diameter:=0.047 \\
+        -p head.detector:=aruco:10@0.05 -p gripper.detector:=aruco:10@0.05
+    ros2 run water_bottle_robot pickup_ros --bottle-height 0.27            # asks before moving
+
+Safety as in handoff_ros: it asks before moving, refuses when not homed or
+run-stopped, stops on Ctrl-C / the run-stop / a driver error / a stuck motion.
+The base only makes short local moves (turn in place, drive straight < 1 m):
+clear the area; long trips belong to Nav2 (navigation/).
+"""
+import argparse
+import json
+import math
+import sys
+import time
+
+import numpy as np
+
+from water_bottle_robot.manipulation.handoff_controller import Result
+from water_bottle_robot.manipulation.handoff_real import Abort, new_log
+from water_bottle_robot.manipulation.handoff_ros import RosRobot, make_node, preflight
+from water_bottle_robot.manipulation.pickup_task import PickupConfig, pickup
+from water_bottle_robot.manipulation.robot_api import BottleView, PickupRobot
+
+
+def yaw_of(q):
+    return math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+
+
+class RosPickupRobot(RosRobot, PickupRobot):
+    JOINTS = {**RosRobot.JOINTS, "head_pan": "joint_head_pan", "head_tilt": "joint_head_tilt"}
+    TOL = {**RosRobot.TOL, "head_pan": 0.06, "head_tilt": 0.06}
+    STATE_MAX_AGE = 0.5          # s: /bottle/state older than this = localizer not running
+
+    def __init__(self, node, close_pct=-80.0, holding_pct=None, log=None, gripper_speed=None, open_pct=None):
+        super().__init__(node, spot=None, close_pct=close_pct, holding_pct=holding_pct, log=log,
+                         gripper_speed=gripper_speed, open_pct=open_pct)
+        self.state, self.state_t = None, 0.0
+        self.reset_client = None
+
+    # --- the localizer ---
+    def enable_localizer(self):
+        from std_msgs.msg import String
+        from std_srvs.srv import Trigger
+        self.node.create_subscription(String, "/bottle/state", self.on_state, 10)
+        self.reset_client = self.node.create_client(Trigger, "/bottle/reset")
+
+    def on_state(self, msg):
+        with self._lock:
+            self.state, self.state_t = json.loads(msg.data), time.time()
+
+    def localizer_alive(self):
+        return self.state is not None and time.time() - self.state_t < 2.0
+
+    def _tf(self, target, source):
+        import rclpy.time
+        return self.node.tf2_buffer.lookup_transform(target, source, rclpy.time.Time())
+
+    def bottle(self):
+        with self._lock:
+            s, t = self.state, self.state_t
+        if s is None or not s.get("seen") or time.time() - t > self.STATE_MAX_AGE:
+            return None
+        try:
+            tf = self._tf("base_link", s["frame"])
+        except Exception:
+            return None
+        q, tr = tf.transform.rotation, tf.transform.translation
+        from water_bottle_robot.perception.bottle_localizer import quat_to_R
+        R = quat_to_R(q.x, q.y, q.z, q.w)
+        p = R @ np.array(s["position"]) + np.array([tr.x, tr.y, tr.z])
+        C = R @ np.array(s["cov"]) @ R.T
+        age = s["age"] + (time.time() - t)
+        return BottleView(p, C, age, {k: v + (time.time() - t) for k, v in s["sources"].items()},
+                          s.get("n", 0), s.get("generation", 0))
+
+    def forget_bottle(self):
+        from std_srvs.srv import Trigger
+        if self.reset_client is not None and self.reset_client.service_is_ready():
+            self.reset_client.call_async(Trigger.Request())
+        with self._lock:
+            self.state = None
+
+    # --- base ---
+    def base_pose(self):
+        tf = self._tf("odom", "base_link")
+        return tf.transform.translation.x, tf.transform.translation.y, yaw_of(tf.transform.rotation)
+
+    def turn_base(self, angle, speed):
+        """Rotate in place (stretch_driver's rotate_mobile_base, position mode), as its own goal."""
+        if abs(angle) < math.radians(0.5):
+            return
+        self.flush()
+        handle = self._send({"rotate_mobile_base": (float(angle), float(speed))})
+        self.base_future = handle.get_result_async()
+
+    # --- head ---
+    def look_at(self, point_base, speed=1.0):
+        """Pan/tilt from the head's own frames in TF (so it's right whatever the calibration)."""
+        try:
+            pan_tf = self._tf("base_link", "link_head_pan")
+            tilt_tf = self._tf("base_link", "link_head_tilt")
+        except Exception:
+            return
+        p = np.asarray(point_base, float)
+        a, b = pan_tf.transform.translation, tilt_tf.transform.translation
+        pan = math.atan2(p[1] - a.y, p[0] - a.x)
+        tilt = math.atan2(p[2] - b.z, math.hypot(p[0] - b.x, p[1] - b.y))
+        lo, hi = -4.04, 1.73
+        for cand in (pan, pan - 2 * math.pi, pan + 2 * math.pi):
+            if lo <= cand <= hi:
+                pan = cand
+                break
+        cur = self.joint("head_pan"), self.joint("head_tilt")
+        if abs(pan - cur[0]) > 0.04 or abs(tilt - cur[1]) > 0.04:   # don't spam the driver with tiny moves
+            self.move("head_pan", pan, speed)
+            self.move("head_tilt", max(-1.5, min(0.7, tilt)), speed)
+
+    def lift_effort(self):
+        return float(self._js("joint_lift")[2])
+
+
+def main(argv=None):
+    from rclpy.utilities import remove_ros_args
+    argv = remove_ros_args(sys.argv if argv is None else ["pickup_ros"] + list(argv))[1:]
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--scenario", default="table", choices=["table", "handoff"])
+    ap.add_argument("--bottle-height", type=float, default=0.27, help="m, the bottle's total height")
+    ap.add_argument("--hand-top", type=float, default=None,
+                    help="handoff: m above the bottle's BOTTOM where the person's hand tops out")
+    ap.add_argument("--speed", type=float, default=0.5, help="fraction of the default speeds")
+    ap.add_argument("--close-pct", type=float, default=-80.0)
+    ap.add_argument("--holding-pct", type=float, default=None,
+                    help="gripper pct above which closed = holding. Default: none (checked with the cameras)")
+    ap.add_argument("--no-drive", action="store_true", help="never drive the base, only turn in place")
+    ap.add_argument("--yes", action="store_true")
+    args = ap.parse_args(argv)
+
+    import dataclasses
+    cfg = PickupConfig(scenario=args.scenario, bottle_height=args.bottle_height,
+                       hand_top_above_bottom=args.hand_top)
+    s = args.speed
+    cfg.lim = dataclasses.replace(cfg.lim, lift_speed=cfg.lim.lift_speed * s, arm_speed=cfg.lim.arm_speed * s,
+                                  arm_approach_speed=cfg.lim.arm_approach_speed * s,
+                                  wrist_speed=cfg.lim.wrist_speed * s)
+    cfg.drive_speed *= s
+    cfg.turn_speed *= s
+    if args.no_drive:
+        cfg.reach_band = (cfg.lim.arm_reach_min, cfg.kin.arm_max - cfg.lim.arm_headroom)
+
+    print("connecting to the driver ...")
+    node, Bool = make_node()
+    log_path, log_file, log = new_log(["t", "phase", "lift", "arm", "wrist_yaw", "finger_rad", "arm_effort_pct"])
+    robot = RosPickupRobot(node, args.close_pct, args.holding_pct, log)
+    robot.enable_localizer()
+    homed = []
+    node.create_subscription(Bool, "/is_runstopped", lambda m: setattr(robot, "runstopped", bool(m.data)), 1)
+    node.create_subscription(Bool, "/is_homed", lambda m: homed.append(bool(m.data)), 1)
+    try:
+        t0 = time.time()
+        while (not node.joint_state.name or not robot.localizer_alive()) and time.time() - t0 < 10.0:
+            time.sleep(0.1)
+        if not node.joint_state.name:
+            print("no /stretch/joint_states from the driver after 10 s")
+            return 1
+        if not robot.localizer_alive():
+            print("no /bottle/state: start bottle_localizer first")
+            return 1
+        problem = preflight(homed, False, 1)
+        if problem or robot.runstopped:
+            print(problem or "run-stop is pressed")
+            return 1
+        node.switch_to_position_mode()
+        if not args.yes:
+            print("\nThe robot will look around, TURN and DRIVE its base (short moves), raise the lift and")
+            print("reach out to its right. Clear ~1.5 m around it; keep a hand on the run-stop.")
+            if input("Type 'go' to start: ").strip().lower() != "go":
+                print("cancelled; nothing moved.")
+                return 0
+        res = Result()
+        gen = pickup(robot, cfg, res)
+        start, shown = time.time(), 0
+        for _ in gen:
+            robot.check_safety()
+            while shown < len(res.log):
+                name, note = res.log[shown]
+                print(f"[{time.time() - start:6.1f}s] {name} {note}", flush=True)
+                shown += 1
+            robot.phase = res.phase
+            robot.sample(time.time() - start)
+            time.sleep(robot.dt)
+        for name, note in res.log[shown:]:
+            print(f"[{time.time() - start:6.1f}s] {name} {note}")
+        print("\nRESULT:", "OK" if res.ok else f"FAILED in {res.phase}: {res.reason}")
+        return 0 if res.ok else 3
+    except Abort as e:
+        print("\nABORTED:", e)
+        robot.halt()
+        return 4
+    except KeyboardInterrupt:
+        print("\nCtrl-C: stopping.")
+        robot.halt()
+        return 4
+    finally:
+        log_file.close()
+        print("log:", log_path)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

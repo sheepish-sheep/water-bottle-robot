@@ -193,4 +193,3 @@ def make_detector(spec, bottle_radius=0.0235):
         lo, _, hi = (arg or "35-85").partition("-")
         return ColorDetector((int(lo), int(hi)), int(opt) if opt else 100)
     raise ValueError(f"unknown detector '{spec}' (yolo:..., aruco:..., color:...)")
-

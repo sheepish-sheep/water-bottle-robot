@@ -115,7 +115,7 @@ def test_aruco_gives_the_bottle_axis():
 
 
 def test_color_detector_finds_the_sleeve():
-    cv2 = pytest.importorskip("cv2")
+    pytest.importorskip("cv2")
     img = np.zeros((240, 424, 3), np.uint8)
     img[60:180, 200:240] = (0, 200, 0)                        # green sleeve (BGR)
     d = ColorDetector((35, 85)).detect(img)

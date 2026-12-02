@@ -1,0 +1,199 @@
+"""The pickup task's logic against a small kinematic fake robot (no MuJoCo, runs in ~1 s).
+
+The fake has the real Stretch geometry (Kinematics), a base that moves exactly, a
+head camera that only sees the bottle when pointed at it, and a gripper that holds
+the bottle only if it closes with the bottle where it should be.
+
+    python3 -m pytest test/test_pickup_task.py -q
+"""
+import math
+
+import numpy as np
+import pytest
+
+from water_bottle_robot.manipulation.handoff_controller import Kinematics, Limits, Result
+from water_bottle_robot.manipulation.pickup_task import PickupConfig, pickup
+from water_bottle_robot.manipulation.robot_api import BottleView, PickupRobot
+
+KIN, LIM = Kinematics(), Limits()
+
+
+class FakeRobot(PickupRobot):
+    dt = 0.05
+
+    def __init__(self, bottle_world, bias=(0, 0, 0), bias_until_grasp=0, senses=True, visible=True,
+                 head_fov=0.5, slips=False):
+        self.pose = np.zeros(3)                      # x, y, yaw in odom
+        self.j = {"lift": 0.2, "arm": 0.0, "wrist_yaw": 3.14, "wrist_pitch": -0.4, "wrist_roll": 0.0,
+                  "head_pan": 0.0, "head_tilt": -0.3}
+        self.targets = {}
+        self.bottle_w = np.array(bottle_world, float)
+        self.bias, self.bias_until = np.array(bias, float), bias_until_grasp
+        self.grasps = 0
+        self.holding = False
+        self.grip = "closed"
+        self.senses_holding = senses
+        self.visible, self.head_fov, self.slips = visible, head_fov, slips
+        self.t = 0.0
+        self.seen_t = {}
+        self.base_moves = []
+        self.gen = 0
+
+    # --- kinematics ---
+    def _R(self):
+        c, s = math.cos(self.pose[2]), math.sin(self.pose[2])
+        return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1.0]])
+
+    def to_base(self, pw):
+        return self._R().T @ (np.asarray(pw) - np.array([self.pose[0], self.pose[1], 0]))
+
+    def grasp_point_base(self):
+        return np.array([KIN.gx, KIN.gy0 - self.j["arm"], self.j["lift"] + KIN.gz0])
+
+    def _update_seen(self):
+        if not self.visible:
+            return
+        pb = self.to_base(self.bottle_w)
+        ang = math.atan2(pb[1], pb[0])
+        d = (ang - self.j["head_pan"] + math.pi) % (2 * math.pi) - math.pi
+        if abs(d) < self.head_fov and np.linalg.norm(pb[:2]) < 3.0:
+            self.seen_t["head"] = self.t
+        if self.j["wrist_yaw"] < 0.3 and self.j["arm"] > 0.05:
+            gp = self.grasp_point_base()
+            if np.linalg.norm(pb[:2] - gp[:2]) < 0.4:
+                self.seen_t["gripper"] = self.t
+
+    # --- PickupRobot ---
+    def joint(self, name):
+        return self.j[name]
+
+    def move(self, joint, target, speed):
+        self.targets[joint] = float(target)
+
+    def set_gripper(self, opening):
+        self.grip = opening
+        if opening == "open":
+            self.holding = False
+        else:
+            pb = self.to_base(self.bottle_w)
+            axis_expected = self.grasp_point_base() + np.array([0, LIM.grasp_depth, 0])
+            ok = np.linalg.norm(pb[:2] - axis_expected[:2]) < 0.025
+            self.grasps += 1
+            self.holding = ok
+
+    def gripper_holding(self):
+        return self.holding and self.grip == "closed"
+
+    def turn_base(self, angle, speed):
+        self.base_moves.append(("turn", angle))
+        self.pose[2] += angle
+
+    def translate_base(self, dx, speed):
+        self.base_moves.append(("drive", dx))
+        self.pose[0] += dx * math.cos(self.pose[2])
+        self.pose[1] += dx * math.sin(self.pose[2])
+
+    def base_pose(self):
+        return tuple(self.pose)
+
+    def look_at(self, point_base, speed=1.0):
+        self.targets["head_pan"] = math.atan2(point_base[1], point_base[0])
+
+    def bottle(self):
+        if not self.seen_t:
+            return None
+        age = self.t - max(self.seen_t.values())
+        if age > 3.0:
+            return None
+        bias = self.bias if self.grasps < self.bias_until else np.zeros(3)
+        pb = self.to_base(self.bottle_w) + bias
+        sig = 0.008 if (self.t - self.seen_t.get("gripper", -9)) < 0.6 else 0.03
+        return BottleView(pb, np.eye(3) * sig ** 2, age, {k: self.t - v for k, v in self.seen_t.items()}, 1, self.gen)
+
+    def forget_bottle(self):
+        self.seen_t = {}
+
+    def _step(self):
+        self.t += self.dt
+        for k, v in self.targets.items():
+            self.j[k] = v
+        if self.holding:
+            # the bottle moves with the gripper (it's in it)
+            if self.slips and self.j["lift"] > 0:
+                self.holding = False
+            else:
+                gp_w = self._R() @ (self.grasp_point_base() + np.array([0, LIM.grasp_depth, 0])) + \
+                    np.array([self.pose[0], self.pose[1], 0])
+                self.bottle_w = gp_w + np.array([0, 0, 0.0])
+        self._update_seen()
+
+    def _waitgen(self, ticks):
+        for _ in range(ticks):
+            self._step()
+            yield
+
+    def wait_motion(self, timeout=15.0):
+        yield from self._waitgen(3)
+        return True
+
+    def wait_gripper(self, timeout=3.0):
+        yield from self._waitgen(3)
+        return True
+
+    def wait(self, seconds):
+        yield from self._waitgen(max(1, int(seconds / self.dt)))
+
+
+def run(robot, **cfg):
+    res = Result()
+    gen = pickup(robot, PickupConfig(bottle_height=0.27, **cfg), res)
+    for i, _ in enumerate(gen):
+        robot._step()
+        assert i < 20000, res.log[-10:]
+    return res
+
+
+@pytest.mark.parametrize("xy", [(0.0, -0.66), (1.2, 0.3), (-0.8, 0.9), (0.4, 1.5), (-1.3, -0.4), (0.3, -0.35)])
+def test_finds_and_picks_up_the_bottle_from_anywhere(xy):
+    r = FakeRobot((xy[0], xy[1], 0.88))
+    res = run(r)
+    assert res.ok, res.log
+    assert r.holding
+    names = [n for n, _ in res.log]
+    assert names.index("PLACE_BASE") < names.index("REACH") < names.index("GRASP")
+
+
+def test_needs_no_base_move_when_already_on_the_arm_line():
+    r = FakeRobot((KIN.gx, KIN.gy0 - 0.30 + LIM.grasp_depth, 0.88))
+    r.j["head_pan"] = -math.pi / 2
+    res = run(r)
+    assert res.ok and r.base_moves == []
+
+
+def test_a_missed_first_grasp_is_retried():
+    # the first approach is aimed 4 cm short (a bad estimate); after the miss it's right
+    r = FakeRobot((1.0, 0.2, 0.88), bias=(0, 0.04, 0), bias_until_grasp=1)
+    res = run(r)
+    assert res.ok, res.log
+    assert [n for n, _ in res.log].count("MISS") == 1 and r.grasps >= 2
+
+
+def test_vision_checks_the_grasp_when_the_gripper_cant_tell():
+    r = FakeRobot((1.0, 0.2, 0.88), senses=False)
+    res = run(r)
+    assert res.ok
+    assert any(n == "VERIFY" and "from the gripper" in s for n, s in res.log)
+
+
+def test_vision_catches_a_grasp_that_didnt_hold():
+    r = FakeRobot((1.0, 0.2, 0.88), senses=False, slips=True)
+    res = run(r)
+    assert not res.ok
+    assert any(n == "MISS" and "cameras say" in s for n, s in res.log)
+
+
+def test_gives_up_cleanly_when_there_is_no_bottle():
+    r = FakeRobot((1.0, 0.2, 0.88), visible=False)
+    res = run(r)
+    assert not res.ok and "didn't find" in res.reason
+    assert r.j["arm"] == 0.0 and r.grasps == 0

@@ -12,7 +12,7 @@ A Kalman filter on the bottle's 3D position with a "random walk" motion model:
 
 Pure numpy, no ROS: the ROS node (bottle_localizer.py) and the MuJoCo sim both use it.
 """
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 

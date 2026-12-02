@@ -22,8 +22,7 @@ import os
 import random
 import sys
 import time
-from dataclasses import asdict, dataclass, field
-from typing import Optional
+from dataclasses import asdict, dataclass
 
 import numpy as np
 
@@ -44,6 +43,7 @@ class Trial:
     start_yaw: float = 0.0               # robot's starting heading
     depth: str = "opaque"                # opaque | clear (the depth camera sees through the bottle)
     oracle_miss: float = 0.1
+    senses_holding: bool = True          # False: like our real robot, the grasp is checked by vision
     seed: int = 0
     time_limit: float = 300.0
 
@@ -105,7 +105,7 @@ def run_trial(t: Trial, video=None, verbose=False, cfg=None):
     cams = [CameraSpec(**{**HEAD, "detector": hd, "oracle_miss": t.oracle_miss}),
             CameraSpec(**{**GRIPPER, "detector": gd, "oracle_miss": t.oracle_miss})]
     robot = SimStretch(m, d, info["bottle_geoms"], cams, diameter=2 * sc.bottle.radius, rng=rng,
-                       tracker_cfg=TrackerConfig(q=0.01), depth_mode=t.depth)
+                       tracker_cfg=TrackerConfig(q=0.01), depth_mode=t.depth, senses_holding=t.senses_holding)
     cfg = cfg or PickupConfig(scenario="table", bottle_height=sc.bottle.total_height)
     res = Result()
     gen = pickup(robot, cfg, res)

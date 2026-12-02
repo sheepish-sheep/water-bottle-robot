@@ -25,7 +25,9 @@ distance. Moving the robot is up to whoever subscribes (handoff_ros --camera).
 
 Needs YOLO, installed WITHOUT upgrading NumPy (ROS Humble's cv_bridge needs NumPy 1.x):
     pip3 install ultralytics "numpy<2" "opencv-python<4.12"
-The yolov8n.pt weights download on the first run.
+Default detector: yolo11n at 320 px (weights download on the first run). Faster: an OpenVINO
+export (ros2 run water_bottle_robot export_detector), or ArUco / color for a prepared bottle:
+    -p detector:=yolo:$HOME/models/yolo11n_320_openvino_model   or   -p detector:=aruco:10@0.03
 """
 import sys
 import time
@@ -35,6 +37,18 @@ import cv2
 from water_bottle_robot.perception.bottle_geometry import Intrinsics, box_to_point, pick_bottle, z_axis_of
 
 COCO_BOTTLE = 39
+
+
+class SpecBottles:
+    """Any detector from perception/detection.py (YOLO in any backend, ArUco, color), as a
+    function bgr -> [(x1, y1, x2, y2, score)] for process()."""
+
+    def __init__(self, spec):
+        from water_bottle_robot.perception.detection import make_detector
+        self.det = make_detector(spec)
+
+    def __call__(self, bgr):
+        return [(*d.box, d.score) for d in self.det.detect(bgr)]
 
 
 class YoloBottles:
@@ -89,8 +103,11 @@ def create_node(detect=None):
             self.diameter = p("diameter", 0.07).value
             self.up_frame = p("up_frame", "base_link").value   # its +z is "up" (TF; corrects camera tilt)
             self.max_rate = p("max_rate", 5.0).value
-            model, conf = p("model", "yolov8n.pt").value, p("conf", 0.3).value
-            self.detect = detect or YoloBottles(model, conf)
+            # detector spec (perception/detection.py). The old default (yolov8n at YOLO's 640 px)
+            # ran at 2-3 fps on the robot; this is ~4x less work, and an OpenVINO export is faster
+            # again: export_detector, then -p detector:=yolo:$HOME/models/yolo11n_320_openvino_model
+            spec = p("detector", "yolo:yolo11n.pt@320").value
+            self.detect = detect or SpecBottles(spec)
             self.bridge = CvBridge()
             import tf2_ros
             self.tf_buffer = tf2_ros.Buffer()
