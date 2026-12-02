@@ -67,6 +67,15 @@ The fixed-spot handoff only reached to a spot you measured. Now:
    bottle is already within comfortable reach (arm 0.22–0.38 m), it only turns. Otherwise
    it turns to face the bottle, drives, and turns to put the bottle on the arm's line.
    The head keeps tracking the bottle through all of it.
+   **Which side to approach from:** the head camera's depth builds a small obstacle map
+   (`perception/occupancy.py`, published as `/bottle/obstacles`). Anything 6 cm–1.6 m high
+   counts; the bottle itself and the robot's own base and arm are erased. Before driving, the
+   head surveys around the bottle for a few seconds. The planner tries approach directions all
+   round the bottle, checks the base's footprint at the grasp pose (measured from the robot
+   model: about 0.34 × 0.42 m) and the straight path there, and adds one waypoint if it has to
+   go around something. A bottle on the far side of a table is reached from the far side. If
+   nothing is clear, it stops and says so instead of pushing into the table. Long trips
+   across a room still belong to Nav2.
 3. **Closed-loop reach:** the arm extends in 6 cm steps. Before each step it re-reads
    the fused estimate and fixes the side error (small base drives), the height (lift)
    and the reach target. Close up the gripper camera dominates the fusion, because its
