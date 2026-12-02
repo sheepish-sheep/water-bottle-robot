@@ -182,9 +182,28 @@ def to_odom(pose, p):
     return x + c * p[0] - s * p[1], y + s * p[0] + c * p[1]
 
 
+def stow_for_driving(ctx: Ctx):
+    """Fold the gripper in before the base moves: unfolded, it sticks out ~0.5 m to the robot's
+    right, outside the footprint the planner checks, and catches table legs (seen in sim).
+    Same order as stowing elsewhere: close, lift no higher than unfold_lift_max, arm in, fold."""
+    r, lim = ctx.robot, ctx.cfg.lim
+    if r.joint("wrist_yaw") > 2.5 and r.joint("arm") < 0.03:
+        return
+    ctx.note("STOW", "folding the gripper in before driving")
+    r.set_gripper("closed")
+    yield from ctx.wait(r.wait_gripper())
+    r.move("arm", 0.0, lim.arm_speed)
+    r.move("lift", min(r.joint("lift"), lim.unfold_lift_max), lim.lift_speed)
+    yield from ctx.settle()
+    r.move("wrist_yaw", math.pi, lim.wrist_speed)
+    r.move("wrist_pitch", -0.4, lim.wrist_speed)
+    yield from ctx.settle()
+
+
 def drive_route(ctx: Ctx, waypoints, final):
     """Turn to face each point and drive straight to it; at the end turn to final[2]."""
     r, c = ctx.robot, ctx.cfg
+    yield from stow_for_driving(ctx)
     for wx, wy in list(waypoints) + [final[:2]]:
         x, y, yaw = r.base_pose()
         dist = math.hypot(wx - x, wy - y)
@@ -287,6 +306,7 @@ def place_base(ctx: Ctx):
         face = math.atan2(p[1], p[0])
         drive = rho - rho_for(c.reach_arm)
         ctx.note("DRIVE", f"bottle {rho:.2f} m away: face it ({math.degrees(face):+.0f} deg), drive {drive:+.2f} m")
+        yield from stow_for_driving(ctx)
         r.turn_base(face, c.turn_speed)
         yield from ctx.settle()
         r.translate_base(drive, c.drive_speed)
@@ -300,6 +320,8 @@ def place_base(ctx: Ctx):
         raise TaskFailed("bottle is on top of the robot?")
     if abs(turn) > math.radians(1.0):
         ctx.note("TURN", f"{math.degrees(turn):+.0f} deg to put it on the arm's line")
+        if abs(turn) > math.radians(10):
+            yield from stow_for_driving(ctx)          # an unfolded gripper sweeps a ~0.6 m circle
         r.turn_base(turn, c.turn_speed)
         yield from ctx.settle()
     v = yield from localize(ctx)
