@@ -200,8 +200,10 @@ def _bottle_body_xml(sc: PickupScene, looks_geoms):
     alpha = 0.0 if mesh else 0.35                  # the mesh replaces the plain clear look
     clear = f'rgba="0.80 0.92 1.0 {alpha}"'
     cap = 'rgba="0.15 0.35 0.85 1"' if not mesh else 'rgba="0 0 0 0"'
+    z0 = (sc.table.height if sc.table else 0.0) + 0.0005
+    x0, y0 = (0.0, 3.0) if sc.person else sc.bottle_xy      # held by the person: placed by the script
     return f"""
-    <body name="bottle" pos="0 3 0.3">
+    <body name="bottle" pos="{x0} {y0} {z0}">
       <freejoint name="bottle_free"/>
       <geom name="bottle_body" type="cylinder" size="{r} {h / 2}" pos="0 0 {h / 2}" mass="{b.mass}"
             friction="{b.friction} 0.02 0.001" condim="4" {clear} group="1"/>

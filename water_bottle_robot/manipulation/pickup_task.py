@@ -75,6 +75,7 @@ class PickupConfig:
     lift_clear: float = 0.06                     # m: table: lift this much before pulling in
     hand_clearance: float = 0.07                 # handoff: grasp this far above the hand
     hand_top_above_bottom: Optional[float] = None   # handoff: where the hand holds it (m above its bottom)
+    stop_after: Optional[str] = None             # "search" | "place" | "reach": stop there (first robot tests)
 
 
 class Ctx:
@@ -359,12 +360,28 @@ def pickup(robot, cfg: PickupConfig = PickupConfig(), res: Result = None):
     if not found:
         res.ok, res.reason = False, "didn't find the bottle"
         return res
+    if cfg.stop_after == "search":
+        v = yield from localize(ctx)
+        res.ok, res.reason = v is not None, "stopped after search" + ("" if v is not None else " (not localized)")
+        if v is not None:
+            ctx.note("BOTTLE", f"at {np.round(v.position, 3).tolist()} (base frame), +-{max(v.sigma[:2]) * 100:.1f} cm")
+        return res
     for attempt in range(1, cfg.attempts + 1):
         try:
             v = yield from place_base(ctx)
+            if cfg.stop_after == "place":
+                res.ok, res.reason = True, "stopped after placing the base"
+                return res
             z = grasp_height(ctx, v)
             yield from prepare_arm(ctx, z - cfg.kin.gz0)
             arm = yield from reach(ctx, v)
+            if cfg.stop_after == "reach":
+                ctx.phase("STOPPED", "at the grasp point, gripper open; pulling back without grasping")
+                yield from back_off(ctx)
+                robot.move("arm", 0.0, lim.arm_speed)
+                yield from ctx.settle()
+                res.ok, res.reason = True, "stopped after the reach"
+                return res
             ok, why = yield from grasp_and_verify(ctx, arm)
             if ok:
                 break

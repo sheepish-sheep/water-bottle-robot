@@ -49,8 +49,8 @@ DEFAULTS = {
                     depth_topic="", max_rate=15.0),
 }
 SIM_TOPICS = {
-    "head": dict(image_topic="/camera/color/image_raw", info_topic="/camera/color/camera_info",
-                 depth_topic="/camera/depth/image_rect_raw"),
+    # the sim's head depth isn't aligned to its color image: don't use it
+    "head": dict(image_topic="/camera/color/image_raw", info_topic="/camera/color/camera_info", depth_topic=""),
     "gripper": dict(image_topic="/gripper_camera/image_raw", info_topic="/gripper_camera/camera_info", depth_topic=""),
 }
 

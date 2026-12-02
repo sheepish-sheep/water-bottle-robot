@@ -23,11 +23,27 @@ def parse():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--obstacles", default="",
                     help='extra boxes not on the map, "x,y;x,y" in kitchen meters (0.3 m square, 0.8 m tall)')
+    ap.add_argument("--pickup-scene", default="",
+                    help="empty scene only: table + bottle, 'look=clear,tag;table=x,y,yaw,height;bottle=x,y'")
     ap.add_argument("--stock-wheels", action="store_true",
                     help="keep Hello Robot's wheel actuators as-is (base moves ~1/6 of commanded speed)")
     ours, rest = ap.parse_known_args(sys.argv[1:])
     sys.argv = [sys.argv[0]] + rest  # leave only the ROS args for rclpy.init()
     return ours
+
+
+def parse_pickup_scene(spec):
+    """'look=clear,tag;table=x,y,yaw,height;bottle=x,y' -> PickupScene."""
+    from water_bottle_robot.sim.pickup_scene import PickupScene, TableSpec
+    kv = dict(part.split("=", 1) for part in spec.split(";") if "=" in part)
+    sc = PickupScene(look=kv.get("look", "clear,tag"))
+    if "table" in kv:
+        x, y, yaw, h = (float(v) for v in kv["table"].split(","))
+        sc.table = TableSpec(x=x, y=y, yaw=yaw, height=h)
+        sc.coaster_yaw = yaw
+    if "bottle" in kv:
+        sc.bottle_xy = tuple(float(v) for v in kv["bottle"].split(","))
+    return sc
 
 
 def add_obstacles(xml, spec):
@@ -158,6 +174,22 @@ def main():
         return model, xml, info
 
     drv.model_generation_wizard = with_spawn
+
+    if args.pickup_scene:
+        # the empty-scene path gives the simulator model=None; give it our pickup scene instead
+        # (table + bottle, see pickup_scene.py), robot at the origin
+        from water_bottle_robot.sim.pickup_scene import build_pickup_model
+        sc = parse_pickup_scene(args.pickup_scene)
+        Sim = drv.StretchMujocoSimulator
+
+        def with_scene(*a, **kw):
+            if kw.get("model") is None:
+                kw["model"], _ = build_pickup_model(sc)
+                if not args.stock_wheels:
+                    fix_wheels(kw["model"])
+            return Sim(*a, **kw)
+        drv.StretchMujocoSimulator = with_scene
+        print(f"[spawn_driver] pickup scene: {args.pickup_scene}", flush=True)
 
     if args.obstacles:
         # insert the boxes in the generator's own XML step, so the kitchen is

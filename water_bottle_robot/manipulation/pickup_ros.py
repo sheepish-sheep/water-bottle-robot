@@ -140,12 +140,14 @@ def main(argv=None):
     ap.add_argument("--holding-pct", type=float, default=None,
                     help="gripper pct above which closed = holding. Default: none (checked with the cameras)")
     ap.add_argument("--no-drive", action="store_true", help="never drive the base, only turn in place")
+    ap.add_argument("--stop-after", choices=["search", "place", "reach"],
+                    help="first tests: stop after finding the bottle / placing the base / reaching (no grasp)")
     ap.add_argument("--yes", action="store_true")
     args = ap.parse_args(argv)
 
     import dataclasses
     cfg = PickupConfig(scenario=args.scenario, bottle_height=args.bottle_height,
-                       hand_top_above_bottom=args.hand_top)
+                       hand_top_above_bottom=args.hand_top, stop_after=args.stop_after)
     s = args.speed
     cfg.lim = dataclasses.replace(cfg.lim, lift_speed=cfg.lim.lift_speed * s, arm_speed=cfg.lim.arm_speed * s,
                                   arm_approach_speed=cfg.lim.arm_approach_speed * s,

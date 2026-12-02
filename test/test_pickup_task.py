@@ -197,3 +197,11 @@ def test_gives_up_cleanly_when_there_is_no_bottle():
     res = run(r)
     assert not res.ok and "didn't find" in res.reason
     assert r.j["arm"] == 0.0 and r.grasps == 0
+
+
+@pytest.mark.parametrize("stage, moved_arm", [("search", False), ("place", False), ("reach", True)])
+def test_stop_after_a_stage(stage, moved_arm):
+    r = FakeRobot((1.0, 0.2, 0.88))
+    res = run(r, stop_after=stage)
+    assert res.ok and "stopped after" in res.reason and r.grasps == 0
+    assert r.j["arm"] == 0.0
