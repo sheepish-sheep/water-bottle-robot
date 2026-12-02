@@ -1,0 +1,384 @@
+"""
+Find a water bottle with the cameras and pick it up. Pure logic: it talks to a
+PickupRobot (robot_api.py), so the MuJoCo sim and the real robot run the same code.
+
+    res = Result()
+    for _ in pickup(robot, PickupConfig(scenario="table"), res): ...   # one yield = one control tick
+
+Skills (each a generator; they compose):
+
+  search       head scan (tilt rows x pan sweep), then turn the base and scan again,
+               until the tracker has the bottle
+  localize     keep the head on it until the estimate is good enough to plan with
+  place_base   put the bottle on the arm's line at a comfortable reach: turn in place
+               if that's enough, else turn-drive-turn. The head keeps tracking it.
+  reach        raise + unfold, then extend the arm in steps, re-planning from the fused
+               estimate every step (the gripper camera takes over close up): small base
+               moves fix the side error, the arm target follows the distance. Last few
+               cm slow and blind (cameras can't see that close).
+  grasp        close; verify (the gripper stopped on something, and the bottle moves with
+               the gripper when we lift a little); on a miss back off and retry from place_base.
+
+Scenarios differ only in the grasp height and the end:
+  table    bottle stands on a table / floor: grasp at a fixed fraction of its height,
+           lift it clear, pull it in
+  handoff  a person holds it out: grasp above their hand, wait for them to let go
+"""
+import math
+from dataclasses import dataclass, field
+from typing import Optional
+
+import numpy as np
+
+from water_bottle_robot.manipulation.handoff_controller import Kinematics, Limits, Result, plan_turn
+
+
+class TaskFailed(Exception):
+    pass
+
+
+class BottleLost(Exception):
+    pass
+
+
+@dataclass
+class PickupConfig:
+    scenario: str = "table"            # table | handoff
+    bottle_height: float = 0.27        # m, total (the grasp height is planned from it)
+    kin: Kinematics = field(default_factory=Kinematics)
+    lim: Limits = field(default_factory=Limits)
+    # search
+    search_tilts: tuple = (-0.5, -0.8, -0.25)    # rad, rows of the head scan
+    search_pan_step: float = 0.55                # rad (~ the head camera's horizontal view)
+    search_pan_range: tuple = (-3.4, 1.6)        # rad, inside the head's range (-4.04 .. 1.73)
+    search_dwell: float = 0.7                    # s per head pose
+    search_base_turns: int = 2                   # turn the base and scan again this many times
+    # localize / plan
+    localize_sigma: float = 0.05                 # m: good enough to drive toward
+    localize_timeout: float = 6.0
+    reach_arm: float = 0.30                      # m: arm extension we place the base for (0.155..0.48)
+    reach_band: tuple = (0.22, 0.38)             # m: no base move if the grasp arm falls in here (narrow:
+                                                 # the head camera's distance can be a few cm off)
+    turn_speed: float = 0.4                      # rad/s
+    drive_speed: float = 0.12                    # m/s
+    # reach (closed loop)
+    arm_step: float = 0.06                       # m per closed-loop step
+    side_tol: float = 0.01                       # m off the arm's line that we accept
+    side_fix_max: float = 0.06                   # m: bigger side errors -> re-place the base
+    final_sigma: float = 0.015                   # m: needed before the blind final approach
+    final_wait: float = 2.0                      # s to wait for the gripper camera at the pre-grasp
+    lift_tol: float = 0.015                      # m: re-aim the lift during the reach if the height estimate moves more
+    # grasp
+    grasp_frac: float = 0.45                     # table: grasp at this fraction of the bottle's height
+    verify_lift: float = 0.03                    # m: lift this much to check the bottle comes along
+    attempts: int = 3
+    lift_clear: float = 0.06                     # m: table: lift this much before pulling in
+    hand_clearance: float = 0.07                 # handoff: grasp this far above the hand
+    hand_top_above_bottom: Optional[float] = None   # handoff: where the hand holds it (m above its bottom)
+
+
+class Ctx:
+    def __init__(self, robot, cfg, res):
+        self.robot, self.cfg, self.res = robot, cfg, res
+        self.track = True          # keep the head on the bottle while waiting
+
+    def phase(self, name, note=""):
+        self.res.phase = name
+        self.res.log.append((name, note))
+
+    def note(self, name, note=""):
+        self.res.log.append((name, note))
+
+    # waiting that keeps the head on the bottle
+    def wait(self, gen, look_every=0.3):
+        r = self.robot
+        k, n = 0, max(1, int(look_every / r.dt))
+        try:
+            while True:
+                next(gen)
+                k += 1
+                if self.track and k % n == 0:
+                    v = r.bottle()
+                    if v is not None:
+                        r.look_at(v.position)
+                yield
+        except StopIteration as e:
+            return e.value
+
+    def settle(self, timeout=20.0):
+        ok = yield from self.wait(self.robot.wait_motion(timeout))
+        if not ok:
+            self.res.timeouts += 1
+            self.note("TIMEOUT", self.res.phase)
+        return ok
+
+    def pause(self, s):
+        yield from self.wait(self.robot.wait(s))
+
+
+# ------------------------------------------------------------------ skills
+
+def search(ctx: Ctx):
+    """Scan with the head until the bottle is seen. Returns True if found."""
+    r, c = ctx.robot, ctx.cfg
+    if r.bottle() is not None:
+        return True
+    ctx.phase("SEARCH")
+    ctx.track = False
+    try:
+        for turn in range(c.search_base_turns + 1):
+            if turn:
+                ctx.note("SEARCH_TURN", f"turning the base {math.degrees(2 * math.pi / (c.search_base_turns + 1)):.0f} deg")
+                r.turn_base(2 * math.pi / (c.search_base_turns + 1), c.turn_speed)
+                yield from ctx.settle()
+            for i, tilt in enumerate(c.search_tilts):
+                # nearest-first: start where the head points and fan out to both sides
+                pans = np.arange(c.search_pan_range[0], c.search_pan_range[1] + 1e-6, c.search_pan_step)
+                here = r.joint("head_pan")
+                pans = sorted(pans, key=lambda a: abs(a - here))
+                for pan in pans:
+                    r.move("head_pan", float(pan), 2.0)
+                    r.move("head_tilt", float(tilt), 2.0)
+                    yield from ctx.settle(5.0)
+                    yield from ctx.pause(c.search_dwell)
+                    if r.bottle() is not None:
+                        v = r.bottle()
+                        ctx.note("FOUND", f"at {np.round(v.position, 2).tolist()} (base frame) by {list(v.sources)}")
+                        return True
+    finally:
+        ctx.track = True
+    return False
+
+
+def localize(ctx: Ctx, sigma=None, timeout=None, need=None):
+    """Look at the bottle until its estimate is within `sigma` (m, horizontal).
+    need: a camera that must have seen it recently. Returns the BottleView or None."""
+    r, c = ctx.robot, ctx.cfg
+    sigma = c.localize_sigma if sigma is None else sigma
+    timeout = c.localize_timeout if timeout is None else timeout
+    t = 0.0
+    while t < timeout:
+        v = r.bottle()
+        if v is not None:
+            r.look_at(v.position)
+            if v.ok(max_sigma=sigma, max_age=0.8) and (need is None or v.seen_by(need)):
+                return v
+        yield
+        t += r.dt
+    return None
+
+
+def grasp_arm_for(kin, lim, p):
+    """Arm extension that puts the bottle axis grasp_depth into the gripper."""
+    return kin.gy0 - p[1] + lim.grasp_depth
+
+
+def place_base(ctx: Ctx):
+    """Move the base so the bottle is on the arm's line with the arm needing ~reach_arm."""
+    r, c, kin, lim = ctx.robot, ctx.cfg, ctx.cfg.kin, ctx.cfg.lim
+    ctx.phase("PLACE_BASE")
+    v = yield from localize(ctx)
+    if v is None:
+        raise BottleLost("couldn't localize the bottle well enough to plan")
+    p = v.position
+    rho = math.hypot(p[0], p[1])
+    # radius at which the bottle sits on the arm's line with arm = a
+    rho_for = lambda a: math.hypot(kin.gx, kin.gy0 - a + lim.grasp_depth)   # noqa: E731
+    lo, hi = rho_for(c.reach_band[0]), rho_for(c.reach_band[1])
+    if not (lo <= rho <= hi):
+        # turn to face it, drive so it ends up at the preferred radius, (then turn below)
+        face = math.atan2(p[1], p[0])
+        drive = rho - rho_for(c.reach_arm)
+        ctx.note("DRIVE", f"bottle {rho:.2f} m away: face it ({math.degrees(face):+.0f} deg), drive {drive:+.2f} m")
+        r.turn_base(face, c.turn_speed)
+        yield from ctx.settle()
+        r.translate_base(drive, c.drive_speed)
+        yield from ctx.settle(30.0)
+        v = yield from localize(ctx)
+        if v is None:
+            raise BottleLost("lost the bottle while driving")
+        p = v.position
+    turn = plan_turn(p[:2], kin)
+    if turn is None:
+        raise TaskFailed("bottle is on top of the robot?")
+    if abs(turn) > math.radians(1.0):
+        ctx.note("TURN", f"{math.degrees(turn):+.0f} deg to put it on the arm's line")
+        r.turn_base(turn, c.turn_speed)
+        yield from ctx.settle()
+    v = yield from localize(ctx)
+    if v is None:
+        raise BottleLost("lost the bottle after turning")
+    return v
+
+
+def grasp_height(ctx: Ctx, v):
+    """Where to grasp (m, base frame z)."""
+    c, lim = ctx.cfg, ctx.cfg.lim
+    mid = v.position[2]                     # the estimate is the middle of the bottle (axis point)
+    bottom = mid - c.bottle_height / 2
+    if c.scenario == "handoff" and c.hand_top_above_bottom is not None:
+        z = bottom + c.hand_top_above_bottom + c.hand_clearance
+    else:
+        z = bottom + c.grasp_frac * c.bottle_height
+    # fingertips (finger_below under the grasp point) must clear the support; stay below the shoulder
+    z = max(z, bottom + lim.finger_below + 0.015)
+    z = min(z, bottom + c.bottle_height - lim.top_margin)
+    return z
+
+
+def prepare_arm(ctx: Ctx, lift):
+    """Raise (unfold no higher than unfold_lift_max), unfold, open, finish raising."""
+    r, lim = ctx.robot, ctx.cfg.lim
+    ctx.phase("PREPARE", f"lift {lift:.2f}")
+    r.move("arm", 0.0, lim.arm_speed)
+    r.move("lift", min(lift, lim.unfold_lift_max), lim.lift_speed)
+    yield from ctx.settle()
+    for j in ("wrist_pitch", "wrist_roll", "wrist_yaw"):
+        r.move(j, 0.0, lim.wrist_speed)
+    yield from ctx.settle()
+    r.set_gripper("open")
+    yield from ctx.wait(r.wait_gripper())
+    if lift > lim.unfold_lift_max:
+        r.move("lift", lift, lim.lift_speed)
+        yield from ctx.settle()
+
+
+def reach(ctx: Ctx, v0):
+    """Closed-loop reach to the grasp point. Returns the arm extension of the grasp."""
+    r, c, kin, lim = ctx.robot, ctx.cfg, ctx.cfg.kin, ctx.cfg.lim
+    planned = grasp_arm_for(kin, lim, v0.position)
+    gen = v0.generation
+    ctx.phase("REACH", f"arm target {planned:.3f}")
+    while True:
+        v = r.bottle()
+        if v is None or v.age > 1.5:
+            raise BottleLost("lost the bottle during the reach")
+        p = v.position
+        target = grasp_arm_for(kin, lim, p)
+        side = p[0] - kin.gx
+        if v.generation != gen:
+            raise BottleLost("the bottle moved (the tracker re-locked on a new spot): re-planning")
+        if not (lim.arm_reach_min - 0.03 <= target <= kin.arm_max - lim.arm_headroom):
+            raise BottleLost(f"grasp needs arm {target:.2f} m: re-placing the base")
+        pre = target - lim.pregrasp_standoff
+        arm = r.joint("arm")
+        if abs(side) > c.side_fix_max:
+            raise BottleLost(f"{side * 100:+.0f} cm off the arm's line: re-placing the base")
+        if abs(side) > c.side_tol:
+            ctx.note("SIDE_FIX", f"{side * 100:+.1f} cm")
+            r.translate_base(side, 0.04)
+            yield from ctx.settle()
+            continue
+        lift = grasp_height(ctx, v) - kin.gz0
+        if abs(lift - r.joint("lift")) > c.lift_tol:
+            ctx.note("LIFT_FIX", f"{(lift - r.joint('lift')) * 100:+.1f} cm")
+            r.move("lift", lift, lim.lift_speed)
+            yield from ctx.settle()
+            continue
+        if arm >= pre - 0.005:
+            break
+        r.move("arm", min(pre, arm + c.arm_step), lim.arm_speed)
+        yield from ctx.settle()
+    # at the pre-grasp: the gripper camera should have it now; wait for a precise estimate
+    ctx.phase("FINAL", "")
+    v = yield from localize(ctx, sigma=c.final_sigma, timeout=c.final_wait, need="gripper")
+    if v is None:
+        v = r.bottle()
+        ctx.note("FINAL_BLIND", "gripper camera didn't confirm; going on the fused estimate")
+        if v is None:
+            raise BottleLost("lost the bottle at the pre-grasp")
+    p = v.position
+    side = p[0] - kin.gx
+    if abs(side) > c.side_tol:
+        ctx.note("SIDE_FIX", f"{side * 100:+.1f} cm (final)")
+        r.translate_base(side, 0.03)
+        yield from ctx.settle()
+    target = grasp_arm_for(kin, lim, p)
+    ctx.note("APPROACH", f"arm -> {target:.3f} (planned {planned:.3f})")
+    r.move("arm", target, lim.arm_approach_speed)
+    yield from ctx.settle()
+    return target
+
+
+def grasp_and_verify(ctx: Ctx, arm_grasp):
+    r, c, lim = ctx.robot, ctx.cfg, ctx.cfg.lim
+    ctx.phase("GRASP")
+    r.set_gripper("closed")
+    yield from ctx.wait(r.wait_gripper())
+    yield from ctx.pause(0.3)
+    if getattr(r, "senses_holding", True) and not r.gripper_holding():
+        return False, "gripper closed on nothing"
+    if c.scenario == "handoff":
+        return True, ""
+    # lift a little: the bottle must come with the gripper
+    lift0 = r.joint("lift")
+    r.move("lift", lift0 + c.verify_lift, 0.05)
+    yield from ctx.settle()
+    yield from ctx.pause(0.5)
+    if getattr(r, "senses_holding", True) and not r.gripper_holding():
+        return False, "bottle slipped out when lifted"
+    return True, ""
+
+
+def back_off(ctx: Ctx):
+    r, lim = ctx.robot, ctx.cfg.lim
+    ctx.phase("BACK_OFF")
+    r.set_gripper("open")
+    yield from ctx.wait(r.wait_gripper())
+    r.move("arm", max(0.0, r.joint("arm") - 0.12), lim.arm_approach_speed)
+    yield from ctx.settle()
+
+
+def pickup(robot, cfg: PickupConfig = PickupConfig(), res: Result = None):
+    """The whole task: search -> place the base -> reach -> grasp (+ retries) -> lift and pull in."""
+    res = res if res is not None else Result()
+    ctx = Ctx(robot, cfg, res)
+    lim = cfg.lim
+    found = yield from search(ctx)
+    if not found:
+        res.ok, res.reason = False, "didn't find the bottle"
+        return res
+    for attempt in range(1, cfg.attempts + 1):
+        try:
+            v = yield from place_base(ctx)
+            z = grasp_height(ctx, v)
+            yield from prepare_arm(ctx, z - cfg.kin.gz0)
+            arm = yield from reach(ctx, v)
+            ok, why = yield from grasp_and_verify(ctx, arm)
+            if ok:
+                break
+            ctx.note("MISS", f"attempt {attempt}: {why}")
+            yield from back_off(ctx)
+        except BottleLost as e:
+            ctx.note("REPLAN", f"attempt {attempt}: {e}")
+            robot.move("arm", 0.0, lim.arm_speed)
+            yield from ctx.settle()
+            if robot.bottle() is None:
+                found = yield from search(ctx)
+                if not found:
+                    res.ok, res.reason = False, "lost the bottle and couldn't find it again"
+                    return res
+    else:
+        res.ok, res.reason = False, f"no grasp after {cfg.attempts} attempts"
+        robot.set_gripper("open")
+        robot.move("arm", 0.0, lim.arm_speed)
+        yield from ctx.settle()
+        return res
+    # got it
+    if cfg.scenario == "handoff":
+        ctx.phase("TAKE")
+        yield from ctx.pause(lim.release_wait)
+    else:
+        ctx.phase("LIFT")
+        robot.move("lift", robot.joint("lift") + cfg.lift_clear, 0.05)
+        yield from ctx.settle()
+    ctx.phase("RETRACT")
+    ctx.track = False
+    robot.move("arm", 0.0, lim.arm_speed)
+    yield from ctx.settle()
+    if getattr(robot, "senses_holding", True) and not robot.gripper_holding():
+        res.ok, res.reason = False, "dropped the bottle while pulling it in"
+        return res
+    ctx.phase("DONE")
+    res.ok = True
+    return res

@@ -108,9 +108,9 @@ class CameraPipeline:
         box_raw = view.box_to_raw(d.box)
         point, sigma, method = None, None, None
         if d.point is not None:                                   # marker pose
-            point = np.array(d.point, float)
+            point = np.array(d.point, float)       # rotated-camera frame, like the width estimate
             z = point[2]
-            sigma = np.array([0.004 + 0.005 * z, 0.004 + 0.005 * z, 0.005 + 0.01 * z])
+            sigma = np.array(d.extra.get("sigma", (0.004 + 0.005 * z, 0.004 + 0.005 * z, 0.005 + 0.01 * z)), float)
             method = "marker"
         else:
             p = box_to_point(d.box, view.K, self.diameter, up_v)

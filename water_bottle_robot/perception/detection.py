@@ -6,7 +6,11 @@ short spec string (so a ROS parameter or a command-line flag can pick one):
     yolo:yolo11n.pt@320                       .pt (PyTorch), .onnx, or an OpenVINO model folder.
                                               "@320" = input size (default 320, see below).
     aruco:10                                  an ArUco marker (DICT_6X6_250, Stretch's dictionary)
-    aruco:10,11@0.03                          taped on the bottle; "@0.03" = marker side (m).
+    aruco:10,11@0.03                          on the bottle; "@0.03" = marker side (m).
+    aruco:20@0.12/0,0.12,0.11                 a marker NEXT TO the bottle (a "coaster"/mat marking a
+                                              fixed spot): "/x,y,z" = the bottle's axis point in the
+                                              marker's frame (x right, y up in the printed image,
+                                              z out of the paper), m.
     color:35-85                               a colored sleeve/tape: hue range (OpenCV 0-180),
     color:35-85@100                           "@100" = minimum saturation.
 
@@ -22,7 +26,6 @@ Most of the YOLO speed-up is the input size: the gripper camera's frames are onl
 424x240, and 640 px pads them to 640x640, ~4x the work of 320. Export once with
 `ros2 run water_bottle_robot export_detector` (see tools/export_detector.py).
 """
-import math
 from dataclasses import dataclass, field
 from typing import Optional, Tuple
 
@@ -75,7 +78,8 @@ class ArucoDetector(Detector):
     name = "aruco"
     fixed_cost = True
 
-    def __init__(self, ids=(10,), marker_size=0.03, bottle_radius=0.0235, dictionary="DICT_6X6_250"):
+    def __init__(self, ids=(10,), marker_size=0.03, bottle_radius=0.0235, dictionary="DICT_6X6_250",
+                 offset=None):
         import cv2
         self.cv2 = cv2
         d = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, dictionary))
@@ -83,6 +87,7 @@ class ArucoDetector(Detector):
         params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
         self.det = cv2.aruco.ArucoDetector(d, params)
         self.ids, self.size, self.radius = set(ids), marker_size, bottle_radius
+        self.offset = None if offset is None else np.asarray(offset, float)
         s = marker_size / 2.0
         # marker corners in its own frame (OpenCV order: top-left, top-right, bottom-right, bottom-left)
         self.obj = np.array([[-s, s, 0], [s, s, 0], [s, -s, 0], [-s, -s, 0]], np.float32)
@@ -107,13 +112,25 @@ class ArucoDetector(Detector):
                                               flags=cv2.SOLVEPNP_IPPE_SQUARE)
                 if ok:
                     R, _ = cv2.Rodrigues(rvec)
-                    normal = R[:, 2]                     # out of the marker, toward the camera
-                    if normal[2] > 0:                    # IPPE ambiguity: the normal must face the camera
-                        normal = -normal
-                    axis = tvec.ravel() - self.radius * normal
+                    if self.offset is not None:          # marker beside the bottle: a fixed offset from it
+                        axis = tvec.ravel() + R @ self.offset
+                    else:                                # marker on the bottle: its axis is behind the marker
+                        normal = R[:, 2]                 # out of the marker, toward the camera
+                        if normal[2] > 0:                # IPPE ambiguity: the normal must face the camera
+                            normal = -normal
+                        axis = tvec.ravel() - self.radius * normal
                     point = tuple(float(v) for v in axis)
-            out.append(Detection((float(x1), float(y1), float(x2), float(y2)), 1.0, f"aruco{int(i)}", point,
-                                 {"corners": pts.tolist()}))
+                    # pose error grows with distance / marker size in pixels (~0.6 px of corner noise),
+                    # and a marker BESIDE the bottle turns its small angle error into position error
+                    side_px = max(4.0, float(np.mean(np.linalg.norm(pts - np.roll(pts, 1, axis=0), axis=1))))
+                    z = float(axis[2])
+                    lever = float(np.linalg.norm(self.offset)) if self.offset is not None else 0.0
+                    sxy = 0.003 + z * 0.5 / K.fx + 0.04 * lever
+                    sz = 0.004 + z * 0.6 / side_px + 0.04 * lever
+            extra = {"corners": pts.tolist()}
+            if point is not None:
+                extra["sigma"] = (sxy, sxy, sz)
+            out.append(Detection((float(x1), float(y1), float(x2), float(y2)), 1.0, f"aruco{int(i)}", point, extra))
         return out
 
 
@@ -169,13 +186,11 @@ def make_detector(spec, bottle_radius=0.0235):
         return YoloDetector(arg or "yolo11n.pt", imgsz=int(opt) if opt else 320)
     if kind == "aruco":
         ids = tuple(int(v) for v in arg.split(",")) if arg else (10,)
-        return ArucoDetector(ids, float(opt) if opt else 0.03, bottle_radius)
+        size, _, off = opt.partition("/")
+        offset = tuple(float(v) for v in off.split(",")) if off else None
+        return ArucoDetector(ids, float(size) if size else 0.03, bottle_radius, offset=offset)
     if kind == "color":
         lo, _, hi = (arg or "35-85").partition("-")
         return ColorDetector((int(lo), int(hi)), int(opt) if opt else 100)
     raise ValueError(f"unknown detector '{spec}' (yolo:..., aruco:..., color:...)")
 
-
-def angle_between(u, v):
-    u, v = np.asarray(u, float), np.asarray(v, float)
-    return math.degrees(math.acos(np.clip(u @ v / (np.linalg.norm(u) * np.linalg.norm(v)), -1, 1)))

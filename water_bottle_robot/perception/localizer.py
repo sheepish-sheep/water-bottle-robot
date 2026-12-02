@@ -24,6 +24,9 @@ class TrackerConfig:
     reacquire_after: int = 4   # consecutive rejected-but-consistent measurements -> restart there
     init_sigma: float = 0.5    # m, before the first measurement
     max_age: float = 3.0       # s without a measurement -> estimate is "lost"
+    # Errors that DON'T average out (a slightly wrong diameter, a camera calibration offset): the
+    # filter treats measurements as independent, so without a floor it gets overconfident.
+    min_sigma: float = 0.006
 
 
 @dataclass
@@ -33,6 +36,7 @@ class Estimate:
     age: float                 # s since the last accepted measurement
     sources: dict              # camera -> s since its last accepted measurement
     n: int                     # accepted measurements since (re)start
+    generation: int = 0        # +1 every time the tracker restarts on a moved bottle
 
     @property
     def sigma(self):
@@ -52,10 +56,13 @@ class BottleTracker:
         self.last_accept = None
         self.last_by_source = {}
         self.n = 0
+        self.generation = 0
         self._rejects = []         # recent rejected measurements (for re-acquiring)
 
     def reset(self):
+        g = self.generation
         self.__init__(self.cfg)
+        self.generation = g + 1
 
     def _predict(self, t):
         if self.t is not None and t > self.t:
@@ -63,6 +70,8 @@ class BottleTracker:
         self.t = t if self.t is None else max(self.t, t)
 
     def _start(self, z, R, t, source):
+        if self.x is not None:
+            self.generation += 1
         self.x, self.P, self.t = np.array(z, float), np.array(R, float), t
         self.last_accept, self.n = t, 1
         self.last_by_source = {source: t}
@@ -101,10 +110,12 @@ class BottleTracker:
         if self.x is None:
             return None
         P = self.P + np.eye(3) * (self.cfg.q ** 2) * max(0.0, t - self.t)
+        P = P + np.eye(3) * self.cfg.min_sigma ** 2
         age = t - self.last_accept
         if age > self.cfg.max_age:
             return None
-        return Estimate(self.x.copy(), P, age, {k: t - v for k, v in self.last_by_source.items()}, self.n)
+        return Estimate(self.x.copy(), P, age, {k: t - v for k, v in self.last_by_source.items()}, self.n,
+                        self.generation)
 
 
 def camera_to_fixed(point_cam, sigma_cam, R_fixed_cam, t_fixed_cam):
