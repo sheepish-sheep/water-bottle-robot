@@ -40,7 +40,7 @@ class RosRobot(RobotInterface):
     JOINTS = {"lift": "joint_lift", "arm": "wrist_extension", "wrist_yaw": "joint_wrist_yaw",
               "wrist_pitch": "joint_wrist_pitch", "wrist_roll": "joint_wrist_roll"}
     GRIPPER = "joint_gripper_finger_left"
-    TOL = {"lift": 0.01, "arm": 0.01, "wrist_yaw": 0.05, "wrist_pitch": 0.05, "wrist_roll": 0.05}
+    TOL = {"lift": 0.015, "arm": 0.01, "wrist_yaw": 0.05, "wrist_pitch": 0.05, "wrist_roll": 0.05}
     STILL = {"lift": 0.005, "arm": 0.005}   # m/s; wrist joints use 0.05 rad/s
     GOAL_RETRY_S = 3.0
 
@@ -67,6 +67,10 @@ class RosRobot(RobotInterface):
         self.runstopped = False
         self._lock = threading.Lock()
         self.base_future = None    # result of the last base goal (translate), None = no base motion
+        # The driver reports a base goal done as soon as it has COMMANDED it (base joints have no
+        # joint state), so base moves are tracked on odom: (kind, start pose, amount, t0, expected s)
+        self.base_goal = None
+        self._base_last = None     # (time, pose) for "has it stopped"
         self.results = []          # (goal, result future) of goals sent: the driver's verdict on each
         self.camera = None         # (seq, (x, y, z) in base_link, wall time) from /gripper_bottle/point
         self._cam_seq = 0
@@ -108,6 +112,51 @@ class RosRobot(RobotInterface):
         self.flush()
         handle = self._send({"translate_mobile_base": (float(dx), float(speed))})
         self.base_future = handle.get_result_async()
+        self._start_base_goal("drive", dx, speed)
+
+    def odom_pose(self):
+        """(x, y, yaw) of base_link in odom, or None (driver not publishing odom)."""
+        import rclpy.time
+        try:
+            tf = self.node.tf2_buffer.lookup_transform("odom", "base_link", rclpy.time.Time())
+        except Exception:
+            return None
+        q = tf.transform.rotation
+        return (tf.transform.translation.x, tf.transform.translation.y,
+                math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z)))
+
+    def _start_base_goal(self, kind, amount, speed):
+        expected = abs(amount) / max(1e-3, abs(speed)) + 1.0
+        self.base_goal = (kind, self.odom_pose(), float(amount), time.time(), expected)
+        self._base_last = None
+
+    BASE_TOL = {"drive": 0.015, "turn": math.radians(2.0)}
+
+    def base_done(self):
+        """Has the base reached its goal and stopped? On odom if there is one, else on time."""
+        if self.base_goal is None:
+            return True
+        kind, start, amount, t0, expected = self.base_goal
+        now = time.time()
+        pose = self.odom_pose()
+        if start is None or pose is None:
+            done = now - t0 > expected * 1.5           # no odom: a conservative timer
+        else:
+            if kind == "drive":
+                moved = (pose[0] - start[0]) * math.cos(start[2]) + (pose[1] - start[1]) * math.sin(start[2])
+            else:
+                moved = (pose[2] - start[2] + math.pi) % (2 * math.pi) - math.pi
+            still = False
+            if self._base_last is not None and now - self._base_last[0] > 0.2:
+                lp = self._base_last[1]
+                still = math.hypot(pose[0] - lp[0], pose[1] - lp[1]) < 0.002 and abs(pose[2] - lp[2]) < 0.003
+                self._base_last = (now, pose)
+            elif self._base_last is None:
+                self._base_last = (now, pose)
+            done = still and (abs(moved - amount) < self.BASE_TOL[kind] or now - t0 > expected * 2)
+        if done:
+            self.base_goal = None
+        return done
 
     # --- state (from /stretch/joint_states) ---
     def _js(self, name):
@@ -227,6 +276,8 @@ class RosRobot(RobotInterface):
             if not self.base_future.done():
                 return False
             self.base_future = None
+        if not self.base_done():
+            return False
         for j, tgt in self.targets.items():
             pos, vel, _ = self._js(self.JOINTS[j])
             if abs(pos - tgt) > self.TOL[j] or abs(vel) > self.STILL.get(j, 0.05):

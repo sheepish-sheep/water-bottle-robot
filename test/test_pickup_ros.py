@@ -141,3 +141,44 @@ def test_ros_pickup_robot_turns_reads_and_looks(ros, monkeypatch):
     t = time.time()
     monkeypatch.setattr(pickup_ros.time, "time", lambda: t + 5.0)
     assert rr.bottle() is None                                       # stale localizer output: not seen
+
+
+def test_base_moves_are_tracked_on_odom_not_the_drivers_early_ok(ros, monkeypatch):
+    """stretch_driver reports a base goal done as soon as it's commanded; the robot must wait
+    until odom shows it moved the distance AND stopped."""
+    pytest.importorskip("hello_helpers.gripper_conversion")
+    import sys
+    sys.path.insert(0, __file__.rsplit("/", 1)[0])
+    from test_handoff_ros import FakeNode
+    from water_bottle_robot.manipulation import handoff_ros, pickup_ros
+
+    clock = [100.0]
+    monkeypatch.setattr(handoff_ros.time, "time", lambda: clock[0])
+    node = FakeNode()
+    buf = tf2_ros.Buffer()
+    node.tf2_buffer = buf
+
+    def odom(x, yaw=0.0):
+        t = tf_msg("odom", "base_link", (x, 0.0, 0.0), (0, 0, math.sin(yaw / 2), math.cos(yaw / 2)))
+        t.header.stamp = rclpy.time.Time().to_msg()
+        buf.set_transform_static(t, "test")
+
+    odom(0.0)
+    rr = pickup_ros.RosPickupRobot(node)
+    rr.translate_base(0.20, 0.05)
+    assert not rr.motion_done()                      # the driver already said OK; odom hasn't moved
+    for x in (0.05, 0.12, 0.19, 0.2):
+        clock[0] += 0.3
+        odom(x)
+        assert not rr.motion_done()                  # still moving
+    clock[0] += 0.3
+    assert rr.motion_done()                          # there and stopped
+
+    rr.turn_base(math.radians(90), 0.3)
+    clock[0] += 0.3
+    assert not rr.motion_done()
+    odom(0.2, math.radians(89.5))
+    clock[0] += 0.3
+    rr.motion_done()
+    clock[0] += 0.3
+    assert rr.motion_done()

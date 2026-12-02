@@ -43,6 +43,7 @@ LOC=$!
 sleep 5
 timeout 600 "$WBR_BIN/pickup_ros" --yes --bottle-height 0.27 2>&1 | tee "$ART/pickup_ros.log" \
   | grep -vE "move_to_pose|Waiting on|connected to"
-RC=${PIPESTATUS[0]}
-echo "pickup_ros exit: $RC"
-exit $RC
+# judge by the task's own verdict (a crash while shutting down can garble the exit code)
+if grep -q "^RESULT: OK" "$ART/pickup_ros.log"; then echo "PASS"; exit 0; fi
+echo "FAIL: $(grep -E '^RESULT|ABORTED' "$ART/pickup_ros.log" | tail -1)"
+exit 1

@@ -90,8 +90,10 @@ class RosPickupRobot(RosRobot, PickupRobot):
 
     # --- base ---
     def base_pose(self):
-        tf = self._tf("odom", "base_link")
-        return tf.transform.translation.x, tf.transform.translation.y, yaw_of(tf.transform.rotation)
+        p = self.odom_pose()
+        if p is None:
+            raise Abort("no odom -> base_link transform (start the driver with broadcast_odom_tf:=True)")
+        return p
 
     def turn_base(self, angle, speed):
         """Rotate in place (stretch_driver's rotate_mobile_base, position mode), as its own goal."""
@@ -100,6 +102,7 @@ class RosPickupRobot(RosRobot, PickupRobot):
         self.flush()
         handle = self._send({"rotate_mobile_base": (float(angle), float(speed))})
         self.base_future = handle.get_result_async()
+        self._start_base_goal("turn", angle, speed)
 
     # --- head ---
     def look_at(self, point_base, speed=1.0):
