@@ -181,3 +181,13 @@ def test_base_moves_are_tracked_on_odom_not_the_drivers_early_ok(ros, monkeypatc
     rr.motion_done()
     clock[0] += 0.3
     assert rr.motion_done()
+
+
+def test_obstacle_map_survives_the_ros_message():
+    pytest.importorskip("nav_msgs")
+    from water_bottle_robot.perception.occupancy import LocalMap, map_from_msg, map_to_msg
+    g = LocalMap(size=4.0, center=(1.0, -0.5))
+    g.add_points(np.array([[1.6, 0.2, 0.7]] * 3 + [[0.4, -1.1, 0.3]] * 3))
+    back = map_from_msg(map_to_msg(g, "odom"))
+    assert (back.occupied() == g.occupied()).all()
+    assert back.free_footprint(0.0, 0.0, 0.0) and not back.free_footprint(1.6, 0.2, 0.0)

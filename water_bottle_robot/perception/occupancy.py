@@ -202,3 +202,27 @@ def plan_base_pose(grid, bottle_xy, robot_pose, reach, **kw):
     """Just the final grasp pose of plan_base_route (None if there's no clear route)."""
     r = plan_base_route(grid, bottle_xy, robot_pose, reach, **kw)
     return None if r is None else r[1]
+
+
+def map_to_msg(m: LocalMap, frame, stamp=None):
+    """nav_msgs/OccupancyGrid (row-major, x fastest) of the map's obstacles."""
+    from nav_msgs.msg import OccupancyGrid
+    msg = OccupancyGrid()
+    msg.header.frame_id = frame
+    if stamp is not None:
+        msg.header.stamp = stamp
+    msg.info.resolution = float(m.res)
+    msg.info.width = msg.info.height = int(m.n)
+    msg.info.origin.position.x, msg.info.origin.position.y = float(m.origin[0]), float(m.origin[1])
+    msg.info.origin.orientation.w = 1.0
+    msg.data = (m.occupied().T.astype(np.int8) * 100).ravel().tolist()     # our grid is [i(x), j(y)]
+    return msg
+
+
+def map_from_msg(msg):
+    n, h = msg.info.width, msg.info.height
+    g = LocalMap(size=n * msg.info.resolution, res=msg.info.resolution)
+    g.n = n
+    g.origin = np.array([msg.info.origin.position.x, msg.info.origin.position.y])
+    g.hits = (np.array(msg.data, np.int8).reshape(h, n).T > 50).astype(np.float32) * 2
+    return g

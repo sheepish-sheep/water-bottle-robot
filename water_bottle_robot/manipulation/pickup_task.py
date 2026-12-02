@@ -271,7 +271,6 @@ def place_base(ctx: Ctx):
                 break
         if not in_band:
             # the map has no clear spot: only drive straight at it if the map says that's clear
-            from water_bottle_robot.perception.occupancy import grasp_pose_for
             pose = r.base_pose()
             b = to_odom(pose, p)
             face = math.atan2(b[1] - pose[1], b[0] - pose[0])

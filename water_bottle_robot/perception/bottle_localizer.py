@@ -17,6 +17,8 @@ Publishes
                            cameras see it, detector fps/ms per camera. What pickup_ros reads.
   /bottle/estimate         geometry_msgs/PoseWithCovarianceStamped (for RViz)
   /bottle/debug/head       sensor_msgs/Image, annotated (and /bottle/debug/gripper), if debug_images
+  /bottle/obstacles        nav_msgs/OccupancyGrid: what the head depth sees around (tables, people), minus
+                           the robot itself and the bottle. pickup_ros plans the base route on it.
 Service
   /bottle/reset            std_srvs/Trigger: forget the bottle
 
@@ -152,6 +154,8 @@ def main(argv=None):
                 if depth.shape[:2] != bgr.shape[:2]:
                     depth = None                             # not aligned to color: skip
             m = self.pipeline.process(bgr, self.K, tuple(up), depth=depth, stamp=time.time())
+            if depth is not None and n.map is not None:
+                n.add_to_map(depth, self.K, R, (tr.x, tr.y, tr.z))
             self.ms = self.pipeline.last_ms
             if m is not None:
                 z, C = camera_to_fixed(m.point, m.sigma, R, (tr.x, tr.y, tr.z))
@@ -183,12 +187,42 @@ def main(argv=None):
                 if p(f"{cam}.enabled", True).value:
                     self.workers.append(CameraWorker(self, cam, cfg))
                     self.get_logger().info(f"{cam}: {cfg['image_topic']} with {cfg['detector']}")
+            from nav_msgs.msg import OccupancyGrid
+            from water_bottle_robot.perception.occupancy import LocalMap
+            self.map = LocalMap(size=p("map.size", 8.0).value) if p("map.enabled", True).value else None
+            self.pub_map = self.create_publisher(OccupancyGrid, "/bottle/obstacles", 1)
+            self.create_timer(1.0, self.publish_map)
             self.pub_state = self.create_publisher(String, "/bottle/state", 10)
             self.pub_est = self.create_publisher(PoseWithCovarianceStamped, "/bottle/estimate", 10)
             self.create_service(Trigger, "/bottle/reset", self.on_reset)
             self.create_timer(0.1, self.publish)
             self._checked_frame = False
             self._t_start = time.time()
+
+        def add_to_map(self, depth, K, R, t):
+            """Head depth -> obstacles, minus the bottle and the robot (its base and arm, from TF)."""
+            with self.lock:
+                e = self.tracker.estimate(time.time())
+            ignore = [tuple(e.position[:2])] if e is not None else []
+            try:
+                b = self.tf_buffer.lookup_transform(self.fixed_frame, "base_link", rclpy.time.Time()).transform.translation
+                g = self.tf_buffer.lookup_transform(self.fixed_frame, "link_grasp_center", rclpy.time.Time()).transform.translation
+            except Exception:
+                return
+            s = 4
+            Ks = Intrinsics(K.fx / s, K.fy / s, K.cx / s, K.cy / s, K.width // s, K.height // s)
+            with self.lock:
+                self.map.add_depth(depth[::s, ::s], Ks, R, t, ignore=ignore, stride=2)
+                self.map.clear_disk(b.x, b.y, 0.36)
+                self.map.clear_capsule((b.x, b.y), (g.x, g.y), 0.16)
+
+        def publish_map(self):
+            from water_bottle_robot.perception.occupancy import map_to_msg
+            if self.map is None or not self._checked_frame:
+                return
+            with self.lock:
+                msg = map_to_msg(self.map, self.fixed_frame, self.get_clock().now().to_msg())
+            self.pub_map.publish(msg)
 
         def on_reset(self, req, resp):
             with self.lock:

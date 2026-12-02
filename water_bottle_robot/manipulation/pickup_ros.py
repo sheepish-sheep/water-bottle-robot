@@ -46,17 +46,30 @@ class RosPickupRobot(RosRobot, PickupRobot):
                          gripper_speed=gripper_speed, open_pct=open_pct)
         self.state, self.state_t = None, 0.0
         self.reset_client = None
+        self.grid = None           # LocalMap from /bottle/obstacles
 
     # --- the localizer ---
     def enable_localizer(self):
         from std_msgs.msg import String
         from std_srvs.srv import Trigger
+        from nav_msgs.msg import OccupancyGrid
         self.node.create_subscription(String, "/bottle/state", self.on_state, 10)
+        self.node.create_subscription(OccupancyGrid, "/bottle/obstacles", self.on_map, 1)
         self.reset_client = self.node.create_client(Trigger, "/bottle/reset")
 
     def on_state(self, msg):
         with self._lock:
             self.state, self.state_t = json.loads(msg.data), time.time()
+
+    def on_map(self, msg):
+        from water_bottle_robot.perception.occupancy import map_from_msg
+        g = map_from_msg(msg)
+        with self._lock:
+            self.grid = g
+
+    def obstacle_map(self):
+        with self._lock:
+            return self.grid
 
     def localizer_alive(self):
         return self.state is not None and time.time() - self.state_t < 2.0
