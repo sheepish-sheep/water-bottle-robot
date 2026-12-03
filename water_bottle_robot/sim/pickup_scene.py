@@ -55,6 +55,11 @@ class PickupScene:
     marker_size: float = 0.03    # m, black square side (markers on the bottle)
     tag_size: float = 0.05       # m, the clip-on tag's marker
     collar_size: float = 0.04    # m, the collar's markers
+    taped_size: float = 0.018    # m, the taped-on markers (DICT_4X4_50), bent around the bottle
+    taped_margin: float = 0.003  # m of white around each (>= one marker cell); 6 x (1.8 + 0.6) cm = 14.4 cm
+                                 # fits around a 4.7 cm bottle (14.8 cm), without strips overlapping
+    taped_n: int = 6             # how many around it
+    taped_flip: bool = True      # texture orientation on the curved strip (so it isn't mirrored)
     coaster_size: float = 0.12   # m, the coaster's marker
     coaster_id: int = 20
     coaster_offset: float = 0.12  # m from the marker's center to the bottle spot, along the marker's +y
@@ -62,10 +67,10 @@ class PickupScene:
     distractors: Tuple[Tuple[float, float, float], ...] = ()   # other objects (x, y, z) to confuse detectors
 
 
-def marker_png(marker_id=10, px=200, border=0.25):
+def marker_png(marker_id=10, px=200, border=0.25, dictionary="DICT_6X6_250"):
     """ArUco marker with a white quiet zone, as PNG bytes."""
     import cv2
-    d = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_6X6_250)
+    d = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, dictionary))
     inner = int(px / (1 + 2 * border))
     img = cv2.aruco.generateImageMarker(d, marker_id, inner)
     pad = (px - inner) // 2
@@ -78,6 +83,11 @@ def marker_png(marker_id=10, px=200, border=0.25):
 def collar_center(sc: PickupScene):
     """Height of the collar's center above the bottle's bottom (its top at the body's top)."""
     return sc.bottle.body_height - sc.collar_size * 1.5 / 2
+
+
+def taped_detector_spec(sc: PickupScene):
+    ids = ",".join(str(sc.marker_id + k) for k in range(sc.taped_n))
+    return f"aruco:{ids}@{sc.taped_size}/curved={sc.bottle.radius + 0.0004:.4f},dict=4"
 
 
 def collar_detector_spec(sc: PickupScene):
@@ -154,6 +164,43 @@ def _looks_xml(sc: PickupScene, assets: dict):
             x, y = (h + 0.0005) * math.cos(a), (h + 0.0005) * math.sin(a)
             geoms.append(f'<geom name="collar{k}" type="mesh" mesh="collar_plate" pos="{x} {y} {collar_center(sc)}" '
                          f'quat="{_facing_out(a)}" material="collar_mat" contype="0" conaffinity="0" mass="0" group="1"/>')
+    if "taped" in extras:
+        # small markers printed on paper and TAPED on: bent around the bottle (curved strips), a ring
+        # of taped_n, each its own id (10, 11, ...). The printed square includes a thin white margin.
+        h = sc.taped_size / 2
+        margin = sc.taped_margin                         # white quiet zone around the black square
+        half_w, half_h = h + margin, h + margin
+        R = r + 0.0004
+        th = 2 * half_w / R                              # angle the strip wraps
+        nseg = 10
+        verts, uv, faces = [], [], []
+        for layer, rr in enumerate((R, R - 0.0003)):
+            for i in range(nseg + 1):
+                a = -th / 2 + th * i / nseg
+                u = i / nseg if not sc.taped_flip else 1 - i / nseg
+                for zz, v in ((-half_h, 0.0), (half_h, 1.0)):
+                    verts.append((rr * math.cos(a), rr * math.sin(a), zz))
+                    uv.append((u, v))
+
+        def vid(layer, i, top):
+            return layer * (nseg + 1) * 2 + i * 2 + top
+        for i in range(nseg):
+            a0, a1, b0, b1 = vid(0, i, 0), vid(0, i + 1, 0), vid(0, i, 1), vid(0, i + 1, 1)
+            faces += [(a0, a1, b1), (a0, b1, b0)]                         # outside, facing out
+            c0, c1, d0, d1 = vid(1, i, 0), vid(1, i + 1, 0), vid(1, i, 1), vid(1, i + 1, 1)
+            faces += [(c0, d1, c1), (c0, d0, d1)]                         # inside
+        for k in range(sc.taped_n):
+            mid = sc.marker_id + k
+            assets[f"taped{k}.png"] = marker_png(mid, px=240, border=sc.taped_margin / sc.taped_size,
+                                                 dictionary="DICT_4X4_50")
+            asset.append(f'<texture name="taped{k}_tex" type="2d" file="taped{k}.png"/>'
+                         f'<material name="taped{k}_mat" texture="taped{k}_tex" rgba="1 1 1 1" emission="0.3"/>')
+        asset.append(f'<mesh name="taped_strip" vertex="{" ".join(str(c) for p in verts for c in p)}" '
+                     f'texcoord="{" ".join(str(c) for p in uv for c in p)}" face="{" ".join(str(c) for f in faces for c in f)}"/>')
+        for k in range(sc.taped_n):
+            a = 2 * math.pi * k / sc.taped_n
+            geoms.append(f'<geom name="taped{k}" type="mesh" mesh="taped_strip" pos="0 0 {b.body_height * 0.55}" '
+                         f'euler="0 0 {a}" material="taped{k}_mat" contype="0" conaffinity="0" mass="0" group="1"/>')
     if "sleeve" in extras:
         geoms.append(f'<geom name="sleeve" type="cylinder" size="{r + 0.0008} 0.03" pos="0 0 {b.body_height * 0.5}" '
                      'rgba="0.1 0.85 0.15 1" contype="0" conaffinity="0" mass="0" group="1"/>')

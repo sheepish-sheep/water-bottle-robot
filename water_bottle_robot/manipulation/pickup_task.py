@@ -64,8 +64,9 @@ class PickupConfig:
     survey_dwell: float = 0.45                   # s per head pose when mapping around the bottle
     drive_speed: float = 0.12                    # m/s
     # reach (closed loop)
-    arm_step: float = 0.06                       # m per closed-loop step
-    side_tol: float = 0.01                       # m off the arm's line that we accept
+    side_tol: float = 0.01                       # m off the arm's line that we accept (before extending)
+    final_side_tol: float = 0.015                # m: at the pre-grasp, only fix bigger errors than this
+    carry_lift: float = 0.5                      # m: lift height while driving (gripper folded in)
     side_fix_max: float = 0.06                   # m: bigger side errors -> re-place the base
     final_sigma: float = 0.015                   # m: needed before the blind final approach
     final_wait: float = 2.0                      # s to wait for the gripper camera at the pre-grasp
@@ -186,14 +187,15 @@ def stow_for_driving(ctx: Ctx):
     """Fold the gripper in before the base moves: unfolded, it sticks out ~0.5 m to the robot's
     right, outside the footprint the planner checks, and catches table legs (seen in sim).
     Same order as stowing elsewhere: close, lift no higher than unfold_lift_max, arm in, fold."""
-    r, lim = ctx.robot, ctx.cfg.lim
-    if r.joint("wrist_yaw") > 2.5 and r.joint("arm") < 0.03:
+    r, c, lim = ctx.robot, ctx.cfg, ctx.cfg.lim
+    carry = min(c.carry_lift, lim.unfold_lift_max)
+    if r.joint("wrist_yaw") > 2.5 and r.joint("arm") < 0.03 and abs(r.joint("lift") - carry) < 0.05:
         return
-    ctx.note("STOW", "folding the gripper in before driving")
+    ctx.note("STOW", f"gripper in, lift at {carry:.2f} m, before driving")
     r.set_gripper("closed")
     yield from ctx.wait(r.wait_gripper())
     r.move("arm", 0.0, lim.arm_speed)
-    r.move("lift", min(r.joint("lift"), lim.unfold_lift_max), lim.lift_speed)
+    r.move("lift", carry, lim.lift_speed)           # a natural carrying height, not the bottom
     yield from ctx.settle()
     r.move("wrist_yaw", math.pi, lim.wrist_speed)
     r.move("wrist_pitch", -0.4, lim.wrist_speed)
@@ -362,57 +364,80 @@ def prepare_arm(ctx: Ctx, lift):
         yield from ctx.settle()
 
 
+def _check(ctx, v, gen):
+    """Raise if the estimate can't be acted on any more. Returns (position, grasp arm, side error)."""
+    kin, lim, c = ctx.cfg.kin, ctx.cfg.lim, ctx.cfg
+    if v is None or v.age > 1.5:
+        raise BottleLost("lost the bottle during the reach")
+    if v.generation != gen:
+        raise BottleLost("the bottle moved (the tracker re-locked on a new spot): re-planning")
+    p = v.position
+    target = grasp_arm_for(kin, lim, p)
+    if not (lim.arm_reach_min - 0.03 <= target <= kin.arm_max - lim.arm_headroom):
+        raise BottleLost(f"grasp needs arm {target:.2f} m: re-placing the base")
+    side = p[0] - kin.gx
+    if abs(side) > c.side_fix_max:
+        raise BottleLost(f"{side * 100:+.0f} cm off the arm's line: re-placing the base")
+    return p, target, side
+
+
+def line_up(ctx, gen, side_tol, note=""):
+    """Fix the side error (base) and the height (lift) with the arm held still."""
+    r, c, kin, lim = ctx.robot, ctx.cfg, ctx.cfg.kin, ctx.cfg.lim
+    for _ in range(3):
+        v = r.bottle()
+        p, target, side = _check(ctx, v, gen)
+        lift = grasp_height(ctx, v) - kin.gz0
+        moved = False
+        if abs(side) > side_tol:
+            ctx.note("SIDE_FIX", f"{side * 100:+.1f} cm{note}")
+            r.translate_base(side, 0.03)
+            moved = True
+        if abs(lift - r.joint("lift")) > c.lift_tol:
+            ctx.note("LIFT_FIX", f"{(lift - r.joint('lift')) * 100:+.1f} cm{note}")
+            r.move("lift", lift, lim.lift_speed)
+            moved = True
+        if not moved:
+            return
+        yield from ctx.settle()
+        yield from ctx.pause(0.4)              # a fresh look after moving
+
+
 def reach(ctx: Ctx, v0):
-    """Closed-loop reach to the grasp point. Returns the arm extension of the grasp."""
+    """Closed-loop reach, as ONE smooth motion:
+      1. line up the base (side) and the lift while the arm is still in;
+      2. a single continuous extension to the pre-grasp, its target updated on the fly
+         from the fused estimate (no stop-and-go);
+      3. at the pre-grasp: a last look (the gripper camera now dominates), a small correction
+         only if needed, then the slow final approach.
+    Returns the arm extension of the grasp."""
     r, c, kin, lim = ctx.robot, ctx.cfg, ctx.cfg.kin, ctx.cfg.lim
     planned = grasp_arm_for(kin, lim, v0.position)
     gen = v0.generation
     ctx.phase("REACH", f"arm target {planned:.3f}")
-    while True:
-        v = r.bottle()
-        if v is None or v.age > 1.5:
-            raise BottleLost("lost the bottle during the reach")
-        p = v.position
-        target = grasp_arm_for(kin, lim, p)
-        side = p[0] - kin.gx
-        if v.generation != gen:
-            raise BottleLost("the bottle moved (the tracker re-locked on a new spot): re-planning")
-        if not (lim.arm_reach_min - 0.03 <= target <= kin.arm_max - lim.arm_headroom):
-            raise BottleLost(f"grasp needs arm {target:.2f} m: re-placing the base")
-        pre = target - lim.pregrasp_standoff
-        arm = r.joint("arm")
-        if abs(side) > c.side_fix_max:
-            raise BottleLost(f"{side * 100:+.0f} cm off the arm's line: re-placing the base")
-        if abs(side) > c.side_tol:
-            ctx.note("SIDE_FIX", f"{side * 100:+.1f} cm")
-            r.translate_base(side, 0.04)
-            yield from ctx.settle()
-            continue
-        lift = grasp_height(ctx, v) - kin.gz0
-        if abs(lift - r.joint("lift")) > c.lift_tol:
-            ctx.note("LIFT_FIX", f"{(lift - r.joint('lift')) * 100:+.1f} cm")
-            r.move("lift", lift, lim.lift_speed)
-            yield from ctx.settle()
-            continue
-        if arm >= pre - 0.005:
-            break
-        r.move("arm", min(pre, arm + c.arm_step), lim.arm_speed)
-        yield from ctx.settle()
+    yield from line_up(ctx, gen, c.side_tol)
+    p, target, side = _check(ctx, r.bottle(), gen)
+    aim = target - lim.pregrasp_standoff
+    r.move("arm", aim, lim.arm_speed)
+    t = 0.0
+    while abs(r.joint("arm") - aim) > 0.006:
+        yield from ctx.wait(r.wait(0.25))
+        t += 0.25
+        if t > 25.0:
+            raise TaskFailed("the arm didn't get to the pre-grasp (blocked?)")
+        p, target, side = _check(ctx, r.bottle(), gen)
+        new = target - lim.pregrasp_standoff
+        if abs(new - aim) > 0.01:              # re-aim smoothly: the motion profile carries on
+            aim = new
+            r.move("arm", aim, lim.arm_speed)
+    yield from ctx.settle()
     # at the pre-grasp: the gripper camera should have it now; wait for a precise estimate
     ctx.phase("FINAL", "")
     v = yield from localize(ctx, sigma=c.final_sigma, timeout=c.final_wait, need="gripper")
     if v is None:
-        v = r.bottle()
         ctx.note("FINAL_BLIND", "gripper camera didn't confirm; going on the fused estimate")
-        if v is None:
-            raise BottleLost("lost the bottle at the pre-grasp")
-    p = v.position
-    side = p[0] - kin.gx
-    if abs(side) > c.side_tol:
-        ctx.note("SIDE_FIX", f"{side * 100:+.1f} cm (final)")
-        r.translate_base(side, 0.03)
-        yield from ctx.settle()
-    target = grasp_arm_for(kin, lim, p)
+    yield from line_up(ctx, gen, c.final_side_tol, " (final)")
+    p, target, side = _check(ctx, r.bottle(), gen)
     ctx.note("APPROACH", f"arm -> {target:.3f} (planned {planned:.3f})")
     r.move("arm", target, lim.arm_approach_speed)
     yield from ctx.settle()

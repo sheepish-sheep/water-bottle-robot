@@ -13,6 +13,10 @@ short spec string (so a ROS parameter or a command-line flag can pick one):
                                               fixed spot): "/x,y,z" = the bottle's axis point in the
                                               marker's frame (x right, y up in the printed image,
                                               z out of the paper), m.
+    aruco:10,11,12@0.02/curved=0.0235,dict=4  small markers TAPED on the bottle (bent around it):
+                                              their corners are a rectangle as wide as the chord, so
+                                              the pose is exact (no flatness needed). dict=4: DICT_4X4_50
+                                              (fewer, bigger cells: decodes smaller and more curved).
     aruco:10@0.04/behind=0.03,below=0.035     markers on a collar around the bottle: its axis is
                                               `behind` the card and `below` it (along gravity, so it
                                               doesn't matter which way the card was taped on).
@@ -84,7 +88,7 @@ class ArucoDetector(Detector):
     fixed_cost = True
 
     def __init__(self, ids=(10,), marker_size=0.03, bottle_radius=0.0235, dictionary="DICT_6X6_250",
-                 offset=None, behind=None, below=0.0):
+                 offset=None, behind=None, below=0.0, curved=None):
         import cv2
         self.cv2 = cv2
         d = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, dictionary))
@@ -98,6 +102,14 @@ class ArucoDetector(Detector):
         s = marker_size / 2.0
         # marker corners in its own frame (OpenCV order: top-left, top-right, bottom-right, bottom-left)
         self.obj = np.array([[-s, s, 0], [s, s, 0], [s, -s, 0], [-s, -s, 0]], np.float32)
+        self.curved = curved
+        if curved:
+            # taped on a cylinder of radius `curved`: the marker wraps th = size / r; its corners are
+            # in one plane, a rectangle `chord` wide and `size` tall, r*cos(th/2) in front of the axis
+            th = marker_size / curved
+            hw = curved * np.sin(th / 2)
+            self.obj = np.array([[-hw, s, 0], [hw, s, 0], [hw, -s, 0], [-hw, -s, 0]], np.float32)
+            self.behind = curved * np.cos(th / 2)
 
     def detect(self, bgr, K=None):
         cv2 = self.cv2
@@ -201,8 +213,11 @@ def make_detector(spec, bottle_radius=0.0235):
         ids = tuple(int(v) for v in arg.split(",")) if arg else (10,)
         size, _, off = opt.partition("/")
         kw = {}
-        if "=" in off:                                       # behind=..,below=..
+        if "=" in off:                                       # behind=..,below=..,curved=..,dict=4
             kw = {k: float(v) for k, v in (p.split("=") for p in off.split(","))}
+            if "dict" in kw:
+                n = int(kw.pop("dict"))
+                kw["dictionary"] = f"DICT_{n}X{n}_50" if n == 4 else f"DICT_{n}X{n}_250"
         elif off:
             kw["offset"] = tuple(float(v) for v in off.split(","))
         return ArucoDetector(ids, float(size) if size else 0.03, bottle_radius, **kw)

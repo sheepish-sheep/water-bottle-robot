@@ -74,6 +74,8 @@ class FakeRobot(PickupRobot):
         self.grip = opening
         if opening == "open":
             self.holding = False
+        elif self.j["arm"] < 0.05:          # closing with the arm in (folding up to drive): not a grasp
+            self.holding = False
         else:
             pb = self.to_base(self.bottle_w)
             axis_expected = self.grasp_point_base() + np.array([0, LIM.grasp_depth, 0])

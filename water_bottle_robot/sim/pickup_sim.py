@@ -46,24 +46,12 @@ class Trial:
     senses_holding: bool = True          # False: like our real robot, the grasp is checked by vision
     bottle_side: int = 0                 # table edge the bottle stands at: 0 = facing the robot, 1-3 the others
     use_map: bool = True                 # plan the base route on the head camera's obstacle map
-    scenario: str = "table"              # table | handoff (a person holds it out)
-    person_dist: float = 1.3             # handoff: m from the robot to the bottle
-    person_dir: float = 0.0              # handoff: rad
-    hold_bottom: float = 0.7             # handoff: bottle bottom height (m)
-    tremor: float = 0.004                # handoff: hand drift amplitude (m)
-    release_delay: float = 0.6           # handoff: s after the robot grips before letting go
     seed: int = 0
     time_limit: float = 300.0
 
 
 def random_trial(rng: random.Random, seed, look, head_detector, gripper_detector="", depth="opaque",
-                 senses_holding=True, scenario="table", any_side=False):
-    if scenario == "handoff":
-        return Trial(look=look, head_detector=head_detector, gripper_detector=gripper_detector,
-                     senses_holding=senses_holding, scenario="handoff", person_dist=rng.uniform(0.9, 1.6),
-                     person_dir=rng.uniform(-math.pi, math.pi), hold_bottom=rng.uniform(0.6, 0.85),
-                     tremor=rng.uniform(0.0, 0.006), release_delay=rng.uniform(0.3, 1.0),
-                     start_yaw=rng.uniform(-math.pi, math.pi), depth=depth, seed=seed)
+                 senses_holding=True, any_side=False):
     return Trial(look=look, head_detector=head_detector, gripper_detector=gripper_detector,
                  senses_holding=senses_holding, bottle_side=rng.randrange(4) if any_side else 0,
                  table_dist=rng.uniform(1.0, 2.0), table_dir=rng.uniform(-math.pi, math.pi),
@@ -74,8 +62,6 @@ def random_trial(rng: random.Random, seed, look, head_detector, gripper_detector
 
 def scene_for(t: Trial):
     from water_bottle_robot.sim.pickup_scene import PickupScene, TableSpec
-    if t.scenario == "handoff":
-        return PickupScene(look=t.look, person=True)
     size = (0.8, 0.5)
     c = (t.table_dist * math.cos(t.table_dir), t.table_dist * math.sin(t.table_dir))
     # the table's edge facing the robot: turn the table so its -x side faces the robot (+ table_yaw);
@@ -92,60 +78,15 @@ def scene_for(t: Trial):
                        coaster_yaw=yaw)
 
 
-class HoldingPerson:
-    """Holds the bottle out (with tremor) where the trial says, lets go once the robot's task
-    reaches TAKE, then pulls the hand back."""
-    HOLD = 0.045            # hand frame above the bottle's bottom
-    HAND_TOP = 0.045        # top of the hand above the hand frame (handoff_sim)
-
-    def __init__(self, m, d, t: Trial, rng):
-        from water_bottle_robot.manipulation.handoff_scene import yaw_quat
-        self.m, self.d, self.t, self.rng = m, d, t, rng
-        self.hand, self.torso = m.body("person_hand").mocapid[0], m.body("person_torso").mocapid[0]
-        self.dir = np.array([math.cos(t.person_dir), math.sin(t.person_dir), 0.0])
-        self.pos = np.array([t.person_dist * self.dir[0], t.person_dist * self.dir[1], t.hold_bottom + self.HOLD])
-        self.state, self.t_event, self.move = "HOLDING", None, None
-        self.ph = [rng.uniform(0, 6.28) for _ in range(3)]
-        self.fr = [rng.uniform(0.3, 0.8) for _ in range(3)]
-        q = yaw_quat(math.atan2(-self.dir[1], -self.dir[0]))
-        d.mocap_pos[self.hand], d.mocap_quat[self.hand] = self.pos, q
-        d.mocap_pos[self.torso], d.mocap_quat[self.torso] = self.pos * [1, 1, 0] + 0.42 * self.dir, q
-        qa = m.jnt_qposadr[m.joint("bottle_free").id]
-        d.qpos[qa:qa + 7] = (*(self.pos - [0, 0, self.HOLD]), 1, 0, 0, 0)
-
-    def start(self):
-        import mujoco
-        from water_bottle_robot.manipulation.handoff_scene import set_weld
-        mujoco.mj_forward(self.m, self.d)
-        set_weld(self.m, self.d, True)
-
-    @property
-    def hand_top_above_bottom(self):
-        return self.HOLD + self.HAND_TOP
-
-    def update(self, phase):
-        from water_bottle_robot.manipulation.handoff_scene import set_weld
-        d, t = self.d, self.d.time
-        if self.state == "HOLDING" and phase == "TAKE":
-            self.state, self.t_event = "RELEASING", t
-        elif self.state == "RELEASING" and t - self.t_event >= self.t.release_delay:
-            set_weld(self.m, d, False)
-            self.state = "AWAY"
-            self.move = (self.pos.copy(), self.pos + 0.10 * self.dir + [0, 0, -0.30], t, 1.2)
-        if self.move is not None:
-            a, b, t0, dur = self.move
-            s = min(1.0, (t - t0) / dur)
-            self.pos = a + (s * s * (3 - 2 * s)) * (b - a)
-        tremor = np.array([self.t.tremor * math.sin(2 * math.pi * f * t + p) for f, p in zip(self.fr, self.ph)])
-        d.mocap_pos[self.hand] = self.pos + (tremor if self.state != "AWAY" else 0)
-
-
 def _detector(spec, radius, sc=None):
     if spec == "oracle":
         return "oracle"
     if spec == "collar":
         from water_bottle_robot.sim.pickup_scene import collar_detector_spec
         spec = collar_detector_spec(sc)
+    if spec == "taped":
+        from water_bottle_robot.sim.pickup_scene import taped_detector_spec
+        spec = taped_detector_spec(sc)
     from water_bottle_robot.perception.detection import make_detector
     return make_detector(spec, bottle_radius=radius)
 
@@ -167,33 +108,24 @@ def run_trial(t: Trial, video=None, verbose=False, cfg=None):
             det.detect(np.zeros((480, 640, 3), np.uint8))
     m, info = build_pickup_model(sc)
     d = mujoco.MjData(m)
-    person = None
-    if t.scenario == "handoff":
-        person = HoldingPerson(m, d, t, np.random.default_rng(t.seed + 7))
-    else:
-        place_bottle(m, d, sc)
+    place_bottle(m, d, sc)
     # robot at the origin, turned to start_yaw
     q = m.jnt_qposadr[m.body_jntadr[m.body("base_link").id]]
     d.qpos[q + 3:q + 7] = (math.cos(t.start_yaw / 2), 0, 0, math.sin(t.start_yaw / 2))
     mujoco.mj_forward(m, d)
-    if person is not None:
-        person.start()
     for _ in range(200):                 # let the bottle settle on the table
         mujoco.mj_step(m, d)
     rng = np.random.default_rng(t.seed)
     cams = [CameraSpec(**{**HEAD, "detector": hd, "oracle_miss": t.oracle_miss}),
             CameraSpec(**{**GRIPPER, "detector": gd, "oracle_miss": t.oracle_miss})]
     robot = SimStretch(m, d, info["bottle_geoms"], cams, diameter=2 * sc.bottle.radius, rng=rng,
-                       tracker_cfg=TrackerConfig(q=0.01 if person is None else 0.03), depth_mode=t.depth,
+                       tracker_cfg=TrackerConfig(q=0.01), depth_mode=t.depth,
                        senses_holding=t.senses_holding, use_map=t.use_map)
-    cfg = cfg or PickupConfig(scenario=t.scenario, bottle_height=sc.bottle.total_height,
-                              hand_top_above_bottom=person.hand_top_above_bottom if person else None)
+    cfg = cfg or PickupConfig(scenario="table", bottle_height=sc.bottle.total_height)
     res = Result()
     gen = pickup(robot, cfg, res)
     n_sub = max(1, int(round(CTRL_DT / m.opt.timestep)))
     table_geoms = {m.geom(i).id for i in range(m.ngeom) if m.geom(i).name.startswith("table")}
-    if person is not None:          # touching the person counts like touching the table
-        table_geoms |= {i for i in range(m.ngeom) if m.geom_bodyid[i] == m.body("person_hand").id}
     robot_bodies = _robot_bodies(m)
     hits, writer, frame_t = set(), None, 0.0
     if video:
@@ -205,8 +137,6 @@ def run_trial(t: Trial, video=None, verbose=False, cfg=None):
     try:
         while d.time < t.time_limit:
             robot.apply()
-            if person is not None:
-                person.update(res.phase)
             for _ in range(n_sub):
                 mujoco.mj_step(m, d)
             robot.perceive()
@@ -245,14 +175,14 @@ def run_trial(t: Trial, video=None, verbose=False, cfg=None):
     b = d.xpos[m.body("bottle").id]
     grasp_site = _grasp_point(m, d)
     in_hand = float(np.linalg.norm((b + np.array([0, 0, 0.1]))[:2] - grasp_site[:2]))
-    lifted = float(b[2] - (sc.table.height if sc.table else (0.3 if person else 0.0)))
+    lifted = float(b[2] - (sc.table.height if sc.table else 0.0))
     upright = float(np.degrees(np.arccos(np.clip(d.xmat[m.body("bottle").id].reshape(3, 3)[2, 2], -1, 1))))
     checks = {
         "finished": finished,
         "task_says_ok": bool(res.ok),
         "bottle_in_gripper": in_hand < 0.05,
         "bottle_lifted": lifted > 0.03,
-        "no_table_contact": not hits,        # (table, or the person's hand in a handoff)
+        "no_table_contact": not hits,
         "upright": upright < 20,
     }
     out = {"passed": all(checks.values()), "checks": checks, "reason": res.reason, "sim_time": round(d.time, 1),
@@ -345,7 +275,6 @@ def main(argv=None):
     ap.add_argument("--detector", default="aruco:10@0.05", help="head camera detector spec (or 'oracle')")
     ap.add_argument("--gripper-detector", default="", help="gripper camera detector spec (default: same)")
     ap.add_argument("--depth", default="opaque", choices=["opaque", "clear"])
-    ap.add_argument("--scenario", default="table", choices=["table", "handoff"])
     ap.add_argument("--any-side", action="store_true", help="table: the bottle at any edge (incl. the far side)")
     ap.add_argument("--no-holding-sense", action="store_true",
                     help="like our real gripper: the grasp is checked by vision only")
@@ -359,7 +288,7 @@ def main(argv=None):
         results = []
         for i in range(args.trials):
             t = random_trial(rng, args.seed * 1000 + i, args.look, args.detector, args.gripper_detector, args.depth,
-                             not args.no_holding_sense, args.scenario, args.any_side)
+                             not args.no_holding_sense, args.any_side)
             r = run_trial(t)
             results.append(r)
             bad = [k for k, v in r["checks"].items() if not v]
@@ -372,7 +301,7 @@ def main(argv=None):
         print(f"\n{n}/{len(results)} passed  (details: {args.out})")
         return 0 if n == len(results) else 1
     t = random_trial(random.Random(args.seed), args.seed, args.look, args.detector, args.gripper_detector, args.depth,
-                     not args.no_holding_sense, args.scenario, args.any_side)
+                     not args.no_holding_sense, args.any_side)
     r = run_trial(t, video=args.video, verbose=True)
     return 0 if r["passed"] else 1
 
