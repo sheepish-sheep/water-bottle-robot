@@ -76,11 +76,17 @@ The fixed-spot handoff only reached to a spot you measured. Now:
    go around something. A bottle on the far side of a table is reached from the far side. If
    nothing is clear, it stops and says so instead of pushing into the table. Long trips
    across a room still belong to Nav2.
-3. **Closed-loop reach:** the arm extends in 6 cm steps. Before each step it re-reads
-   the fused estimate and fixes the side error (small base drives), the height (lift)
-   and the reach target. Close up the gripper camera dominates the fusion, because its
-   uncertainty is much smaller. At the pre-grasp it waits for the gripper camera, then
-   makes the last 8 cm slowly and blind, since the cameras can't focus that close.
+   Before any base move the gripper is folded in at a carrying height (0.5 m): unfolded it
+   sticks out ~0.5 m to the right, outside the footprint the planner checks, and catches
+   table legs.
+3. **Closed-loop reach, one smooth motion:** with the arm still in, the base fixes the side
+   error and the lift goes to the grasp height. Then the arm extends **in one continuous
+   move** to 8 cm short of the bottle; every 0.25 s the target is updated from the fused
+   estimate, and the motion profile simply carries on toward the new target (no stopping).
+   At the pre-grasp the gripper camera dominates the fusion (its uncertainty is much
+   smaller); a correction happens there only if the bottle is over 1.5 cm off, then one slow
+   final approach. (`<video>_motion.png` next to each sim video plots the arm and base
+   speeds.)
 4. **Grasp and verify:** it closes, then lifts 3 cm and checks the bottle came along,
    both by the gripper (if it can sense holding) and by vision (the bottle must be where
    the gripper is, and must have risen). Your robot's bendy fingers can't sense holding,
@@ -99,8 +105,33 @@ are short: turning in place and driving straight under 1 m. Longer trips belong 
 |---|---|---|---|---|
 | Any clear bottle | YOLO | weak beyond ~1 m: a 4.7 cm bottle is only ~10 px at 1.5 m on the 424×240 stream | good: the bottle is big | Fine-tuning YOLO on images of your bottle is the real fix (record bags with the localizer running) |
 | Bottle with a **green sleeve** / colored band | `color:35-85` | yes, out to 2.6 m in sim | yes | Cheapest. Distance comes from width, so set `diameter`. |
-| Bottle with a **clip-on ArUco tag** (5 cm, flat card) | `aruco:10@0.05` | out to ~2 m (at 1280×720) | yes | The most precise: ~1 cm. Your 4.7 cm bottle is too curved to carry a marker flat, hence the card. |
+| Bottle with **taped-on markers** (6 × 1.8 cm, `DICT_4X4_50`) | `aruco:10,...,15@0.018/curved=0.0239,dict=4` | ~1 m only | **yes: found in 11/12 rotations, ≤ 1.8 cm** | Printed on paper and taped around the bottle; no flat surface needed (see below). Pair it with a colored band for finding it from afar. |
+| Bottle with a **marker collar** (4 flat 4 cm cards near the top) | `aruco:10@0.04/behind=..,below=..` | out to ~2 m (at 1280×720) | yes | Flat cards forming a square sleeve, so a marker always faces the camera. |
 | Bottle on a **fixed spot** (a mat with a 12 cm marker beside it) | `aruco:20@0.12/0,0.12,0.135` | out to 2 m even on 424×240 | use the tag or YOLO | The "fixed spot on a table" variation: the mat says where the bottle is. |
+
+### Taping small markers on a curved bottle (the math)
+
+A flat marker of side `w` taped on a bottle of radius `r` (2.35 cm here) wraps an angle
+`w / r` and bulges `r(1 − cos(w/2r))` out of its corners' plane. A decoder that assumes a
+flat square looks for each bit cell in the wrong place; that's the error that matters (OpenCV
+samples the middle ~75% of each cell, so it tolerates about 0.35 cell):
+
+| Marker | wraps | bulge | worst cell error, head-on | viewed 30° from the side |
+|---|---|---|---|---|
+| 1.5 cm, 4×4 dict | 37° | 1.2 mm | 0.02 | 0.28 |
+| 2.0 cm, 4×4 dict | 49° | 2.1 mm | 0.03 | 0.38 |
+| 2.0 cm, 6×6 dict | 49° | 2.1 mm | 0.05 | 0.51 |
+| 3.0 cm, 6×6 dict | 73° | 4.6 mm | 0.11 | 0.79 |
+
+So: small markers, the 4×4 dictionary (fewer, bigger cells), and enough of them around
+the bottle that one is always within ~30° of facing the camera. Six 1.8 cm markers with a
+3 mm white margin take 6 × 2.4 cm = 14.4 cm, just inside the bottle's 14.8 cm
+circumference (bigger ones overlap each other's margins, which was measurably worse).
+The pose itself needs no flatness: the four corners of a taped marker still lie in one plane,
+a rectangle `2r·sin(w/2r)` wide and `w` tall, so the detector solves for that shape
+(`curved=` option) and the curve costs no distance accuracy. Make them: print IDs 10–15 from
+`DICT_4X4_50` at 1.8 cm, cut each with a 3 mm white border, tape them in a ring around
+the bottle's middle, edges vertical.
 
 For searching from a distance, run the head camera at 1280×720
 (`d435i_high_resolution.launch.py`). On the default 424×240 stream, a 4.7 cm bottle
