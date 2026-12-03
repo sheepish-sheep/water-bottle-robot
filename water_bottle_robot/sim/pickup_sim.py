@@ -134,6 +134,7 @@ def run_trial(t: Trial, video=None, verbose=False, cfg=None):
     finished = False
     shown = 0
     dbg_t = 0.0
+    trace, trace_t = [], 0.0
     try:
         while d.time < t.time_limit:
             robot.apply()
@@ -164,6 +165,10 @@ def run_trial(t: Trial, video=None, verbose=False, cfg=None):
                 while shown < len(res.log):
                     print(f"[{d.time:6.1f}s] {res.log[shown][0]} {res.log[shown][1]}", flush=True)
                     shown += 1
+            if d.time >= trace_t:
+                trace_t = d.time + 0.05
+                bx, by, byaw = robot.base_pose()
+                trace.append((round(d.time, 3), robot.joint("arm"), robot.joint("lift"), bx, by, byaw, res.phase))
             if writer is not None and d.time >= frame_t:
                 frame_t = d.time + 1 / 15
                 _video_frame(writer, vid, m, d, robot, res)
@@ -185,6 +190,8 @@ def run_trial(t: Trial, video=None, verbose=False, cfg=None):
         "no_table_contact": not hits,
         "upright": upright < 20,
     }
+    if video:
+        _plot_trace(trace, os.path.splitext(video)[0] + "_motion.png")
     out = {"passed": all(checks.values()), "checks": checks, "reason": res.reason, "sim_time": round(d.time, 1),
            "wall_s": round(time.time() - wall0, 1), "attempts": sum(1 for n, _ in res.log if n in ("MISS", "REPLAN")) + 1,
            "table_hits": sorted(hits), "log": res.log, "trial": asdict(t)}
@@ -200,6 +207,42 @@ def _true_bottle_base(m, d, robot, sc):
     c, s_ = math.cos(yaw), math.sin(yaw)
     Rb = np.array([[c, -s_, 0], [s_, c, 0], [0, 0, 1.0]])
     return Rb.T @ (b - np.array([x, y, d.xpos[m.body("base_link").id][2]]))
+
+
+def _plot_trace(trace, path):
+    """Arm, lift and base speed over time, phases shaded: shows how smooth the motion is."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    if len(trace) < 3:
+        return
+    t = np.array([r[0] for r in trace])
+    arm, lift = np.array([r[1] for r in trace]), np.array([r[2] for r in trace])
+    xy = np.array([(r[3], r[4]) for r in trace])
+    v_base = np.r_[0, np.linalg.norm(np.diff(xy, axis=0), axis=1) / np.diff(t)]
+    v_arm = np.r_[0, np.diff(arm) / np.diff(t)]
+    fig, ax = plt.subplots(3, 1, figsize=(11, 6.5), sharex=True)
+    ax[0].plot(t, arm, label="arm extension (m)")
+    ax[0].plot(t, lift, label="lift (m)")
+    ax[0].legend(loc="upper left", fontsize=8)
+    ax[1].plot(t, v_arm, color="tab:green")
+    ax[1].set_ylabel("arm speed (m/s)")
+    ax[2].plot(t, v_base, color="tab:red")
+    ax[2].set_ylabel("base speed (m/s)")
+    ax[2].set_xlabel("time (s)")
+    phases = [r[6] for r in trace]
+    start = 0
+    for i in range(1, len(phases) + 1):
+        if i == len(phases) or phases[i] != phases[start]:
+            for a in ax:
+                a.axvspan(t[start], t[min(i, len(t) - 1)], color=("#f4f4f4" if (start // 1) % 2 else "#e8eef7"), lw=0)
+            ax[0].text((t[start] + t[min(i, len(t) - 1)]) / 2, ax[0].get_ylim()[1] * 0.95, phases[start],
+                       ha="center", va="top", fontsize=7, rotation=90)
+            start = i
+    fig.suptitle("Joint and base motion over the pickup")
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
 
 
 def _robot_bodies(m):
