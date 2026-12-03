@@ -85,6 +85,13 @@ def collar_center(sc: PickupScene):
     return sc.bottle.body_height - sc.collar_size * 1.5 / 2
 
 
+def band_center(sc: PickupScene):
+    """Height of the colored band's center above the bottle's bottom. With taped markers too:
+    near the TOP (markers in the middle are under the fingers once grasped, and a low band ends
+    up below them: then nothing is visible to check the grasp); else the middle."""
+    return sc.bottle.body_height * (0.82 if "taped" in features(sc)[1] else 0.5)
+
+
 def taped_detector_spec(sc: PickupScene):
     ids = ",".join(str(sc.marker_id + k) for k in range(sc.taped_n))
     return f"aruco:{ids}@{sc.taped_size}/curved={sc.bottle.radius + 0.0004:.4f},dict=4"
@@ -202,8 +209,7 @@ def _looks_xml(sc: PickupScene, assets: dict):
             geoms.append(f'<geom name="taped{k}" type="mesh" mesh="taped_strip" pos="0 0 {b.body_height * 0.55}" '
                          f'euler="0 0 {a}" material="taped{k}_mat" contype="0" conaffinity="0" mass="0" group="1"/>')
     if "sleeve" in extras:
-        # a colored band; below the taped markers when it has both (it would cover them otherwise)
-        zc = b.body_height * (0.22 if "taped" in extras else 0.5)
+        zc = band_center(sc)
         geoms.append(f'<geom name="sleeve" type="cylinder" size="{r + 0.0008} 0.03" pos="0 0 {zc}" '
                      'rgba="0.1 0.85 0.15 1" contype="0" conaffinity="0" mass="0" group="1"/>')
     if "coaster" in extras:

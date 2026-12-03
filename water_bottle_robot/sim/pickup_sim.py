@@ -80,11 +80,10 @@ def scene_for(t: Trial):
 
 def _feature_shift(spec, sc):
     """How far the detector's feature is below the bottle's middle (m), for this scene."""
-    from water_bottle_robot.sim.pickup_scene import features
+    from water_bottle_robot.sim.pickup_scene import band_center
     mid = sc.bottle.total_height / 2
     if spec.startswith("color"):                      # the band
-        zc = sc.bottle.body_height * (0.22 if "taped" in features(sc)[1] else 0.5)
-        return mid - zc
+        return mid - band_center(sc)
     if spec == "taped" or "curved=" in spec:          # the taped ring
         return mid - sc.bottle.body_height * 0.55
     return 0.0                                        # whole-bottle box / collar / coaster: already the middle
