@@ -66,7 +66,11 @@ class PickupConfig:
     # reach (closed loop)
     side_tol: float = 0.01                       # m off the arm's line that we accept (before extending)
     final_side_tol: float = 0.015                # m: at the pre-grasp, only fix bigger errors than this
-    carry_lift: float = 0.5                      # m: lift height while driving (gripper folded in)
+    carry_lift: float = 0.40                     # m: lift while traveling: gripper ~0.5 m up, below most tables
+                                                 # but off the floor and in people's view
+    travel_wrist_yaw: float = 4.2                # rad: folded all the way in (joint limit 4.42); measured on the
+                                                 # model: then ~2 cm past the base on the arm side (3.14: ~6 cm)
+    travel_wrist_pitch: float = -0.5
     side_fix_max: float = 0.06                   # m: bigger side errors -> re-place the base
     final_sigma: float = 0.015                   # m: needed before the blind final approach
     final_wait: float = 2.0                      # s to wait for the gripper camera at the pre-grasp
@@ -189,16 +193,16 @@ def stow_for_driving(ctx: Ctx):
     Same order as stowing elsewhere: close, lift no higher than unfold_lift_max, arm in, fold."""
     r, c, lim = ctx.robot, ctx.cfg, ctx.cfg.lim
     carry = min(c.carry_lift, lim.unfold_lift_max)
-    if r.joint("wrist_yaw") > 2.5 and r.joint("arm") < 0.03 and abs(r.joint("lift") - carry) < 0.05:
+    if abs(r.joint("wrist_yaw") - c.travel_wrist_yaw) < 0.1 and r.joint("arm") < 0.03 and abs(r.joint("lift") - carry) < 0.05:
         return
-    ctx.note("STOW", f"gripper in, lift at {carry:.2f} m, before driving")
+    ctx.note("STOW", f"travel pose: gripper folded in, lift at {carry:.2f} m")
     r.set_gripper("closed")
     yield from ctx.wait(r.wait_gripper())
     r.move("arm", 0.0, lim.arm_speed)
     r.move("lift", carry, lim.lift_speed)           # a natural carrying height, not the bottom
     yield from ctx.settle()
-    r.move("wrist_yaw", math.pi, lim.wrist_speed)
-    r.move("wrist_pitch", -0.4, lim.wrist_speed)
+    r.move("wrist_yaw", c.travel_wrist_yaw, lim.wrist_speed)
+    r.move("wrist_pitch", c.travel_wrist_pitch, lim.wrist_speed)
     yield from ctx.settle()
 
 
@@ -499,6 +503,8 @@ def pickup(robot, cfg: PickupConfig = PickupConfig(), res: Result = None):
     res = res if res is not None else Result()
     ctx = Ctx(robot, cfg, res)
     lim = cfg.lim
+    ctx.phase("START")
+    yield from stow_for_driving(ctx)          # travel pose first: not searching with the gripper at the floor
     found = yield from search(ctx)
     if not found:
         res.ok, res.reason = False, "didn't find the bottle"

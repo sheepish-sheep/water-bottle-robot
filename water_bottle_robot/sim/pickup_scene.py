@@ -202,7 +202,9 @@ def _looks_xml(sc: PickupScene, assets: dict):
             geoms.append(f'<geom name="taped{k}" type="mesh" mesh="taped_strip" pos="0 0 {b.body_height * 0.55}" '
                          f'euler="0 0 {a}" material="taped{k}_mat" contype="0" conaffinity="0" mass="0" group="1"/>')
     if "sleeve" in extras:
-        geoms.append(f'<geom name="sleeve" type="cylinder" size="{r + 0.0008} 0.03" pos="0 0 {b.body_height * 0.5}" '
+        # a colored band; below the taped markers when it has both (it would cover them otherwise)
+        zc = b.body_height * (0.22 if "taped" in extras else 0.5)
+        geoms.append(f'<geom name="sleeve" type="cylinder" size="{r + 0.0008} 0.03" pos="0 0 {zc}" '
                      'rgba="0.1 0.85 0.15 1" contype="0" conaffinity="0" mass="0" group="1"/>')
     if "coaster" in extras:
         # a mat lying flat next to the bottle spot (the bottle would hide a marker under it): the spot is
