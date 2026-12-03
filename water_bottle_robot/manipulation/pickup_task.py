@@ -469,18 +469,27 @@ def grasp_and_verify(ctx: Ctx, arm_grasp):
     yield from ctx.pause(0.5)
     if senses and not r.gripper_holding():
         return False, "bottle slipped out when lifted"
-    # vision: where the cameras see the bottle now (a fresh measurement, not the old estimate)
-    t, v = 0.0, None
-    while t < 2.0:
-        v = r.bottle()
-        if v is not None and v.age < 0.4:
-            break
-        yield
-        t += r.dt
-    if v is None or v.age >= 0.4:
-        ctx.note("VERIFY", "no fresh camera view of the bottle: trusting the gripper")
-        return True, ""
+    # vision: where the cameras see the bottle now (a fresh measurement, not the old estimate).
+    # Look where it should be (in the gripper) so the head camera gets a view.
     expect_y = kin.gy0 - arm_grasp + lim.grasp_depth
+    expect = np.array([kin.gx, expect_y, r.joint("lift") + kin.gz0 + c.bottle_height * 0.1])
+    ctx.track = False
+    r.look_at(expect)
+    t, v = 0.0, None
+    try:
+        while t < 4.0:
+            v = r.bottle()
+            if v is not None and v.age < 0.4:
+                break
+            yield
+            t += r.dt
+    finally:
+        ctx.track = True
+    if v is None or v.age >= 0.4:
+        if senses:
+            ctx.note("VERIFY", "no fresh camera view of the bottle: going on the gripper")
+            return True, ""
+        return False, "couldn't see the bottle to check the grasp"
     off = math.hypot(v.position[0] - kin.gx, v.position[1] - expect_y)
     rose = (v.position[2] - v0.position[2]) if v0 is not None else c.verify_lift
     ctx.note("VERIFY", f"bottle {off * 100:.1f} cm from the gripper, rose {rose * 100:+.1f} cm")
