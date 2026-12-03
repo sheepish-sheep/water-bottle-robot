@@ -430,8 +430,12 @@ def reach(ctx: Ctx, v0):
         if t > 25.0:
             raise TaskFailed("the arm didn't get to the pre-grasp (blocked?)")
         p, target, side = _check(ctx, r.bottle(), gen)
-        new = target - lim.pregrasp_standoff
-        if abs(new - aim) > 0.01:              # re-aim smoothly: the motion profile carries on
+        # re-aim smoothly: blend in the new estimate (one noisy update doesn't jerk the arm) and
+        # never back up mid-extension: if it says "shorter", stop where we are (we stop 8 cm
+        # short of the bottle anyway; the final approach uses the precise close-up estimate)
+        new = 0.6 * aim + 0.4 * (target - lim.pregrasp_standoff)
+        new = max(new, r.joint("arm"))
+        if abs(new - aim) > 0.01:
             aim = new
             r.move("arm", aim, lim.arm_speed)
     yield from ctx.settle()
