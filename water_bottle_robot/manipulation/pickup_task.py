@@ -476,20 +476,25 @@ def grasp_and_verify(ctx: Ctx, arm_grasp):
     # vision: where the cameras see the bottle now (a fresh measurement, not the old estimate).
     # Look where it should be (in the gripper) so the head camera gets a view.
     expect_y = kin.gy0 - arm_grasp + lim.grasp_depth
-    expect = np.array([kin.gx, expect_y, r.joint("lift") + kin.gz0 + c.bottle_height * 0.1])
+    # look at the bottle's MIDDLE where it should now be (where it was + the lift): looking at the
+    # grasp point puts the gripper itself between the head camera and the bottle
+    if v0 is not None:
+        expect = np.array(v0.position) + np.array([0.0, 0.0, c.verify_lift])
+    else:
+        expect = np.array([kin.gx, expect_y, r.joint("lift") + kin.gz0])
     ctx.track = False
     r.look_at(expect)
     t, v = 0.0, None
     try:
         while t < 4.0:
             v = r.bottle()
-            if v is not None and v.age < 0.4:
+            if v is not None and v.age < 0.6 and t > 0.8:      # a measurement taken after the lift
                 break
             yield
             t += r.dt
     finally:
         ctx.track = True
-    if v is None or v.age >= 0.4:
+    if v is None or v.age >= 0.6:
         if senses:
             ctx.note("VERIFY", "no fresh camera view of the bottle: going on the gripper")
             return True, ""
