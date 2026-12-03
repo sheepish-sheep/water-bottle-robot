@@ -78,6 +78,18 @@ def scene_for(t: Trial):
                        coaster_yaw=yaw)
 
 
+def _feature_shift(spec, sc):
+    """How far the detector's feature is below the bottle's middle (m), for this scene."""
+    from water_bottle_robot.sim.pickup_scene import features
+    mid = sc.bottle.total_height / 2
+    if spec.startswith("color"):                      # the band
+        zc = sc.bottle.body_height * (0.22 if "taped" in features(sc)[1] else 0.5)
+        return mid - zc
+    if spec == "taped" or "curved=" in spec:          # the taped ring
+        return mid - sc.bottle.body_height * 0.55
+    return 0.0                                        # whole-bottle box / collar / coaster: already the middle
+
+
 def _detector(spec, radius, sc=None):
     if spec == "oracle":
         return "oracle"
@@ -116,8 +128,10 @@ def run_trial(t: Trial, video=None, verbose=False, cfg=None):
     for _ in range(200):                 # let the bottle settle on the table
         mujoco.mj_step(m, d)
     rng = np.random.default_rng(t.seed)
-    cams = [CameraSpec(**{**HEAD, "detector": hd, "oracle_miss": t.oracle_miss}),
-            CameraSpec(**{**GRIPPER, "detector": gd, "oracle_miss": t.oracle_miss})]
+    cams = [CameraSpec(**{**HEAD, "detector": hd, "oracle_miss": t.oracle_miss,
+                          "up_shift": _feature_shift(t.head_detector, sc)}),
+            CameraSpec(**{**GRIPPER, "detector": gd, "oracle_miss": t.oracle_miss,
+                          "up_shift": _feature_shift(t.gripper_detector or t.head_detector, sc)})]
     robot = SimStretch(m, d, info["bottle_geoms"], cams, diameter=2 * sc.bottle.radius, rng=rng,
                        tracker_cfg=TrackerConfig(q=0.01), depth_mode=t.depth,
                        senses_holding=t.senses_holding, use_map=t.use_map)

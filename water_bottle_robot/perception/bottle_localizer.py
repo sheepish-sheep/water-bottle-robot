@@ -93,7 +93,9 @@ def main(argv=None):
     class CameraWorker:
         def __init__(self, node, name, cfg):
             self.node, self.name, self.cfg = node, name, cfg
-            self.pipeline = CameraPipeline(name, make_detector(cfg["detector"], node.diameter / 2), node.diameter)
+            shift = 0.0 if cfg["feature_height"] < 0 else node.bottle_height / 2 - cfg["feature_height"]
+            self.pipeline = CameraPipeline(name, make_detector(cfg["detector"], node.diameter / 2), node.diameter,
+                                           up_shift=shift)
             self.K, self.latest, self.latest_depth = None, None, None
             self.cv = threading.Condition()
             self.fps, self.ms, self._times = 0.0, 0.0, []
@@ -179,6 +181,7 @@ def main(argv=None):
             p = self.declare_parameter
             sim = p("sim", False).value
             self.diameter = p("diameter", 0.047).value
+            self.bottle_height = p("bottle_height", 0.27).value
             self.fixed_frame = p("fixed_frame", "odom").value
             self.debug_images = p("debug_images", True).value
             self.tracker = BottleTracker(TrackerConfig(q=p("q", 0.03).value))
@@ -191,6 +194,9 @@ def main(argv=None):
                 base = {**DEFAULTS[cam], **(SIM_TOPICS[cam] if sim else {})}
                 cfg = {k: p(f"{cam}.{k}", v).value for k, v in base.items()}
                 cfg["detector"] = p(f"{cam}.detector", "yolo:yolo11n.pt@320").value
+                # height of the detected feature above the bottle's bottom (m); -1 = the whole bottle
+                # (YOLO box, collar/coaster markers already point at its middle)
+                cfg["feature_height"] = p(f"{cam}.feature_height", -1.0).value
                 if p(f"{cam}.enabled", True).value:
                     self.workers.append(CameraWorker(self, cam, cfg))
                     self.get_logger().info(f"{cam}: {cfg['image_topic']} with {cfg['detector']}")

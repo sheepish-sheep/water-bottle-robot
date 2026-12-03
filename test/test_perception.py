@@ -242,3 +242,15 @@ def test_planner_gives_up_when_boxed_in():
         a = np.linspace(0, 2 * math.pi, 120)
         grid.add_points(np.stack([1.5 + r * np.cos(a), r * np.sin(a), np.full(a.size, 0.5)], 1))
     assert plan_base_pose(grid, (1.5, 0.0), (0.0, 0.0, 0.0), reach=0.665) is None
+
+
+def test_feature_height_shift_moves_measurements_to_the_bottles_middle():
+    truth = np.array([0.0, 0.05, 0.5])            # the band's center, level camera (image down = +y)
+    box = cylinder_box(K, truth, 0.0235)
+    img = np.zeros((K.height, K.width, 3), np.uint8)
+    plain = CameraPipeline("head", CallableDetector(lambda im: [box]), diameter=0.047)
+    shifted = CameraPipeline("head", CallableDetector(lambda im: [box]), diameter=0.047, up_shift=0.10)
+    a = plain.process(img, K, (0, -1, 0)).point
+    b = shifted.process(img, K, (0, -1, 0)).point
+    assert b[1] == pytest.approx(a[1] - 0.10, abs=1e-6)      # 10 cm UP (camera -y)
+    assert b[0] == pytest.approx(a[0]) and b[2] == pytest.approx(a[2])

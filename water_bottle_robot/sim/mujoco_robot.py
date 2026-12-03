@@ -36,6 +36,7 @@ class CameraSpec:
     height: int
     rate: float                # Hz the detector runs at
     detector: object = None    # a perception.detection.Detector, or "oracle"
+    up_shift: float = 0.0      # m: the detected feature -> the bottle's middle (see CameraPipeline)
     depth: bool = False        # also render depth (the D435i/D405 have it)
     oracle_noise_px: float = 1.0
     oracle_miss: float = 0.0   # chance an oracle detection is dropped
@@ -65,7 +66,7 @@ class SimCamera:
             det = CallableDetector(self._oracle_boxes, "oracle")
         f = (spec.height / 2) / math.tan(math.radians(m.cam_fovy[self.cam]) / 2)
         self.K = Intrinsics(f, f, (spec.width - 1) / 2, (spec.height - 1) / 2, spec.width, spec.height)
-        self.pipeline = CameraPipeline(spec.name, det, diameter=diameter)
+        self.pipeline = CameraPipeline(spec.name, det, diameter=diameter, up_shift=spec.up_shift)
         self.next_t = 0.0
         self.last = None          # last Measurement
         self.last_bgr = None
@@ -302,9 +303,12 @@ class SimStretch(PickupRobot):
             if (tgt - new) * dist <= 0:
                 new, self.vel[j] = tgt, 0.0
             self.sp[j] = new
-            if j in self.INTEGRAL:
+            if j in self.INTEGRAL and self.sp[j] == tgt:
+                # removes steady-state sag only while HOLDING a position: integrating during a move
+                # wound up and released as a jerk (arm overshot to 1.5x its commanded speed)
+                lim_ = 0.03 if j == "arm" else 0.06
                 err = self.sp[j] - self.joint(j)
-                self.bias[j] = max(-0.15, min(0.15, self.bias[j] + 8.0 * err * CTRL_DT))
+                self.bias[j] = max(-lim_, min(lim_, self.bias[j] + 8.0 * err * CTRL_DT))
             self.d.ctrl[self.act[j]] = self.sp[j] + self.bias.get(j, 0.0)
         v = w = 0.0
         if self.base_goal is not None:

@@ -63,10 +63,14 @@ def pick(dets, previous_box=None):
 
 class CameraPipeline:
     def __init__(self, name, detector, diameter=0.047, crop=True, crop_scale=3.0, crop_min=160,
-                 full_every=5, max_range=3.0):
+                 full_every=5, max_range=3.0, up_shift=0.0):
         self.name, self.detector, self.diameter = name, detector, diameter
         self.crop, self.crop_scale, self.crop_min, self.full_every = crop, crop_scale, crop_min, full_every
         self.max_range = max_range
+        # Detectors see different parts of the bottle (a band near its bottom, markers at its middle):
+        # move every measurement along world-up by this much so all of them mean the SAME point,
+        # the middle of the bottle's axis (= bottle_height / 2 - the feature's height above its bottom)
+        self.up_shift = up_shift
         self.last_box = None        # in the upright image
         self.frames = 0
         self.last_ms = 0.0          # detector time of the last frame
@@ -143,6 +147,9 @@ class CameraPipeline:
                         method = "width+depth"
         if point is None or not (0.03 < point[2] < self.max_range):
             return None
+        if self.up_shift and up_v is not None:
+            u = np.asarray(up_v, float)
+            point = point + self.up_shift * u / np.linalg.norm(u)
         return Measurement(self.name, np.array(view.point_to_raw(point)), np.abs(np.array(view.point_to_raw(sigma))),
                            method, d.score, box_raw, time.time() if stamp is None else stamp,
                            {"detect_ms": self.last_ms, "label": d.label})
