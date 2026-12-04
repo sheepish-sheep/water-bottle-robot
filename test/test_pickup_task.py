@@ -397,3 +397,23 @@ def test_places_the_base_with_one_smooth_curve_next_to_a_table():
     assert r.velocity_drives >= 1 and not [m for m in r.base_moves if m[0] == "drive"]
     x, y, yaw = r.pose
     assert x < 1.35 and grid.free_footprint(x, y, yaw)            # stopped beside the table, not in it
+
+
+class WristLog(FakeRobot):
+    """Records the arm's extension at every step where the wrist yaw moved."""
+    def _step(self):
+        arm0, yaw0 = self.j["arm"], self.j["wrist_yaw"]
+        super()._step()
+        if abs(self.j["wrist_yaw"] - yaw0) > 1e-6:
+            self.swings = getattr(self, "swings", []) + [min(arm0, self.j["arm"])]
+
+
+@pytest.mark.parametrize("stop", [None, "reach"])
+def test_the_wrist_only_folds_or_unfolds_with_the_arm_out(stop):
+    # at arm 0 the gripper's swing hits the lift's rail (real robot): every fold and unfold,
+    # including the travel pose at the start and the unfold before the reach, has the arm out
+    r = WristLog((0.4, 1.5, 0.88))
+    res = run(r, stop_after=stop)
+    assert res.ok, res.log[-6:]
+    assert len(r.swings) >= 2                          # folded to travel, unfolded to reach
+    assert min(r.swings) >= 0.089, r.swings

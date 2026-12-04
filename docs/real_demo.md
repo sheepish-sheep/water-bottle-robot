@@ -126,7 +126,7 @@ Record a bag of the cameras for offline tuning:
 `STOW` (travel pose: lift 0.40 m, wrist folded in) → `SEARCH` (head scan, then a base turn) →
 `SURVEY` (maps the table) → `PATH` (one curve beside the table; else `ROUTE`: turn, drive,
 turn, with at most one waypoint around it) →
-`PREPARE` (lift to the grasp height) → `REACH` (one smooth extension, re-aimed by the cameras) →
+`PREPARE` (lift to the grasp height; the arm goes out 10 cm before the wrist unfolds, as before every fold, so the gripper clears the lift rail) → `REACH` (one smooth extension, re-aimed by the cameras) →
 `FINAL` (gripper camera confirms) → `GRASP` → `VERIFY` (lift 3 cm; the head checks that the
 band rose with the gripper) → `LIFT` → `RETRACT`. A miss backs off and retries, up to 3 times.
 In the sim, a pickup takes about 80 s.

@@ -87,6 +87,8 @@ class PickupConfig:
                                                  # driver stops at ~4.10, so stay under it. Measured on the model:
                                                  # ~3 cm past the base on the arm side (4.2: 2.5 cm, 3.14: ~6 cm)
     travel_wrist_pitch: float = -0.5
+    swing_arm: float = 0.10                      # m: the arm is out at least this far whenever the wrist folds
+                                                 # or unfolds: at arm 0 the gripper's swing hits the lift's rail
     side_fix_max: float = 0.06                   # m: bigger side errors -> re-place the base
     final_sigma: float = 0.015                   # m: needed before the blind final approach
     final_wait: float = 2.0                      # s to wait for the gripper camera at the pre-grasp
@@ -340,11 +342,26 @@ def stow_for_driving(ctx: Ctx):
     ctx.note("STOW", f"travel pose: gripper folded in, lift at {carry:.2f} m")
     r.set_gripper("closed")
     yield from ctx.wait(r.wait_gripper())
-    r.move("arm", 0.0, lim.arm_speed)
+    folded = abs(r.joint("wrist_yaw") - c.travel_wrist_yaw) < 0.1
+    r.move("arm", 0.0 if folded else c.swing_arm, lim.arm_speed)
     r.move("lift", carry, lim.lift_speed)           # a natural carrying height, not the bottom
     yield from ctx.settle()
-    r.move("wrist_yaw", c.travel_wrist_yaw, lim.wrist_speed)
-    r.move("wrist_pitch", c.travel_wrist_pitch, lim.wrist_speed)
+    if not folded:
+        yield from swing_wrist(ctx, c.travel_wrist_yaw, c.travel_wrist_pitch)
+    r.move("arm", 0.0, lim.arm_speed)
+    yield from ctx.settle()
+
+
+def swing_wrist(ctx: Ctx, yaw, pitch, roll=0.0):
+    """Fold or unfold the gripper with the arm out by swing_arm (extending it first if needed):
+    with the arm all the way in, the gripper's swing hits the lift's rail (seen on the robot)."""
+    r, c, lim = ctx.robot, ctx.cfg, ctx.cfg.lim
+    if r.joint("arm") < c.swing_arm - 0.01:
+        r.move("arm", c.swing_arm, lim.arm_speed)
+        yield from ctx.settle()
+    r.move("wrist_yaw", yaw, lim.wrist_speed)
+    r.move("wrist_pitch", pitch, lim.wrist_speed)
+    r.move("wrist_roll", roll, lim.wrist_speed)
     yield from ctx.settle()
 
 
@@ -521,12 +538,10 @@ def prepare_arm(ctx: Ctx, lift):
     """Raise (unfold no higher than unfold_lift_max), unfold, open, finish raising."""
     r, lim = ctx.robot, ctx.cfg.lim
     ctx.phase("PREPARE", f"lift {lift:.2f}")
-    r.move("arm", 0.0, lim.arm_speed)
+    r.move("arm", ctx.cfg.swing_arm, lim.arm_speed)  # out ~10 cm first: unfolding at arm 0 hits the rail
     r.move("lift", min(lift, lim.unfold_lift_max), lim.lift_speed)
     yield from ctx.settle()
-    for j in ("wrist_pitch", "wrist_roll", "wrist_yaw"):
-        r.move(j, 0.0, lim.wrist_speed)
-    yield from ctx.settle()
+    yield from swing_wrist(ctx, 0.0, 0.0)
     r.set_gripper("open")
     yield from ctx.wait(r.wait_gripper())
     if lift > lim.unfold_lift_max:
