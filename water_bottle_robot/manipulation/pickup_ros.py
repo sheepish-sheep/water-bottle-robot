@@ -218,6 +218,35 @@ class RosPickupRobot(RosRobot, PickupRobot):
         return float(self._js("joint_lift")[2])
 
 
+# stretch_driver aborts a position goal that isn't reached within default_goal_timeout_s (10 s):
+# folding the wrist 4 rad at --speed 0.3 takes ~13 s ("Time to execute the current goal point
+# exceeded the default_goal_timeout", seen on the robot). Our own wait_motion still catches a
+# stuck joint (its timeout scales with the move).
+DRIVER_GOAL_TIMEOUT = 60.0
+
+
+def set_driver_goal_timeout(node, seconds, wait=3.0):
+    """Raise the driver's per-goal timeout (it has a parameter callback for it). Best effort: the
+    sim driver may not have the parameter."""
+    from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
+    from rcl_interfaces.srv import SetParameters
+    cli = node.create_client(SetParameters, "/stretch_driver/set_parameters")
+    if not cli.wait_for_service(timeout_sec=wait):
+        print("note: couldn't reach /stretch_driver/set_parameters; its goal timeout stays at the default")
+        return False
+    req = SetParameters.Request()
+    req.parameters = [Parameter(name="default_goal_timeout_s",
+                                value=ParameterValue(type=ParameterType.PARAMETER_DOUBLE, double_value=float(seconds)))]
+    fut = cli.call_async(req)
+    t0 = time.time()
+    while not fut.done() and time.time() - t0 < wait:
+        time.sleep(0.05)
+    ok = fut.done() and fut.result() is not None and all(r.successful for r in fut.result().results)
+    print(f"driver goal timeout set to {seconds:.0f} s" if ok else
+          "note: the driver didn't accept default_goal_timeout_s; long slow moves may be refused")
+    return ok
+
+
 def main(argv=None):
     from rclpy.utilities import remove_ros_args
     argv = remove_ros_args(sys.argv if argv is None else ["pickup_ros"] + list(argv))[1:]
@@ -291,6 +320,7 @@ def main(argv=None):
                   "driver is publishing odom (broadcast_odom_tf:=True)")
             return 1
         node.switch_to_position_mode()
+        set_driver_goal_timeout(node, DRIVER_GOAL_TIMEOUT)
         if not args.yes:
             print("\nThe robot will look around, TURN and DRIVE its base (short moves), raise the lift and")
             print("reach out to its right. Clear ~1.5 m around it; keep a hand on the run-stop.")

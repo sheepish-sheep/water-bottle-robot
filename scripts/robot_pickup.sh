@@ -7,15 +7,24 @@
 #   scripts/robot_pickup.sh place     # MOVES: + drives the base next to the bottle, then stops
 #   scripts/robot_pickup.sh reach     # MOVES: + reaches with the gripper open, pulls back, no grasp
 #   scripts/robot_pickup.sh full      # MOVES: the whole pickup
-# Env: BOTTLE=bottle.yaml (the same file the localizer got), SPEED=0.3 (fraction of the default
-# speeds; start slow). Extra arguments go to pickup_ros. Every moving stage asks you to type 'go'.
+# Env: BOTTLE (default: the bottle_file the running bottle_localizer was started with; if you
+# set it and it differs, the script refuses), SPEED=0.3 (fraction of the default speeds; start slow). Extra arguments go to pickup_ros. Every moving stage asks you to type 'go'.
 # Logs: ~/ament_ws/artifacts/pickup_real/ (run_*.csv from pickup_ros, stage_*.log from here).
 set -o pipefail
 STAGE=${1:-check}; shift || true
-BOTTLE=${BOTTLE:-bottle.yaml}
 SPEED=${SPEED:-0.3}
 source /opt/ros/humble/setup.bash
 source ~/ament_ws/install/setup.bash
+# the task must use the SAME bottle file as the localizer (heights, size): take the localizer's
+LOC_BOTTLE=$(timeout 8 ros2 param get /bottle_localizer bottle_file 2>/dev/null | sed -n 's/^String value is: //p')
+if [[ -z "$BOTTLE" ]]; then
+  BOTTLE=${LOC_BOTTLE:-bottle.yaml}
+elif [[ -n "$LOC_BOTTLE" && "$LOC_BOTTLE" != "$BOTTLE" ]]; then
+  echo "BOTTLE=$BOTTLE but the running localizer uses bottle_file '$LOC_BOTTLE'. Use the same one"
+  echo "(unset BOTTLE to take the localizer's)."
+  exit 2
+fi
+echo "bottle file: $BOTTLE"
 export WBR_LOG_DIR=${WBR_LOG_DIR:-~/ament_ws/artifacts/pickup_real}
 mkdir -p "$WBR_LOG_DIR"
 LOG="$WBR_LOG_DIR/stage_$(date +%Y%m%d_%H%M%S)_$STAGE.log"
