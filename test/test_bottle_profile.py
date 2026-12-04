@@ -60,3 +60,13 @@ def test_sheet_and_side_view(tmp_path):
     p = bp.load(DEFAULT)
     assert os.path.getsize(bp.marker_sheet(p, str(tmp_path / "m.pdf"))) > 1000
     assert os.path.getsize(bp.side_view(p, str(tmp_path / "s.png"))) > 1000
+
+
+def test_bottle_watch_format():
+    from water_bottle_robot.tools.bottle_watch import fmt
+    s = {"frame": "odom", "seen": True, "position": [1.2, -0.3, 0.85], "age": 0.1,
+         "cov": [[0.0004, 0, 0], [0, 0.0001, 0], [0, 0, 0.0001]], "sources": {"head": 0.1},
+         "cameras": {"head": {"fps": 15.0}, "gripper": {"fps": 10.0}}}
+    line = fmt(s, (0.92, -0.31, 0.85))
+    assert "0.92 m ahead 0.31 m right" in line and "+-2.0 cm" in line and "head 15fps" in line
+    assert fmt({"seen": False, "frame": "odom", "cameras": {}}).startswith("not seen")

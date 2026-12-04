@@ -22,6 +22,7 @@ setup(
     entry_points={
         "console_scripts": [
             "bottle_profile = water_bottle_robot.bottle_profile:main",
+            "bottle_watch = water_bottle_robot.tools.bottle_watch:main",
             # manipulation: bottle handoff
             "handoff_sim = water_bottle_robot.manipulation.handoff_sim:main",
             "handoff_real = water_bottle_robot.manipulation.handoff_real:main",
