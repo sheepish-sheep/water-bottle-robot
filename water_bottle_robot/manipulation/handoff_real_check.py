@@ -25,11 +25,13 @@ printed. This needs no robot connection.
 """
 import argparse
 import csv
+import dataclasses
 import statistics
 import sys
 import time
 
 from water_bottle_robot.manipulation.handoff_controller import Limits
+from water_bottle_robot.manipulation.handoff_real import REAL_TUG
 
 
 def connect():
@@ -101,7 +103,7 @@ def suggest(still, pull, dt, floor=3.0):
     (still = nobody touching, pull = someone pulling), sampled every `dt` s.
     Same rule as handoff_controller.py: average over tug_hold, threshold = max(floor,
     tug_noise_k x the noise of that average)."""
-    lim = Limits()
+    lim = dataclasses.replace(Limits(), **REAL_TUG)
     w = max(1, round(lim.tug_hold / dt))
 
     def avg(xs):
@@ -121,7 +123,7 @@ def suggest(still, pull, dt, floor=3.0):
           f"{'WOULD release the bottle' if released else 'would NOT release the bottle'}")
     print(f"\n--tug-sign {sign}" + ("" if sign == 1 else "   (not the default: add it to the command)"))
     if not released:
-        print("Pull a bit harder or longer (at least 1/4 s), or lower the floor with --tug-threshold "
+        print("Pull a bit harder or longer (at least 1/2 s), or lower the floor with --tug-threshold "
               f"(currently {floor:g}) if the threshold above is just the floor.")
     return threshold, sign, released
 

@@ -14,6 +14,7 @@ import pytest
 
 pytest.importorskip("hello_helpers.gripper_conversion")
 
+from control_msgs.action import FollowJointTrajectory  # noqa: E402
 from water_bottle_robot.manipulation import handoff_real, handoff_ros  # noqa: E402
 from water_bottle_robot.manipulation.handoff_controller import Kinematics, Limits  # noqa: E402
 
@@ -57,8 +58,9 @@ class FakeNode:
         if accepted and "translate_mobile_base" in pose:
             v = pose["translate_mobile_base"]
             self.base_x += v[0] if isinstance(v, tuple) else v
-        handle = types.SimpleNamespace(accepted=accepted,
-                                       get_result_async=lambda: types.SimpleNamespace(done=lambda: True))
+        result = types.SimpleNamespace(status=4, result=FollowJointTrajectory.Result())   # 4 = STATUS_SUCCEEDED
+        handle = types.SimpleNamespace(accepted=accepted, get_result_async=lambda: types.SimpleNamespace(
+            done=lambda: True, result=lambda: result))
         fut = types.SimpleNamespace(done=lambda: True, result=lambda: handle)
         return fut
 

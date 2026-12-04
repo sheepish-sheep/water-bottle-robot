@@ -473,6 +473,9 @@ def main():
                     help="direction of the person from the robot for --video/--viewer (deg; -90 = robot's right)")
     ap.add_argument("--out", default=os.path.expanduser("~/ros2_ws/artifacts/handoff_batch.json"))
     args = ap.parse_args()
+    for path in (args.out if args.trials else None, args.video):
+        if path:   # a missing folder would lose the results (or silently the video) at the end
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
 
     if args.trials:
         rng = random.Random(args.seed)
