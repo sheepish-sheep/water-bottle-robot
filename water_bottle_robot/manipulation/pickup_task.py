@@ -50,9 +50,11 @@ class PickupConfig:
     # search
     search_mode: str = "sweep"                   # sweep: pan continuously, stop on the first sighting
                                                  # grid: the old stop-and-look scan
-    sweep_speed: float = 0.5                     # rad/s: at 15 Hz a frame every 0.033 rad, the view is
-                                                 # ~0.7 rad wide; blur ~9 px at 20 ms exposure (the band
-                                                 # survives it; markers are for close up anyway)
+    sweep_speed: float = 0.3                     # rad/s: at 15 Hz a frame every 0.02 rad; the view is
+                                                 # ~0.7 rad wide, so a bottle stays in it ~2 s (~35 frames)
+    confirm_time: float = 1.2                    # s: a sighting is held still this long to be confirmed...
+    confirm_hits: int = 5                        # ...by this many more head measurements...
+    confirm_dist: float = 0.10                   # m: ...that stay this close to where it was first seen
     search_first_look: float = 1.0               # s: look where the head points before sweeping
     sweep_tilts: tuple = (-0.45, -0.8)           # rad: -0.45 covers table tops 0.4 m .. the horizon from
                                                  # the 1.3 m camera (69 deg tall view); -0.8 for near/low
@@ -150,19 +152,67 @@ def _found(ctx, how):
     return True
 
 
-def _sweep_to(ctx, pan, tilt, timeout):
-    """Pan the head to `pan` at sweep speed; return True as soon as the bottle is seen (the head
-    stops there), False when it gets there without a sighting."""
+def _odom3(r, v):
+    x, y = to_odom(r.base_pose(), v.position)
+    return np.array([x, y, v.position[2]])
+
+
+def _confirm(ctx):
+    """Debounce a sighting: with the head still, the localizer must keep seeing the bottle
+    (confirm_hits more head measurements in confirm_time s, in the same track, staying within
+    confirm_dist). A one-frame false positive fails this. Returns the position (odom) of a
+    rejected sighting, or None if it's confirmed."""
+    r, c = ctx.robot, ctx.cfg
+    v0 = r.bottle()
+    if v0 is None:
+        return None
+    p0, n0, g0 = _odom3(r, v0), v0.n, v0.generation
+    t, v = 0.0, v0
+    while t < c.confirm_time:
+        v = r.bottle()
+        if v is not None and v.generation == g0 and v.n - n0 >= c.confirm_hits \
+                and np.linalg.norm(_odom3(r, v) - p0) < c.confirm_dist:
+            return None
+        yield
+        t += r.dt
+    more = 0 if v is None or v.generation != g0 else v.n - n0
+    ctx.note("REJECT", f"a sighting at {np.round(p0, 2).tolist()} (odom) was seen {more} more time(s) "
+                       f"in {c.confirm_time:.1f} s: not the bottle")
+    r.forget_bottle()
+    return p0
+
+
+def _sighting(ctx, rejected):
+    """True if the localizer reports something that isn't at a rejected spot (those it forgets)."""
+    r, c = ctx.robot, ctx.cfg
+    v = r.bottle()
+    if v is None:
+        return False
+    if any(np.linalg.norm(_odom3(r, v) - q) < 2 * c.confirm_dist for q in rejected):
+        r.forget_bottle()
+        return False
+    return True
+
+
+def _sweep_to(ctx, pan, tilt, timeout, rejected):
+    """Pan the head to `pan` at sweep speed. At a sighting the head stops and it's confirmed
+    (_confirm); a false one is forgotten and the sweep carries on. Returns True when confirmed,
+    False when the head gets there without one."""
     r, c = ctx.robot, ctx.cfg
     r.move("head_tilt", float(tilt), 2.0)
     r.move("head_pan", float(pan), c.sweep_speed)
     r.send()
     t = 0.0
     while t < timeout:
-        if r.bottle() is not None:
+        if _sighting(ctx, rejected):
             r.move("head_pan", r.joint("head_pan"), 2.0)      # stop here: it's in view
             r.send()
-            return True
+            bad = yield from _confirm(ctx)
+            if bad is None:
+                return True
+            rejected.append(bad)
+            r.move("head_pan", float(pan), c.sweep_speed)    # carry on to the end
+            r.send()
         if abs(r.joint("head_pan") - pan) < 0.03 and abs(r.joint("head_tilt") - tilt) < 0.05:
             return False
         yield
@@ -172,16 +222,20 @@ def _sweep_to(ctx, pan, tilt, timeout):
 
 def search_sweep(ctx: Ctx):
     """Continuous search: pan the head steadily across its range while the localizer runs on
-    every frame (~15 Hz), and stop at the first sighting. Per base heading: from where the head
-    points to the nearer end of the range, then back across all of it; one row per tilt. Much
-    quicker than stopping at each pose (~10 s per full sweep vs ~45-60 s for the grid)."""
+    every frame (~15 Hz); stop at a sighting and confirm it (debounce) before calling it found.
+    Per base heading: from where the head points to the nearer end of the range, then back
+    across all of it (the head can't wrap around: its cables); one row per tilt."""
     r, c = ctx.robot, ctx.cfg
+    rejected = []
     # the head may already be looking at it: give the localizer a moment to say so before the
     # sweep turns the head away (on the robot the first run swept away from a bottle in view)
     t = 0.0
     while t < c.search_first_look:
-        if r.bottle() is not None:
-            return True
+        if _sighting(ctx, rejected):
+            bad = yield from _confirm(ctx)
+            if bad is None:
+                return True
+            rejected.append(bad)
         yield
         t += r.dt
     ctx.phase("SEARCH")
@@ -194,13 +248,16 @@ def search_sweep(ctx: Ctx):
                 ctx.note("SEARCH_TURN", f"turning the base {math.degrees(2 * math.pi / (c.search_base_turns + 1)):.0f} deg")
                 r.turn_base(2 * math.pi / (c.search_base_turns + 1), c.turn_speed)
                 yield from ctx.settle()
-                if r.bottle() is not None:
-                    return _found(ctx, "(after the turn)")
+                if _sighting(ctx, rejected):
+                    bad = yield from _confirm(ctx)
+                    if bad is None:
+                        return _found(ctx, "(after the turn)")
+                    rejected.append(bad)
             for k, tilt in enumerate(c.sweep_tilts):
                 here = min(max(r.joint("head_pan"), lo), hi)
                 ends = (lo, hi) if here - lo < hi - here else (hi, lo)     # nearer end first
                 for end in ends:
-                    if (yield from _sweep_to(ctx, end, tilt, full)):
+                    if (yield from _sweep_to(ctx, end, tilt, full, rejected)):
                         return _found(ctx, f"(sweep, tilt {tilt:.2f})")
                 # sweeps go one way at each tilt, so the next row continues from this end
     finally:
