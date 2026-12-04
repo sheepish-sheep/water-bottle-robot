@@ -1,0 +1,38 @@
+# Poland Spring 1 L (the team's real bottle), with its label peeled off.
+#   ros2 run water_bottle_robot bottle_localizer --ros-args -p bottle_file:=poland_spring_1l.yaml
+#   ros2 run water_bottle_robot pickup_ros --bottle poland_spring_1l.yaml
+# Check it:  ros2 run water_bottle_robot bottle_profile poland_spring_1l.yaml
+# All lengths in meters, heights measured from the bottle's BOTTOM.
+#
+# Measured: 7.6 cm wide, 26 cm tall. NOT yet measured: where the straight, smooth wall ends
+# (body_height below is an estimate). If the shoulder starts lower than 17.5 cm, move the band
+# down / make it shorter so it stays on the straight part, and keep its bottom >= 13 cm.
+# Not validated in the sim yet at this size (the sim runs were all on a 4.7 cm bottle).
+
+name: Poland Spring 1 L
+diameter: 0.076          # where the band and markers sit (the head's distance comes from the band's width)
+height: 0.26             # total, cap included
+body_height: 0.175       # ESTIMATE: top of the straight wall. Measure it.
+grasp_height: 0.104      # 0.40 x height: where the fingers close
+
+# Band: 4 cm of matte green tape all the way around, above the fingers (they cover ~7.9-12.9 cm).
+# A 7.6 cm wide bottle makes a 7.6 x 4 cm target: as big as a 6 cm band on the thin sim bottle.
+band:
+  hue: [35, 85]          # green. With the label left on (it's green too), use another color and change this
+  min_saturation: 100
+  bottom: 0.130
+  top: 0.170
+
+# Ring: 10 x 1.8 cm markers fit around (24.0 of 24.1 cm): strip 1 (IDs 10-15) plus the first four of
+# strip 2 (16-19) from bottle_marker_kit.pdf. Each wraps 27 deg here: less curved than on the sim bottle.
+markers:
+  dictionary: 4x4
+  ids: [10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+  size: 0.018
+  margin: 0.003
+  center: 0.104          # at the grasp height: the gripper camera only needs them while it approaches
+  paper_thickness: 0.0004
+
+head: band
+gripper: markers
+yolo: yolo11n_openvino_model@320
