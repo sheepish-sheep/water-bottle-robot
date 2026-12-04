@@ -11,7 +11,7 @@ Everything the bottle pickup needs on the REAL Stretch, in one launch (nothing m
     /bottle/state, and maps the obstacles around it
 
 Then run the task in stages with scripts/robot_pickup.sh (see docs/real_demo.md).
-Args: bottle_file, driver:=false (it's already running), cameras:=false (same). Don't ALSO start
+Args: bottle_file, head_max_rate / gripper_max_rate (Hz caps, default 30), driver:=false (it's already running), cameras:=false (same). Don't ALSO start
 the camera launches by hand: two nodes on one camera fight over it and neither streams.
 """
 import os
@@ -23,6 +23,7 @@ from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration as LC
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def _include(pkg, name, args=None, condition=None):
@@ -40,6 +41,10 @@ def generate_launch_description():
         DeclareLaunchArgument("bottle_file", default_value="bottle.yaml",
                               description="bottle file: a name in the package's config/ or a path"),
         DeclareLaunchArgument("driver", default_value="true", description="start stretch_driver"),
+        DeclareLaunchArgument("head_max_rate", default_value="30.0",
+                              description="Hz cap for the head camera's detector (the camera gives 15)"),
+        DeclareLaunchArgument("gripper_max_rate", default_value="30.0",
+                              description="Hz cap for the gripper camera's detector (the camera gives 10)"),
         DeclareLaunchArgument("cameras", default_value="true", description="start the head and gripper cameras"),
         _include("stretch_core", "stretch_driver.launch.py", {"mode": "position", "broadcast_odom_tf": "True"},
                  IfCondition(LC("driver"))),
@@ -49,6 +54,9 @@ def generate_launch_description():
         # after the driver: the localizer tracks in odom only if odom is in TF when it starts checking
         TimerAction(period=8.0, actions=[
             Node(package="water_bottle_robot", executable="bottle_localizer", name="bottle_localizer",
-                 output="screen", parameters=[{"bottle_file": LC("bottle_file")}]),
+                 output="screen", parameters=[{"bottle_file": LC("bottle_file"),
+                                               "head.max_rate": ParameterValue(LC("head_max_rate"), value_type=float),
+                                               "gripper.max_rate": ParameterValue(LC("gripper_max_rate"),
+                                                                                  value_type=float)}]),
         ]),
     ])

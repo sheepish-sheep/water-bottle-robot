@@ -29,7 +29,9 @@ Parameters (per camera: head.* and gripper.*)
   <cam>.depth_topic        /camera/aligned_depth_to_color/image_raw | "" (no depth)
   <cam>.detector           detector spec (perception/detection.py), default "yolo:yolo11n.pt@320";
                            use an exported OpenVINO model on the robot (export_detector)
-  <cam>.max_rate           Hz cap for the detector on this camera
+  <cam>.max_rate           Hz cap for the detector on this camera (30: above both cameras' rates, so
+                           each runs on every frame; a worker only runs on a NEW frame). Lower it if
+                           a slow detector (YOLO without OpenVINO) eats the CPU.
   bottle_file              config/bottle.yaml (or a path): sets diameter, bottle_height and each camera's
                            detector and feature_height from one file (bottle_profile.py). Any of those
                            given with -p still win.
@@ -51,9 +53,9 @@ from water_bottle_robot.perception.measure import CameraPipeline
 
 DEFAULTS = {
     "head": dict(image_topic="/camera/color/image_raw", info_topic="/camera/color/camera_info",
-                 depth_topic="/camera/aligned_depth_to_color/image_raw", max_rate=8.0),
+                 depth_topic="/camera/aligned_depth_to_color/image_raw", max_rate=30.0),
     "gripper": dict(image_topic="/gripper_camera/color/image_rect_raw", info_topic="/gripper_camera/color/camera_info",
-                    depth_topic="", max_rate=15.0),
+                    depth_topic="", max_rate=30.0),
 }
 SIM_TOPICS = {
     # the sim's head depth isn't aligned to its color image: don't use it
