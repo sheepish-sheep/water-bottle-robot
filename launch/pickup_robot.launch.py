@@ -11,13 +11,14 @@ Everything the bottle pickup needs on the REAL Stretch, in one launch (nothing m
     /bottle/state, and maps the obstacles around it
 
 Then run the task in stages with scripts/robot_pickup.sh (see docs/real_demo.md).
-Args: bottle_file, driver:=false (it's already running), cameras:=false (same).
+Args: bottle_file, driver:=false (it's already running), cameras:=false (same). Don't ALSO start
+the camera launches by hand: two nodes on one camera fight over it and neither streams.
 """
 import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, TimerAction
+from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription, TimerAction
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration as LC
@@ -25,9 +26,13 @@ from launch_ros.actions import Node
 
 
 def _include(pkg, name, args=None, condition=None):
+    """Included in its OWN scope: launch arguments otherwise leak between includes. Both camera
+    launches declare device_type, profiles etc., so unscoped, the D405 launch inherited the
+    D435i's (device_type d435, camera name 'camera'): two nodes on the head camera, none on the
+    gripper, and no head images (seen on the robot)."""
     path = os.path.join(get_package_share_directory(pkg), "launch", name)
-    return IncludeLaunchDescription(PythonLaunchDescriptionSource(path),
-                                    launch_arguments=(args or {}).items(), condition=condition)
+    inc = IncludeLaunchDescription(PythonLaunchDescriptionSource(path), launch_arguments=(args or {}).items())
+    return GroupAction([inc], scoped=True, condition=condition)
 
 
 def generate_launch_description():
@@ -39,7 +44,8 @@ def generate_launch_description():
         _include("stretch_core", "stretch_driver.launch.py", {"mode": "position", "broadcast_odom_tf": "True"},
                  IfCondition(LC("driver"))),
         _include("stretch_core", "d435i_high_resolution.launch.py", condition=IfCondition(LC("cameras"))),
-        _include("stretch_core", "d405_basic.launch.py", condition=IfCondition(LC("cameras"))),
+        _include("stretch_core", "d405_basic.launch.py", {"camera_name": "gripper_camera", "device_type": "d405"},
+                 IfCondition(LC("cameras"))),
         # after the driver: the localizer tracks in odom only if odom is in TF when it starts checking
         TimerAction(period=8.0, actions=[
             Node(package="water_bottle_robot", executable="bottle_localizer", name="bottle_localizer",
