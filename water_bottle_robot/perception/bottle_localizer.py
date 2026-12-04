@@ -30,6 +30,9 @@ Parameters (per camera: head.* and gripper.*)
   <cam>.detector           detector spec (perception/detection.py), default "yolo:yolo11n.pt@320";
                            use an exported OpenVINO model on the robot (export_detector)
   <cam>.max_rate           Hz cap for the detector on this camera
+  bottle_file              config/bottle.yaml (or a path): sets diameter, bottle_height and each camera's
+                           detector and feature_height from one file (bottle_profile.py). Any of those
+                           given with -p still win.
   diameter                 m, the bottle's (width-based distance depends on it)
   fixed_frame              odom (falls back to base_link if odom isn't in TF)
   q                        m/sqrt(s), how fast the bottle may wander (person-held ~0.05, table ~0.01)
@@ -180,8 +183,18 @@ def main(argv=None):
             super().__init__("bottle_localizer")
             p = self.declare_parameter
             sim = p("sim", False).value
-            self.diameter = p("diameter", 0.047).value
-            self.bottle_height = p("bottle_height", 0.27).value
+            # the bottle file (config/bottle.yaml) gives the defaults below; a -p on the command line still wins
+            bottle_file = p("bottle_file", "").value
+            prof = {}
+            if bottle_file:
+                from water_bottle_robot import bottle_profile
+                bottle = bottle_profile.load(bottle_file)
+                for s in bottle.problems():
+                    self.get_logger().warn(f"bottle file: {s}")
+                prof = bottle.localizer_params()
+                self.get_logger().info(f"bottle file {bottle_profile.resolve(bottle_file)}: {bottle.name}")
+            self.diameter = p("diameter", prof.get("diameter", 0.047)).value
+            self.bottle_height = p("bottle_height", prof.get("bottle_height", 0.27)).value
             self.fixed_frame = p("fixed_frame", "odom").value
             self.debug_images = p("debug_images", True).value
             self.tracker = BottleTracker(TrackerConfig(q=p("q", 0.03).value))
@@ -193,10 +206,10 @@ def main(argv=None):
             for cam in ("head", "gripper"):
                 base = {**DEFAULTS[cam], **(SIM_TOPICS[cam] if sim else {})}
                 cfg = {k: p(f"{cam}.{k}", v).value for k, v in base.items()}
-                cfg["detector"] = p(f"{cam}.detector", "yolo:yolo11n.pt@320").value
+                cfg["detector"] = p(f"{cam}.detector", prof.get(f"{cam}.detector", "yolo:yolo11n.pt@320")).value
                 # height of the detected feature above the bottle's bottom (m); -1 = the whole bottle
                 # (YOLO box, collar/coaster markers already point at its middle)
-                cfg["feature_height"] = p(f"{cam}.feature_height", -1.0).value
+                cfg["feature_height"] = p(f"{cam}.feature_height", prof.get(f"{cam}.feature_height", -1.0)).value
                 if p(f"{cam}.enabled", True).value:
                     self.workers.append(CameraWorker(self, cam, cfg))
                     self.get_logger().info(f"{cam}: {cfg['image_topic']} with {cfg['detector']}")

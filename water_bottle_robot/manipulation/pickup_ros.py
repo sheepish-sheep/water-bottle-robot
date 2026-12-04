@@ -47,6 +47,7 @@ class RosPickupRobot(RosRobot, PickupRobot):
         self.state, self.state_t = None, 0.0
         self.reset_client = None
         self.grid = None           # LocalMap from /bottle/obstacles
+        self._hist = {}            # joint -> [(t, pos)], to tell if it's still (see _speed)
 
     # --- the localizer ---
     def enable_localizer(self):
@@ -144,17 +145,47 @@ class RosPickupRobot(RosRobot, PickupRobot):
             # otherwise only sent when the next wait starts (the head would never get there)
             self.flush()
 
+    def _speed(self, j):
+        """How fast joint j is moving, from its POSITION over the last ~0.5 s: the reported
+        velocities are noisy (the sim's lift reads +-1 cm/s while it sits still)."""
+        name = self.JOINTS[j]
+        pos, vel, _ = self._js(name)
+        now = time.time()
+        h = self._hist.setdefault(name, [])
+        h.append((now, pos))
+        while len(h) > 2 and now - h[0][0] > 0.5:
+            h.pop(0)
+        dt = h[-1][0] - h[0][0]
+        return pos, (abs(h[-1][1] - h[0][1]) / dt if dt >= 0.3 else abs(vel))
+
+    def _joint_problem(self, j, tgt):
+        pos, speed = self._speed(j)
+        bad = []
+        if abs(pos - tgt) > self.TOL[j]:
+            bad.append(f"at {pos:.3f}, target {tgt:.3f}")
+        if speed > self.STILL.get(j, 0.05):
+            bad.append(f"still moving {speed:.3f}/s")
+        return ", ".join(bad)
+
     def _unfinished(self):
-        out = []
-        for j, tgt in self.targets.items():
-            pos, vel, _ = self._js(self.JOINTS[j])
-            if abs(pos - tgt) > self.TOL[j] or abs(vel) > self.STILL.get(j, 0.05):
-                out.append(j)
-        return out
+        return [j for j, tgt in self.targets.items() if self._joint_problem(j, tgt)]
+
+    def motion_done(self):
+        self.check_results()
+        if self.base_future is not None:
+            if not self.base_future.done():
+                return False
+            self.base_future = None
+        if not self.base_done():
+            return False
+        return not self._unfinished()
 
     def wait_motion(self, timeout=15.0):
         """As RosRobot's, but a head that doesn't settle isn't a safety stop: the task just
-        carries on (it logs a TIMEOUT). Anything else still aborts."""
+        carries on (it logs a TIMEOUT). Anything else still aborts. The timeout grows to cover
+        slow moves: folding the wrist 4 rad at --speed 0.5 takes 16 s on its own."""
+        timeout = max(timeout, 1.5 * self._expected_duration() + 5.0)
+        self._hist.clear()
         self.flush()
         t0, ok = time.time(), 0
         while time.time() - t0 < timeout:
@@ -164,9 +195,24 @@ class RosPickupRobot(RosRobot, PickupRobot):
             yield
         if self.base_done() and set(self._unfinished()) <= set(self.HEAD):
             return False
-        now = {j: round(self.joint(j), 3) for j in self.targets}
-        raise Abort(f"motion didn't finish in {timeout:.0f} s (targets {self.targets}, now {now}): "
-                    "something is in the way or a joint is stuck")
+        why = [f"{j} {self._joint_problem(j, tgt)}" for j, tgt in self.targets.items() if self._joint_problem(j, tgt)]
+        if self.base_future is not None and not self.base_future.done():
+            why.append("the base goal hasn't returned")
+        elif not self.base_done():
+            why.append(f"the base hasn't reached its odom goal ({getattr(self, 'base_goal', None)})")
+        raise Abort(f"motion didn't finish in {timeout:.0f} s: {'; '.join(why) or 'driver results pending'}. "
+                    "Something is in the way or a joint is stuck")
+
+    def _expected_duration(self):
+        """Seconds the pending joint goals take at their commanded speeds (0 if none have one)."""
+        t = 0.0
+        for name, (target, speed) in self.pending.items():
+            if speed and name != self.GRIPPER and self.has_joint(name):
+                try:
+                    t = max(t, abs(target - float(self._js(name)[0])) / speed)
+                except Exception:
+                    pass
+        return t
 
     def lift_effort(self):
         return float(self._js("joint_lift")[2])
@@ -177,7 +223,10 @@ def main(argv=None):
     argv = remove_ros_args(sys.argv if argv is None else ["pickup_ros"] + list(argv))[1:]
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--scenario", default="table", choices=["table", "handoff"])
-    ap.add_argument("--bottle-height", type=float, default=0.27, help="m, the bottle's total height")
+    ap.add_argument("--bottle", help="bottle file (config/bottle.yaml or a path): its height and grasp height. "
+                    "Give the localizer the same file (-p bottle_file:=...)")
+    ap.add_argument("--bottle-height", type=float, default=None, help="m, the bottle's total height (default 0.27, "
+                    "or the bottle file's)")
     ap.add_argument("--hand-top", type=float, default=None,
                     help="handoff: m above the bottle's BOTTOM where the person's hand tops out")
     ap.add_argument("--speed", type=float, default=0.5, help="fraction of the default speeds")
@@ -191,8 +240,16 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     import dataclasses
-    cfg = PickupConfig(scenario=args.scenario, bottle_height=args.bottle_height,
-                       hand_top_above_bottom=args.hand_top, stop_after=args.stop_after)
+    cfg = PickupConfig(scenario=args.scenario, hand_top_above_bottom=args.hand_top, stop_after=args.stop_after)
+    if args.bottle:
+        from water_bottle_robot import bottle_profile
+        bottle = bottle_profile.load(args.bottle)
+        cfg.bottle_height, cfg.grasp_frac = bottle.height, bottle.grasp / bottle.height
+        print(bottle.summary())
+        for s in bottle.problems():
+            print("WARNING (bottle file):", s)
+    if args.bottle_height is not None:
+        cfg.bottle_height = args.bottle_height
     s = args.speed
     cfg.lim = dataclasses.replace(cfg.lim, lift_speed=cfg.lim.lift_speed * s, arm_speed=cfg.lim.arm_speed * s,
                                   arm_approach_speed=cfg.lim.arm_approach_speed * s,

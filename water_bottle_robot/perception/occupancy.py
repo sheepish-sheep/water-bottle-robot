@@ -18,9 +18,9 @@ import math
 import numpy as np
 
 # Stretch seen from above, in base_link, in its travel pose: measured on the MuJoCo model. Base
-# (wheels included) x -0.276..0.052, y +-0.209; the folded wrist/gripper adds x up to +0.12 and
-# y down to -0.235 on the arm side.
-FOOTPRINT = (-0.28, 0.12, -0.24, 0.21)      # x_min, x_max, y_min, y_max
+# (wheels included) x -0.276..0.052, y +-0.209; the folded wrist/gripper (yaw 4.0) adds x up to
+# +0.11 and y down to -0.242 on the arm side.
+FOOTPRINT = (-0.28, 0.12, -0.25, 0.21)      # x_min, x_max, y_min, y_max
 
 
 class LocalMap:

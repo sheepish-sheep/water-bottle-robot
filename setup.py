@@ -12,6 +12,7 @@ setup(
         ("share/ament_index/resource_index/packages", ["resource/" + PKG]),
         ("share/" + PKG, ["package.xml"]),
         ("share/" + PKG + "/launch", glob("launch/*.launch.py")),
+        ("share/" + PKG + "/config", glob("config/*.yaml")),
     ],
     install_requires=["setuptools"],
     extras_require={"test": ["pytest"]},
@@ -20,6 +21,7 @@ setup(
     license="TODO: License declaration",
     entry_points={
         "console_scripts": [
+            "bottle_profile = water_bottle_robot.bottle_profile:main",
             # manipulation: bottle handoff
             "handoff_sim = water_bottle_robot.manipulation.handoff_sim:main",
             "handoff_real = water_bottle_robot.manipulation.handoff_real:main",

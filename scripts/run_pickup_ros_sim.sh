@@ -5,6 +5,8 @@
 #
 #   scripts/run_pickup_ros_sim.sh                  # defaults below
 #   SCENE="look=clear,tag,coaster;table=1.05,-0.5,0,0.74;bottle=0.77,-0.5" scripts/run_pickup_ros_sim.sh
+#   BOTTLE=bottle.yaml scripts/run_pickup_ros_sim.sh   # the team bottle (band + taped markers), everything
+#                                                      # from the bottle file, as on the real robot
 #
 # The sim's head camera is the 424x240 stream (f ~ 300 px): a 5 cm tag is ~15 px at 1 m, too
 # small to decode, so the head finds the 12 cm coaster and the gripper camera reads the tag.
@@ -16,6 +18,11 @@ source "$WS/install/setup.bash"
 ART=~/ros2_ws/artifacts/pickup_ros; mkdir -p "$ART"
 export MUJOCO_GL=egl
 export WBR_LOG_DIR=$ART
+BOTTLE=${BOTTLE:-}
+if [[ -n "$BOTTLE" ]]; then
+  SCENE=${SCENE:-"look=clear,taped,sleeve;table=1.05,-0.5,0,0.74;bottle=0.77,-0.5"}
+  LOC_ARGS=(-p bottle_file:="$BOTTLE"); TASK_ARGS=(--bottle "$BOTTLE")
+fi
 SCENE=${SCENE:-"look=clear,tag,coaster;table=1.05,-0.5,0,0.74;bottle=0.77,-0.5"}
 HEAD_DET=${HEAD_DET:-"aruco:20@0.12/0,0.12,0.135"}
 GRIP_DET=${GRIP_DET:-"aruco:10@0.05"}
@@ -41,11 +48,16 @@ done
 (( UP )) || { echo "FAIL: sim never published camera topics"; exit 1; }
 echo "sim up after $((SECONDS - T0)) s"
 
-"$WBR_BIN/bottle_localizer" --ros-args -p sim:=true -p diameter:=0.047 -p q:=0.01 \
-  -p head.detector:="$HEAD_DET" -p gripper.detector:="$GRIP_DET" > "$ART/localizer.log" 2>&1 &
+if [[ -n "$BOTTLE" ]]; then
+  "$WBR_BIN/bottle_localizer" --ros-args -p sim:=true -p q:=0.01 "${LOC_ARGS[@]}" > "$ART/localizer.log" 2>&1 &
+else
+  "$WBR_BIN/bottle_localizer" --ros-args -p sim:=true -p diameter:=0.047 -p q:=0.01 \
+    -p head.detector:="$HEAD_DET" -p gripper.detector:="$GRIP_DET" > "$ART/localizer.log" 2>&1 &
+  TASK_ARGS=(--bottle-height 0.27)
+fi
 LOC=$!
 sleep 5
-timeout 600 "$WBR_BIN/pickup_ros" --yes --bottle-height 0.27 2>&1 | tee "$ART/pickup_ros.log" \
+timeout 600 "$WBR_BIN/pickup_ros" --yes "${TASK_ARGS[@]}" 2>&1 | tee "$ART/pickup_ros.log" \
   | grep -vE "move_to_pose|Waiting on|connected to"
 # judge by the task's own verdict (a crash while shutting down can garble the exit code)
 if grep -q "^RESULT: OK" "$ART/pickup_ros.log"; then echo "PASS"; exit 0; fi

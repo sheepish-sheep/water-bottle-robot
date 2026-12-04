@@ -1,0 +1,36 @@
+# The bottle the robot picks up. bottle_localizer and pickup_ros both read this file:
+#   ros2 run water_bottle_robot bottle_localizer --ros-args -p bottle_file:=bottle.yaml
+#   ros2 run water_bottle_robot pickup_ros --bottle bottle.yaml
+# (a bare name is looked up in the package's config/ folder; or give a full path)
+# Check it and print the markers:  ros2 run water_bottle_robot bottle_profile bottle.yaml --sheet markers.pdf
+# All lengths in meters, heights measured from the bottle's BOTTOM.
+# These values are the ones validated in the MuJoCo sim (test_bottle_profile.py keeps them in sync).
+
+name: team bottle
+diameter: 0.047          # outer diameter where the band and markers sit (width -> distance depends on it)
+height: 0.27             # total, cap included
+body_height: 0.20        # the straight part (below the shoulder): the band and markers go on it
+grasp_height: 0.108      # where the fingers close (default 0.40 x height)
+
+# Colored band, for FINDING the bottle from across the room (head camera). Put it near the
+# TOP, above where the fingers close: the head checks the grasp by watching it rise.
+band:
+  hue: [35, 85]          # OpenCV hue range (0-180). 35-85 = green. Avoid colors that are common in the room.
+  min_saturation: 100
+  bottom: 0.134          # band from here ...
+  top: 0.194             # ... to here (6 cm of matte colored tape or a sleeve, all the way around)
+
+# Small ArUco markers taped in a ring, for the close-up (gripper camera) and an exact position.
+markers:
+  dictionary: 4x4        # DICT_4X4_50: fewest, biggest cells; tolerates the curve best
+  ids: [10, 11, 12, 13, 14, 15]
+  size: 0.018            # black square's side; cut each with a 3 mm white margin
+  margin: 0.003
+  center: 0.110          # ring's center height. Under the fingers is fine: the gripper camera only
+                         # needs them while it approaches, before the fingers close
+  paper_thickness: 0.0004
+
+# Which feature each camera tracks: band | markers | yolo
+head: band
+gripper: markers
+yolo: yolo11n_openvino_model@320     # used by a camera set to `yolo` (an exported model; see export_detector)

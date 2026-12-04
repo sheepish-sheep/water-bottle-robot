@@ -168,8 +168,7 @@ This starts Hello Robot's MuJoCo driver with a table and a marked bottle, then
 ros2 launch stretch_core stretch_driver.launch.py mode:=position broadcast_odom_tf:=True   # 1 (odom: off by default)
 ros2 launch stretch_core d435i_high_resolution.launch.py                   # 2 head camera (1280x720)
 ros2 launch stretch_core d405_basic.launch.py                              # 3 gripper camera
-ros2 run water_bottle_robot bottle_localizer --ros-args -p diameter:=0.047 \
-    -p head.detector:=aruco:10@0.05 -p gripper.detector:=aruco:10@0.05      # 4 (or yolo:/color:)
+ros2 run water_bottle_robot bottle_localizer --ros-args -p bottle_file:=bottle.yaml   # 4 the team bottle
 ros2 run rqt_image_view rqt_image_view /bottle/debug/head                  # 5 what it sees
 ros2 topic echo /bottle/state                                              #   where it thinks it is
 ```
@@ -181,7 +180,12 @@ ros2 topic echo /bottle/state                                              #   w
 3. `--stop-after place`: the base turns and drives to line up, then stops.
 4. `--stop-after reach`: the arm goes to the grasp point with the gripper open, then
    pulls back without closing.
-5. The full pickup: `pickup_ros --bottle-height 0.27` (your bottle's height).
+5. The full pickup: `pickup_ros --bottle bottle.yaml`.
+
+The full checklist (making the bottle, the scene, each stage) is in [real_demo.md](real_demo.md).
+The bottle's size, band, markers and which camera tracks what are all in `config/bottle.yaml`;
+`ros2 run water_bottle_robot bottle_profile bottle.yaml --sheet markers.pdf` checks it and makes
+the printable marker sheet.
 
 ## Sim results
 

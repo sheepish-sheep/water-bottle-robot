@@ -68,8 +68,9 @@ class PickupConfig:
     final_side_tol: float = 0.015                # m: at the pre-grasp, only fix bigger errors than this
     carry_lift: float = 0.40                     # m: lift while traveling: gripper ~0.5 m up, below most tables
                                                  # but off the floor and in people's view
-    travel_wrist_yaw: float = 4.2                # rad: folded all the way in (joint limit 4.42); measured on the
-                                                 # model: then ~2 cm past the base on the arm side (3.14: ~6 cm)
+    travel_wrist_yaw: float = 4.0                # rad: folded in. The MuJoCo model allows 4.42 but Hello Robot's
+                                                 # driver stops at ~4.10, so stay under it. Measured on the model:
+                                                 # ~3 cm past the base on the arm side (4.2: 2.5 cm, 3.14: ~6 cm)
     travel_wrist_pitch: float = -0.5
     side_fix_max: float = 0.06                   # m: bigger side errors -> re-place the base
     final_sigma: float = 0.015                   # m: needed before the blind final approach

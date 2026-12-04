@@ -1,0 +1,62 @@
+#!/bin/bash
+# The bottle pickup on the REAL Stretch, one stage at a time. Run ON THE ROBOT, after
+#   ros2 launch water_bottle_robot pickup_robot.launch.py        (driver, cameras, localizer)
+#
+#   scripts/robot_pickup.sh check     # read-only: is everything up? where's the bottle? (nothing moves)
+#   scripts/robot_pickup.sh search    # MOVES: travel pose, head scan (and base turns) until it finds it
+#   scripts/robot_pickup.sh place     # MOVES: + drives the base next to the bottle, then stops
+#   scripts/robot_pickup.sh reach     # MOVES: + reaches with the gripper open, pulls back, no grasp
+#   scripts/robot_pickup.sh full      # MOVES: the whole pickup
+# Env: BOTTLE=bottle.yaml (the same file the localizer got), SPEED=0.3 (fraction of the default
+# speeds; start slow). Extra arguments go to pickup_ros. Every moving stage asks you to type 'go'.
+# Logs: ~/ament_ws/artifacts/pickup_real/ (run_*.csv from pickup_ros, stage_*.log from here).
+set -o pipefail
+STAGE=${1:-check}; shift || true
+BOTTLE=${BOTTLE:-bottle.yaml}
+SPEED=${SPEED:-0.3}
+source /opt/ros/humble/setup.bash
+source ~/ament_ws/install/setup.bash
+export WBR_LOG_DIR=${WBR_LOG_DIR:-~/ament_ws/artifacts/pickup_real}
+mkdir -p "$WBR_LOG_DIR"
+LOG="$WBR_LOG_DIR/stage_$(date +%Y%m%d_%H%M%S)_$STAGE.log"
+
+check() {
+  local ok=1
+  echo "== bottle file"; ros2 run water_bottle_robot bottle_profile "$BOTTLE" || ok=0
+  echo "== topics (rate over 3 s)"
+  for t in /stretch/joint_states /camera/color/image_raw /gripper_camera/color/image_rect_raw /bottle/state; do
+    r=$(timeout 4 ros2 topic hz "$t" 2>/dev/null | grep -m1 "average rate" | awk '{print $3}')
+    if [[ -n "$r" ]]; then printf "  %-42s %6s Hz\n" "$t" "$r"; else printf "  %-42s MISSING\n" "$t"; ok=0; fi
+  done
+  echo "== odom (needs broadcast_odom_tf:=True)"
+  if timeout 5 ros2 run tf2_ros tf2_echo odom base_link 2>/dev/null | grep -q Translation; then echo "  ok"
+  else echo "  MISSING: start the driver with broadcast_odom_tf:=True (pickup_robot.launch.py does)"; ok=0; fi
+  echo "== homed / run-stop"
+  echo "  homed:      $(timeout 4 ros2 topic echo --once /is_homed 2>/dev/null | grep data | awk '{print $2}')"
+  echo "  runstopped: $(timeout 4 ros2 topic echo --once /is_runstopped 2>/dev/null | grep data | awk '{print $2}')"
+  echo "== where the localizer thinks the bottle is"
+  timeout 4 ros2 topic echo --once --full-length /bottle/state 2>/dev/null | sed -n 's/^data: //p' \
+    | python3 -c "
+import json, sys, ast
+raw = sys.stdin.read().strip()
+if not raw: print('  no /bottle/state'); sys.exit()
+s = json.loads(ast.literal_eval(raw) if raw[0] in '\'\"' else raw)
+print('  frame    ', s.get('frame'), '| seen:', s.get('seen'))
+if s.get('seen'):
+    print('  position ', [round(v, 3) for v in s['position']], 'm (odom)')
+    print('  sigma    ', [round(s['cov'][i][i] ** 0.5 * 100, 1) for i in range(3)], 'cm')
+    print('  age      ', s.get('age'), 's   last seen by:', s.get('sources'))
+for cam, c in (s.get('cameras') or {}).items():
+    print(f'  {cam:9s}', c)
+"
+  (( ok )) && echo "CHECK OK" || { echo "CHECK FAILED (see above)"; return 1; }
+}
+
+case "$STAGE" in
+  check) check 2>&1 | tee "$LOG" ;;
+  search|place|reach)
+    ros2 run water_bottle_robot pickup_ros --bottle "$BOTTLE" --speed "$SPEED" --stop-after "$STAGE" "$@" 2>&1 | tee "$LOG" ;;
+  full)
+    ros2 run water_bottle_robot pickup_ros --bottle "$BOTTLE" --speed "$SPEED" "$@" 2>&1 | tee "$LOG" ;;
+  *) sed -n 2,13p "$0"; exit 2 ;;
+esac
