@@ -235,6 +235,10 @@ class SimStretch(PickupRobot):
     def obstacle_map(self):
         return self.map
 
+    def clear_obstacle_map(self):
+        if self.map is not None:
+            self.map.clear()
+
     def clear_self_from_map(self):
         """The head camera sees the robot's own base, arm and gripper: erase them (whatever pose
         they're in: base disk + a capsule from the mast along the arm to past the gripper)."""

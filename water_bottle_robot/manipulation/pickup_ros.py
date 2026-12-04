@@ -57,6 +57,7 @@ class RosPickupRobot(RosRobot, PickupRobot):
         self.node.create_subscription(String, "/bottle/state", self.on_state, 10)
         self.node.create_subscription(OccupancyGrid, "/bottle/obstacles", self.on_map, 1)
         self.reset_client = self.node.create_client(Trigger, "/bottle/reset")
+        self.clear_map_client = self.node.create_client(Trigger, "/bottle/clear_map")
 
     def on_state(self, msg):
         with self._lock:
@@ -71,6 +72,14 @@ class RosPickupRobot(RosRobot, PickupRobot):
     def obstacle_map(self):
         with self._lock:
             return self.grid
+
+    def clear_obstacle_map(self):
+        from std_srvs.srv import Trigger
+        cli = getattr(self, "clear_map_client", None)
+        if cli is not None and cli.service_is_ready():
+            cli.call_async(Trigger.Request())
+            with self._lock:
+                self.grid = None            # the old copy is stale; the localizer republishes every second
 
     def localizer_alive(self):
         return self.state is not None and time.time() - self.state_t < 2.0

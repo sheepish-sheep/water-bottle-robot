@@ -236,6 +236,7 @@ def survey(ctx: Ctx, v):
     the table and anything on the way, before planning a route."""
     r, c = ctx.robot, ctx.cfg
     ctx.note("SURVEY", "mapping around the bottle")
+    r.clear_obstacle_map()              # fresh: people who walked by earlier aren't still in the way
     ctx.track = False
     try:
         pan0, tilt0 = r.joint("head_pan"), r.joint("head_tilt")

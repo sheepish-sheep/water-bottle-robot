@@ -24,6 +24,12 @@ FOOTPRINT = (-0.28, 0.12, -0.25, 0.21)      # x_min, x_max, y_min, y_max
 
 
 class LocalMap:
+    # Evidence per cell, from each frame (add_points call): +min(points, PER_FRAME) where obstacle
+    # points land, -1 where only FLOOR is seen, capped at MAX_HITS. So a person who walks away is
+    # erased after a few frames of seeing the floor where they stood; on the real robot the map
+    # otherwise kept everyone who had walked past as a wall (the planner found no spot at all).
+    PER_FRAME, MAX_HITS, FLOOR_BAND = 2.0, 6.0, 0.10
+
     def __init__(self, size=6.0, res=0.04, z_min=0.06, z_max=1.6, center=(0.0, 0.0)):
         self.res, self.size = res, size
         self.n = int(round(size / res))
@@ -31,21 +37,38 @@ class LocalMap:
         self.hits = np.zeros((self.n, self.n), np.float32)
         self.z_min, self.z_max = z_min, z_max
 
+    def clear(self):
+        self.hits[:] = 0
+
     def cell(self, x, y):
         i = int((x - self.origin[0]) / self.res)
         j = int((y - self.origin[1]) / self.res)
         return i, j
 
+    def _cells(self, p):
+        ij = np.floor((p[:, :2] - self.origin) / self.res).astype(int)
+        ok = (ij >= 0).all(1) & (ij < self.n).all(1)
+        return ij[ok]
+
     def add_points(self, pts, ignore=(), ignore_r=0.08):
-        """pts: Nx3 in the fixed frame. Points between z_min and z_max are obstacles."""
+        """pts: Nx3 in the fixed frame, ONE frame's worth. Points between z_min and z_max are
+        obstacles; points within FLOOR_BAND of the floor (below z_min) are free floor."""
         pts = np.asarray(pts, float)
+        if pts.size == 0:
+            return
         keep = (pts[:, 2] > self.z_min) & (pts[:, 2] < self.z_max)
         for c in ignore:
             keep &= np.hypot(pts[:, 0] - c[0], pts[:, 1] - c[1]) > ignore_r
-        p = pts[keep]
-        ij = ((p[:, :2] - self.origin) / self.res).astype(int)
-        ok = (ij >= 0).all(1) & (ij < self.n).all(1)
-        np.add.at(self.hits, (ij[ok, 0], ij[ok, 1]), 1.0)
+        count = np.zeros_like(self.hits)
+        ij = self._cells(pts[keep])
+        np.add.at(count, (ij[:, 0], ij[:, 1]), 1.0)
+        floor = np.zeros(self.hits.shape, bool)
+        fl = self._cells(pts[(pts[:, 2] <= self.z_min) & (pts[:, 2] > -self.FLOOR_BAND)])
+        floor[fl[:, 0], fl[:, 1]] = True
+        floor &= count == 0                                  # floor seen, and nothing on it this frame
+        self.hits += np.minimum(count, self.PER_FRAME)
+        self.hits[floor] -= 1.0
+        np.clip(self.hits, 0.0, self.MAX_HITS, out=self.hits)
 
     def add_depth(self, depth, K, R, t, ignore=(), stride=6, max_range=3.5):
         """depth: HxW (m) in a camera with intrinsics K, pose R (3x3), t (3,) in the fixed frame."""

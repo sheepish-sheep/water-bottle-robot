@@ -270,3 +270,23 @@ def test_box_from_raw_inverts_box_to_raw():
         got = v.box_from_raw((300, 100, 499, 149))
         assert np.allclose(got, expect, atol=1), (k, got, expect)
         assert np.allclose(v.box_to_raw(got), (300, 100, 499, 149), atol=1)
+
+
+def test_map_forgets_people_who_walk_away_but_keeps_tables():
+    from water_bottle_robot.perception.occupancy import LocalMap
+    g = LocalMap(size=4.0, center=(0.0, 0.0))
+    rng = np.random.default_rng(0)
+    person = np.column_stack([rng.uniform(1.0, 1.2, 200), rng.uniform(-0.1, 0.1, 200), rng.uniform(0.1, 1.7, 200)])
+    table = np.column_stack([rng.uniform(-1.2, -0.6, 400), rng.uniform(-0.3, 0.3, 400), np.full(400, 0.74)])
+    floor = np.column_stack([rng.uniform(-1.5, 1.5, 6000), rng.uniform(-1.5, 1.5, 6000), rng.normal(0, 0.01, 6000)])
+    for _ in range(10):                                  # someone stands there for a while
+        g.add_points(np.vstack([person, table, floor]))
+    i, j = g.cell(1.1, 0.0)
+    assert g.occupied()[i, j]
+    for _ in range(8):                                   # they leave: now the floor shows there
+        g.add_points(np.vstack([table, floor]))
+    assert not g.occupied()[i, j], "a person who walked away is still an obstacle"
+    ti, tj = g.cell(-0.9, 0.0)
+    assert g.occupied()[ti, tj], "the table (floor seen under it, but its top too) must stay"
+    g.clear()
+    assert not g.occupied().any()

@@ -74,6 +74,10 @@ class PickupRobot(RobotInterface):
         one, the base is placed on a clear route (e.g. around a table to its far side)."""
         return None
 
+    def clear_obstacle_map(self):
+        """Optional: start the obstacle map over (before surveying around the bottle)."""
+        return None
+
     def lift_effort(self):
         """Lift motor effort (for feeling contact when placing). Units are the robot's own."""
         return 0.0

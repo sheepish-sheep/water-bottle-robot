@@ -21,6 +21,7 @@ Publishes
                            the robot itself and the bottle. pickup_ros plans the base route on it.
 Service
   /bottle/reset            std_srvs/Trigger: forget the bottle
+  /bottle/clear_map        std_srvs/Trigger: start the obstacle map over (pickup_ros: before each survey)
 
 Parameters (per camera: head.* and gripper.*)
   <cam>.enabled            true
@@ -234,6 +235,7 @@ def main(argv=None):
             self.pub_state = self.create_publisher(String, "/bottle/state", 10)
             self.pub_est = self.create_publisher(PoseWithCovarianceStamped, "/bottle/estimate", 10)
             self.create_service(Trigger, "/bottle/reset", self.on_reset)
+            self.create_service(Trigger, "/bottle/clear_map", self.on_clear_map)
             self.create_timer(0.1, self.publish)
             self._checked_frame = False
             self._t_start = time.time()
@@ -262,6 +264,13 @@ def main(argv=None):
             with self.lock:
                 msg = map_to_msg(self.map, self.fixed_frame, self.get_clock().now().to_msg())
             self.pub_map.publish(msg)
+
+        def on_clear_map(self, req, resp):
+            with self.lock:
+                if self.map is not None:
+                    self.map.clear()
+            resp.success, resp.message = True, "obstacle map cleared"
+            return resp
 
         def on_reset(self, req, resp):
             with self.lock:
