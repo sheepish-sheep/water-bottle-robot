@@ -149,6 +149,8 @@ class RosPickupRobot(RosRobot, PickupRobot):
             if lo <= cand <= hi:
                 pan = cand
                 break
+        else:                                   # behind the head's dead zone: as far as it goes
+            pan = min(max(pan, lo), hi)
         cur = self.joint("head_pan"), self.joint("head_tilt")
         if abs(pan - cur[0]) > 0.04 or abs(tilt - cur[1]) > 0.04:   # don't spam the driver with tiny moves
             self.move("head_pan", pan, speed)

@@ -53,6 +53,7 @@ class PickupConfig:
     sweep_speed: float = 0.5                     # rad/s: at 15 Hz a frame every 0.033 rad, the view is
                                                  # ~0.7 rad wide; blur ~9 px at 20 ms exposure (the band
                                                  # survives it; markers are for close up anyway)
+    search_first_look: float = 1.0               # s: look where the head points before sweeping
     sweep_tilts: tuple = (-0.45, -0.8)           # rad: -0.45 covers table tops 0.4 m .. the horizon from
                                                  # the 1.3 m camera (69 deg tall view); -0.8 for near/low
     search_tilts: tuple = (-0.5, -0.8, -0.25)    # rad, rows of the grid scan
@@ -175,8 +176,14 @@ def search_sweep(ctx: Ctx):
     points to the nearer end of the range, then back across all of it; one row per tilt. Much
     quicker than stopping at each pose (~10 s per full sweep vs ~45-60 s for the grid)."""
     r, c = ctx.robot, ctx.cfg
-    if r.bottle() is not None:
-        return True
+    # the head may already be looking at it: give the localizer a moment to say so before the
+    # sweep turns the head away (on the robot the first run swept away from a bottle in view)
+    t = 0.0
+    while t < c.search_first_look:
+        if r.bottle() is not None:
+            return True
+        yield
+        t += r.dt
     ctx.phase("SEARCH")
     lo, hi = c.search_pan_range
     full = (hi - lo) / c.sweep_speed + 3.0

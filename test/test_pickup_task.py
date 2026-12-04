@@ -283,3 +283,36 @@ def test_sweep_turns_the_base_and_gives_up_when_nothing_is_there():
     found, t, res = _search_time(r, "sweep")
     assert not found
     assert [m for m in r.base_moves if m[0] == "turn"] and t < 120
+
+
+class LateReports(FakeRobot):
+    """The localizer only reports what the head sees after `delay` s (it was just started)."""
+    delay = 0.4
+
+    def bottle(self):
+        return None if self.t < self.delay else super().bottle()
+
+
+def test_sweep_first_looks_where_the_head_points():
+    # the head already faces the bottle, but the first report comes late: don't sweep away
+    r = LateReports((1.0, -0.1, 0.88))
+    r._update_seen()
+    found, t, _ = _search_time(r, "sweep")
+    assert found and t < 1.0
+    assert abs(r.j["head_pan"]) < 0.05                # it never turned away
+
+
+class PanLog(FakeRobot):
+    def _step(self):
+        super()._step()
+        self.pans = getattr(self, "pans", []) + [self.j["head_pan"]]
+
+
+def test_sweep_never_winds_the_head_past_its_cable_limits():
+    # nothing to find: the sweep goes back and forth across the range and never wraps around
+    r = PanLog((1.0, 0.2, 0.88), visible=False)
+    _search_time(r, "sweep")
+    pans = np.array(r.pans)
+    assert pans.min() >= -4.04 and pans.max() <= 1.73
+    assert np.abs(np.diff(pans)).max() < 0.1          # no jumps: every move is a sweep, both ways
+    assert pans.min() < -3.3 and pans.max() > 1.5

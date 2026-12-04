@@ -40,6 +40,8 @@ Parameters (per camera: head.* and gripper.*)
                            most 1280x720 frames on the robot (15 Hz published, ~4 Hz received).
   diameter                 m, the bottle's (width-based distance depends on it)
   fixed_frame              odom (falls back to base_link if odom isn't in TF)
+  height_range             [-0.10, 1.80] m above the floor (odom/base_link z): detections outside are
+                           dropped (a sliver of something green far off can project below the floor)
   q                        m/sqrt(s), how fast the bottle may wander (person-held ~0.05, table ~0.01)
 """
 import json
@@ -183,8 +185,12 @@ def main(argv=None):
             self.ms = self.pipeline.last_ms
             if m is not None:
                 z, C = camera_to_fixed(m.point, m.sigma, R, (tr.x, tr.y, tr.z))
-                with n.lock:
-                    n.tracker.update(z, C, time.time(), self.name)
+                if n.height_range[0] <= z[2] <= n.height_range[1]:
+                    with n.lock:
+                        n.tracker.update(z, C, time.time(), self.name)
+                else:                   # under the floor / over a person's head: a false detection
+                    n.get_logger().info(f"{self.name}: ignored a detection {z[2]:+.2f} m above the floor",
+                                        throttle_duration_sec=2.0)
             if self.debug is not None and self.debug.get_subscription_count() > 0:
                 img = n.bridge.cv2_to_imgmsg(draw(bgr, m, self.fps, self.name, getattr(self.pipeline, "last_view", None)), "bgr8")
                 img.header = msg.header
@@ -210,6 +216,7 @@ def main(argv=None):
             self.diameter = p("diameter", prof.get("diameter", 0.047)).value
             self.bottle_height = p("bottle_height", prof.get("bottle_height", 0.27)).value
             self.fixed_frame = p("fixed_frame", "odom").value
+            self.height_range = tuple(p("height_range", [-0.10, 1.80]).value)
             self.debug_images = p("debug_images", True).value
             self.tracker = BottleTracker(TrackerConfig(q=p("q", 0.03).value))
             self.lock = threading.Lock()
