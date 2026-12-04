@@ -70,3 +70,13 @@ def test_bottle_watch_format():
     line = fmt(s, (0.92, -0.31, 0.85))
     assert "0.92 m ahead 0.31 m right" in line and "+-2.0 cm" in line and "head 15fps" in line
     assert fmt({"seen": False, "frame": "odom", "cameras": {}}).startswith("not seen")
+
+
+def test_band_brightness_reaches_the_detector():
+    p = bp.from_dict({"diameter": 0.076, "height": 0.26, "band": {"min_saturation": 80, "min_value": 30}})
+    spec = p.detector("head")
+    assert spec.endswith("@80,30")
+    det = make_detector(spec)
+    assert (det.min_sat, det.min_val) == (80, 30)
+    assert make_detector("color:35-85@100").min_val == 60                    # old specs unchanged
+    assert bp.load("bottle.yaml").detector("head").count(",") == 0

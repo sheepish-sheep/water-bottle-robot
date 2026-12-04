@@ -22,6 +22,7 @@ short spec string (so a ROS parameter or a command-line flag can pick one):
                                               doesn't matter which way the card was taped on).
     color:35-85                               a colored sleeve/tape: hue range (OpenCV 0-180),
     color:35-85@100                           "@100" = minimum saturation.
+    color:35-85@80,30                         ",30" = minimum brightness (default 60).
 
 Which to use (measured on the VM, 4 ARM cores; the robot's Intel NUC 12 is faster
 and OpenVINO is built for it):
@@ -223,5 +224,6 @@ def make_detector(spec, bottle_radius=0.0235):
         return ArucoDetector(ids, float(size) if size else 0.03, bottle_radius, **kw)
     if kind == "color":
         lo, _, hi = (arg or "35-85").partition("-")
-        return ColorDetector((int(lo), int(hi)), int(opt) if opt else 100)
+        sat, _, val = opt.partition(",")
+        return ColorDetector((int(lo), int(hi)), int(sat) if sat else 100, int(val) if val else 60)
     raise ValueError(f"unknown detector '{spec}' (yolo:..., aruco:..., color:...)")

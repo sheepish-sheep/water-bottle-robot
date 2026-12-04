@@ -23,6 +23,7 @@ FEATURES = ("band", "markers", "yolo")
 class Band:
     hue: tuple = (35, 85)
     min_saturation: int = 100
+    min_value: int = 60          # brightness (0-255): lower it for a dark band (a deep green reads ~40)
     bottom: float = 0.134
     top: float = 0.194
 
@@ -67,7 +68,8 @@ class BottleProfile:
         f = getattr(self, cam)
         if f == "band":
             b = self.band
-            return f"color:{int(b.hue[0])}-{int(b.hue[1])}@{int(b.min_saturation)}"
+            val = "" if int(b.min_value) == 60 else f",{int(b.min_value)}"
+            return f"color:{int(b.hue[0])}-{int(b.hue[1])}@{int(b.min_saturation)}{val}"
         if f == "markers":
             m = self.markers
             d = int(m.dictionary.lower().split("x")[0])

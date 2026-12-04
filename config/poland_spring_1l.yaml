@@ -19,7 +19,9 @@ grasp_height: 0.104      # 0.40 x height: where the fingers close
 # A 7.6 cm wide bottle makes a 7.6 x 4 cm target: as big as a 6 cm band on the thin sim bottle.
 band:
   hue: [35, 85]          # green. With the label left on (it's green too), use another color and change this
-  min_saturation: 100
+  min_saturation: 80     # measured on the real head camera (lab, daylight): the band reads
+  min_value: 30          # hue 69-76, saturation 99-144, brightness 37-82. At the default 60 only
+                         # its lit edge passed: a 24 px sliver, so it looked 2.5 m away
   bottom: 0.130
   top: 0.170
 

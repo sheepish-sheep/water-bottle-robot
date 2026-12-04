@@ -134,6 +134,10 @@ In the sim, a pickup takes about 80 s.
 - **"the localizer is tracking in 'base_link'"**: the localizer started before odom existed. Restart it.
 - **Never finds it**: look at `/bottle/debug/head`. If the band isn't outlined, the hue range or
   the light is off (glossy tape reflects white). Try `band.min_saturation: 70`.
+- **Found, but much too far away (and too low)**: the head's distance comes from the band's
+  width, so if only part of the band is outlined it looks far off. A dark band (a deep green
+  reads ~40 of 255 in brightness) needs `band.min_value: 30` (default 60). The team bottle's
+  file already has it.
 - **Lines up but misses by a few cm**: check `diameter` (the head's distance comes from the
   band's width) and the heights in the file.
 - **"the cameras say it's not in the gripper"** after a good grasp: the band is under the
