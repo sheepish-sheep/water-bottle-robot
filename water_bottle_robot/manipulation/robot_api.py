@@ -62,6 +62,18 @@ class PickupRobot(RobotInterface):
         """Rotate in place by angle rad (+ = counter-clockwise)."""
         raise NotImplementedError
 
+    drives_velocity = False   # has drive_velocity / stop_base (smooth base paths, base_path.py)
+
+    def drive_velocity(self, v, w):
+        """Optional: drive the base at v m/s (+ forward) and w rad/s (+ counter-clockwise) until
+        the next call. Call it every control tick (robots stop the base if the calls stop)."""
+        raise NotImplementedError
+
+    def stop_base(self):
+        """Stop a velocity drive (zero velocity) and go back to position moves. Safe to call
+        any time, more than once."""
+        return None
+
     def look_at(self, point_base, speed=1.0):
         """Point the head camera at a point in the base frame."""
         raise NotImplementedError

@@ -8,7 +8,7 @@ Two halves, each swappable:
 
 ```
  head camera (D435i) ─┐                                         ┌─ search (head scan, base turns)
-                      ├─ bottle_localizer ── /bottle/state ── pickup task ─┼─ place_base (turn / drive / turn)
+                      ├─ bottle_localizer ── /bottle/state ── pickup task ─┼─ place_base (one curve, on odom)
  gripper camera (D405)┘   detectors + tracker (odom)            ├─ reach (closed loop, both cameras)
                                                                 └─ grasp + verify (gripper and/or vision), retry
 ```
@@ -71,9 +71,20 @@ The fixed-spot handoff only reached to a spot you measured. Now:
    (`perception/occupancy.py`, published as `/bottle/obstacles`). Anything 6 cm–1.6 m high
    counts; the bottle itself and the robot's own base and arm are erased. Before driving, the
    head surveys around the bottle for a few seconds. The planner tries approach directions all
-   round the bottle, checks the base's footprint at the grasp pose (measured from the robot
-   model: about 0.34 × 0.42 m) and the straight path there, and adds one waypoint if it has to
-   go around something. A bottle on the far side of a table is reached from the far side. If
+   round the bottle (and arm extensions 0.30–0.37 m) and checks the base's footprint at the
+   grasp pose (measured from the robot model: about 0.34 × 0.42 m).
+   **How it gets there (`manipulation/base_path.py`):** one smooth curve, a cubic spline that
+   leaves along the base's heading and arrives along the grasp pose's heading. That heading
+   runs along the table edge (the arm points sideways), so the base arcs in beside the table.
+   Candidates may also turn in place at either end (that's what a short sideways shift needs);
+   turning in place costs more than curving, so it curves when it can. The footprint is checked
+   every ~4 cm along the curve. The curve is followed closed-loop on odom (pure pursuit, then
+   a creep and a turn to within ~1 cm and 2°) with base velocities: on the robot, the driver's
+   navigation mode and `/stretch/cmd_vel`, back to position mode after every curve and on any
+   stop. It stops if odom goes stale (> 0.3 s) or the base gets 15 cm off the curve. If no
+   curve is clear (the bottle is on the far side of the table), the old route takes over:
+   turn, drive straight, turn, with one waypoint around the table. Robots without velocity
+   control (the MuJoCo sim robot) always use that route. A bottle on the far side of a table is reached from the far side. If
    nothing is clear, it stops and says so instead of pushing into the table. Long trips
    across a room still belong to Nav2.
    Before any base move the gripper is folded in at a carrying height (0.5 m): unfolded it
@@ -97,7 +108,8 @@ The fixed-spot handoff only reached to a spot you measured. Now:
 
 Safety on the robot: it asks before moving; it refuses if not homed or the run-stop is
 pressed; it stops on Ctrl-C, the run-stop, a driver error or a stuck motion. Base moves
-are short: turning in place and driving straight under 1 m. Longer trips belong to Nav2.
+are short: one curve of about a meter (or turning in place and driving straight under 1 m).
+Longer trips belong to Nav2.
 
 ## Problem variations: which detector for which bottle
 
@@ -177,7 +189,7 @@ ros2 topic echo /bottle/state                                              #   w
    against a tape measure. `cameras.*.fps` shows each detector's real speed.
 2. `ros2 run water_bottle_robot pickup_ros --stop-after search`: the head looks around
    until it finds the bottle, and reports where.
-3. `--stop-after place`: the base turns and drives to line up, then stops.
+3. `--stop-after place`: the base curves in beside the bottle to line up, then stops.
 4. `--stop-after reach`: the arm goes to the grasp point with the gripper open, then
    pulls back without closing.
 5. The full pickup: `pickup_ros --bottle bottle.yaml`.

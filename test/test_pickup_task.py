@@ -102,6 +102,19 @@ class FakeRobot(PickupRobot):
     def base_pose(self):
         return tuple(self.pose)
 
+    drives_velocity = True
+    vel = (0.0, 0.0)
+    velocity_drives = 0          # how many velocity drives were started (smooth paths)
+
+    def drive_velocity(self, v, w):
+        if self.vel == (0.0, 0.0) and not getattr(self, "_driving", False):
+            self.velocity_drives += 1
+        self._driving = True
+        self.vel = (float(v), float(w))
+
+    def stop_base(self):
+        self.vel, self._driving = (0.0, 0.0), False
+
     def look_at(self, point_base, speed=1.0):
         self.targets["head_pan"] = math.atan2(point_base[1], point_base[0])
         self.pan_speed = None
@@ -125,6 +138,10 @@ class FakeRobot(PickupRobot):
 
     def _step(self):
         self.t += self.dt
+        v, w = self.vel
+        self.pose[0] += v * self.dt * math.cos(self.pose[2])
+        self.pose[1] += v * self.dt * math.sin(self.pose[2])
+        self.pose[2] += w * self.dt
         for k, v in self.targets.items():
             sp = getattr(self, "pan_speed", None) if k == "head_pan" else None
             if sp:
@@ -360,3 +377,23 @@ def test_a_real_bottle_is_confirmed_quickly():
     r = FakeRobot((0.2, 1.0, 0.88))
     found, t, res = _search_time(r, "sweep")
     assert found and not any(n == "REJECT" for n, _ in res.log)
+
+
+def test_places_the_base_with_one_smooth_curve_next_to_a_table():
+    """With an obstacle map and a velocity-driven base: survey, one curve to a clear grasp pose
+    beside the table (no turn-drive-turn), then the pickup."""
+    from water_bottle_robot.perception.occupancy import LocalMap
+    import sys
+    sys.path.insert(0, __file__.rsplit("/", 1)[0])
+    from test_perception import _table_points
+    r = FakeRobot((1.40, 0.6, 0.88))
+    grid = LocalMap(center=(1.0, 0.0))
+    grid.add_points(_table_points(1.75, 0.6, 0.8, 2.0, 0.74), ignore=[(1.40, 0.6)])     # near edge x = 1.35
+    r.obstacle_map = lambda: grid
+    res = run(r)
+    assert res.ok, res.log[-6:]
+    names = [n for n, _ in res.log]
+    assert "PATH" in names and "ROUTE" not in names
+    assert r.velocity_drives >= 1 and not [m for m in r.base_moves if m[0] == "drive"]
+    x, y, yaw = r.pose
+    assert x < 1.35 and grid.free_footprint(x, y, yaw)            # stopped beside the table, not in it

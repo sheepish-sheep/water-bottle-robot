@@ -191,3 +191,57 @@ def test_obstacle_map_survives_the_ros_message():
     back = map_from_msg(map_to_msg(g, "odom"))
     assert (back.occupied() == g.occupied()).all()
     assert back.free_footprint(0.0, 0.0, 0.0) and not back.free_footprint(1.6, 0.2, 0.0)
+
+
+def test_velocity_drive_uses_navigation_mode_and_always_switches_back(ros, monkeypatch):
+    """drive_velocity: navigation mode once, a Twist per call on /stretch/cmd_vel; stop_base: zero
+    twist + position mode. Stale odom stops it. halt() stops a velocity drive too."""
+    pytest.importorskip("hello_helpers.gripper_conversion")
+    import sys
+    sys.path.insert(0, __file__.rsplit("/", 1)[0])
+    from test_handoff_ros import FakeNode
+    from water_bottle_robot.manipulation import pickup_ros
+    from water_bottle_robot.manipulation.handoff_real import Abort
+
+    node = FakeNode()
+    real = rclpy.create_node("vel_test")
+    node.get_clock = real.get_clock
+    calls, sent = [], []
+
+    def service(mode):
+        def call_async(req):
+            calls.append(mode)
+            return types.SimpleNamespace(done=lambda: True, result=lambda: types.SimpleNamespace(success=True))
+        return types.SimpleNamespace(call_async=call_async)
+    node.switch_to_navigation_mode_service = service("navigation")
+    node.switch_to_position_mode_service = service("position")
+    node.create_publisher = lambda typ, topic, depth: types.SimpleNamespace(
+        publish=lambda m: sent.append((topic, m.linear.x, m.angular.z)))
+
+    def odom(age=0.0):
+        t = tf_msg("odom", "base_link", (0.0, 0.0, 0.0))
+        now = real.get_clock().now().nanoseconds * 1e-9 - age
+        t.header.stamp.sec, t.header.stamp.nanosec = int(now), int((now % 1) * 1e9)
+        node.tf2_buffer = tf2_ros.Buffer()                 # only this transform (the latest wins otherwise)
+        node.tf2_buffer.set_transform(t, "test")
+
+    odom()
+    rr = pickup_ros.RosPickupRobot(node)
+    rr.drive_velocity(0.1, 0.2)
+    rr.drive_velocity(0.1, 0.3)
+    assert calls == ["navigation"] and sent[-1] == ("/stretch/cmd_vel", 0.1, 0.3)
+    rr.stop_base()
+    assert calls == ["navigation", "position"] and sent[-1][1:] == (0.0, 0.0)
+    rr.stop_base()                                         # twice is fine: no second mode switch
+    assert calls == ["navigation", "position"]
+
+    odom(age=1.0)                                          # odom stopped updating
+    with pytest.raises(Abort):
+        rr.drive_velocity(0.1, 0.0)
+    assert calls[-1] == "position" and sent[-1][1:] == (0.0, 0.0)
+
+    odom()
+    rr.drive_velocity(0.05, 0.0)
+    rr.halt()
+    assert calls[-1] == "position" and sent[-1][1:] == (0.0, 0.0) and node.stopped == 1
+    real.destroy_node()

@@ -12,8 +12,10 @@ both cameras. Same task logic as the MuJoCo sim (pickup_task.py).
 
 Safety as in handoff_ros: it asks before moving, refuses when not homed or
 run-stopped, stops on Ctrl-C / the run-stop / a driver error / a stuck motion.
-The base only makes short local moves (turn in place, drive straight < 1 m):
-clear the area; long trips belong to Nav2 (navigation/).
+The base only makes short local moves (a smooth curve of about a meter, driven by
+velocity in the driver's navigation mode, or turn in place / drive straight < 1 m):
+clear the area; long trips belong to Nav2 (navigation/). It goes back to position mode
+after every curve, and on any stop.
 """
 import argparse
 import json
@@ -131,6 +133,69 @@ class RosPickupRobot(RosRobot, PickupRobot):
         handle = self._send({"rotate_mobile_base": (float(angle), float(speed))})
         self.base_future = handle.get_result_async()
         self._start_base_goal("turn", angle, speed)
+
+    # --- base, by velocity (smooth paths): the driver's navigation mode, Twist on /stretch/cmd_vel ---
+    drives_velocity = True
+    ODOM_MAX_AGE = 0.3           # s: stop if odom is older than this while driving by velocity
+    _nav_mode = False
+    _cmd_vel = None
+
+    def odom_age(self):
+        import rclpy.time
+        try:
+            tf = self.node.tf2_buffer.lookup_transform("odom", "base_link", rclpy.time.Time())
+        except Exception:
+            return float("inf")
+        stamp = tf.header.stamp.sec + tf.header.stamp.nanosec * 1e-9
+        return self.node.get_clock().now().nanoseconds * 1e-9 - stamp
+
+    def _switch_mode(self, mode, timeout=3.0):
+        """The driver's /switch_to_<mode>_mode, waiting at most `timeout` (HelloNode's own helpers
+        wait forever). Raises Abort if it doesn't answer or refuses."""
+        from std_srvs.srv import Trigger
+        cli = getattr(self.node, f"switch_to_{mode}_mode_service")
+        fut = cli.call_async(Trigger.Request())
+        t0 = time.time()
+        while not fut.done() and time.time() - t0 < timeout:
+            time.sleep(0.02)
+        if not fut.done() or fut.result() is None or not fut.result().success:
+            raise Abort(f"the driver didn't switch to {mode} mode")
+
+    def _twist(self, v, w):
+        from geometry_msgs.msg import Twist
+        if self._cmd_vel is None:
+            self._cmd_vel = self.node.create_publisher(Twist, "/stretch/cmd_vel", 1)
+        msg = Twist()
+        msg.linear.x, msg.angular.z = float(v), float(w)
+        self._cmd_vel.publish(msg)
+
+    def drive_velocity(self, v, w):
+        """One velocity command (the driver stops the base 0.5 s after the last one). Switches the
+        driver to navigation mode on the first call; stop_base switches back."""
+        if not self._nav_mode:
+            self.flush()
+            self._nav_mode = True              # (set first: a failed switch still gets switched back)
+            self._switch_mode("navigation")
+        age = self.odom_age()
+        if age > self.ODOM_MAX_AGE:
+            self.stop_base()
+            raise Abort(f"odom is {age:.2f} s old while driving: stopped the base")
+        self._twist(v, w)
+
+    def stop_base(self):
+        if self._cmd_vel is not None:
+            for _ in range(3):
+                self._twist(0.0, 0.0)
+        if self._nav_mode:
+            self._nav_mode = False
+            self._switch_mode("position")
+
+    def halt(self):
+        try:
+            self.stop_base()
+        except Exception as e:
+            print("halt: stopping the base:", e)
+        super().halt()
 
     # --- head ---
     def look_at(self, point_base, speed=1.0):
@@ -366,6 +431,10 @@ def main(argv=None):
         robot.halt()
         return 4
     finally:
+        try:
+            robot.stop_base()            # never leave the driver in navigation mode with a twist pending
+        except Exception as e:
+            print("stopping the base:", e)
         log_file.close()
         print("log:", log_path, flush=True)
         shutdown_ros(node)

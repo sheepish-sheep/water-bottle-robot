@@ -11,7 +11,8 @@ Skills (each a generator; they compose):
                until the tracker has the bottle
   localize     keep the head on it until the estimate is good enough to plan with
   place_base   put the bottle on the arm's line at a comfortable reach: turn in place
-               if that's enough, else turn-drive-turn. The head keeps tracking it.
+               if that's enough, else one smooth curve to a clear grasp pose on the
+               obstacle map (base_path.py), else turn-drive-turn. The head keeps tracking it.
   reach        raise + unfold, then extend the arm in steps, re-planning from the fused
                estimate every step (the gripper camera takes over close up): small base
                moves fix the side error, the arm target follows the distance. Last few
@@ -73,6 +74,8 @@ class PickupConfig:
                                                  # first (longer stands back: bottle further onto a table)
     turn_speed: float = 0.4                      # rad/s
     use_map: bool = True                         # plan the base route on the robot's obstacle map, if it has one
+    smooth_place: bool = True                    # one curve to the grasp pose, followed on odom (base_path.py),
+                                                 # on robots that drive by velocity; else turn-drive-turn
     survey_dwell: float = 0.45                   # s per head pose when mapping around the bottle
     drive_speed: float = 0.12                    # m/s
     # reach (closed loop)
@@ -390,9 +393,25 @@ def survey(ctx: Ctx, v):
     yield from ctx.settle(4.0)
 
 
+def drive_smooth(ctx: Ctx, path):
+    """Follow a base_path.Path with base velocities, the head on the bottle."""
+    from water_bottle_robot.manipulation.base_path import PathAborted, follow_path
+    r, c = ctx.robot, ctx.cfg
+    ctx.note("PATH", path.describe())
+    yield from stow_for_driving(ctx)
+    try:
+        err, err_yaw = yield from ctx.wait(follow_path(r, path, c.drive_speed, c.turn_speed))
+    except PathAborted as e:
+        raise TaskFailed(f"stopped on the way to the bottle: {e}")
+    ctx.note("ARRIVED", f"{err * 100:.1f} cm, {math.degrees(err_yaw):.1f} deg from the grasp pose")
+
+
 def place_base_mapped(ctx: Ctx, v, grid):
-    """Plan a clear route to a grasp pose with the obstacle map (any side of a table). Returns
-    True if it drove one, False if the map shows no need / no route (caller falls back)."""
+    """Plan a clear way to a grasp pose with the obstacle map (any side of a table): one smooth
+    curve if the robot drives by velocity and one is clear, else turn-drive-turn with at most
+    one waypoint (that also gets AROUND a table). Returns True if it drove, False if there's
+    no clear way (caller falls back)."""
+    from water_bottle_robot.manipulation.base_path import plan_smooth_path
     from water_bottle_robot.perception.occupancy import plan_base_route
     r, c, kin, lim = ctx.robot, ctx.cfg, ctx.cfg.kin, ctx.cfg.lim
     yield from survey(ctx, v)
@@ -401,6 +420,12 @@ def place_base_mapped(ctx: Ctx, v, grid):
     b = to_odom(pose, v.position)
     arms = [c.reach_arm] + [a for a in c.place_arms if a != c.reach_arm]
     reach = [-(kin.gy0 - a + lim.grasp_depth) for a in arms]     # base center -> bottle along -y
+    if c.smooth_place and r.drives_velocity:
+        path = plan_smooth_path(grid, b, pose, reach)
+        if path is not None:
+            yield from drive_smooth(ctx, path)
+            return True
+        ctx.note("NO_PATH", "no clear smooth curve: trying turn-drive-turn")
     route = plan_base_route(grid, b, pose, reach)
     if route is None:
         ctx.note("NO_ROUTE", "the obstacle map shows no clear spot to grasp from: going straight")

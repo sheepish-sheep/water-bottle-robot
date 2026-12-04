@@ -52,7 +52,7 @@ export an OpenVINO model on the robot with `export_detector`, and keep `"numpy<2
 - A table **60–80 cm** high, with the bottle standing upright **8–18 cm from an edge** the robot
   can drive up to. It can be on any side: the robot maps the table and drives around it.
 - The robot **1–2 m** from the table, facing anywhere, with **1.5 m clear around it**. Base
-  moves are short: turning in place and driving straight for under a meter.
+  moves are short: one curve of about a meter, or turning in place and driving straight.
 - No other bottles in view, and nothing green in the room behind the table.
 - Home the robot (`stretch_robot_home.py`) and make sure the run-stop is released. Keep a
   hand on the run-stop for every stage from 4.3 on.
@@ -73,7 +73,7 @@ env vars, default `bottle.yaml` and 0.3). Every stage that moves asks you to typ
 |---|---|---|
 | 4.1 | `scripts/robot_pickup.sh check` | nothing: topics and rates, odom, homed/run-stop, where the bottle is |
 | 4.2 | `scripts/robot_pickup.sh search` | travel pose, head scan, base turns in place |
-| 4.3 | `scripts/robot_pickup.sh place` | + drives next to the bottle |
+| 4.3 | `scripts/robot_pickup.sh place` | + drives next to the bottle (one curve, velocity control) |
 | 4.4 | `scripts/robot_pickup.sh reach` | + lift and arm to the bottle, gripper open, back |
 | 4.5 | `scripts/robot_pickup.sh full` | the whole pickup |
 
@@ -105,8 +105,12 @@ detector's speed: the band and the markers both run well above 10 fps.
 until it finds the bottle and prints where it is. If the head can't see it, the base turns
 in place 120° and scans again (twice at most).
 
-**4.3 Place the base** (the base turns and drives). It maps around
-the bottle, picks an approach side, drives there, and stops with the bottle beside it.
+**4.3 Place the base** (the base drives). It maps around the bottle, picks a grasp pose,
+and drives there in one smooth curve (`PATH` in the log: its length, and any turn in place
+at the ends), ending with the arm pointing at the bottle (`ARRIVED`: how far off). The curve
+is driven by velocity: the driver switches to navigation mode for it and back to position
+mode afterwards, also on Ctrl-C or an abort. It stops if odom stops updating or the base
+slips 15 cm off the curve. If no curve is clear it falls back to turn, drive, turn (`ROUTE`).
 
 **4.4 Reach without grasping.** The lift goes to the grasp height,
 the arm extends to the bottle with the gripper open, then pulls back without closing.
@@ -120,7 +124,8 @@ Record a bag of the cameras for offline tuning:
 ## What it does, and what to expect
 
 `STOW` (travel pose: lift 0.40 m, wrist folded in) → `SEARCH` (head scan, then a base turn) →
-`SURVEY` (maps the table) → `ROUTE` (drives, with at most one waypoint around the table) →
+`SURVEY` (maps the table) → `PATH` (one curve beside the table; else `ROUTE`: turn, drive,
+turn, with at most one waypoint around it) →
 `PREPARE` (lift to the grasp height) → `REACH` (one smooth extension, re-aimed by the cameras) →
 `FINAL` (gripper camera confirms) → `GRASP` → `VERIFY` (lift 3 cm; the head checks that the
 band rose with the gripper) → `LIFT` → `RETRACT`. A miss backs off and retries, up to 3 times.
@@ -131,6 +136,10 @@ In the sim, a pickup takes about 80 s.
 - The robot stops on Ctrl-C, the run-stop, a driver error, or a joint that doesn't reach its
   goal in time. It refuses to start if it isn't homed or the run-stop is pressed.
 - **"no odom -> base_link transform"**: the driver was started without `broadcast_odom_tf:=True`.
+- **Stopped during place with "odom is ... s old" or "cm off the path"**: the base stopped
+  itself (and is back in position mode). Check the driver is running and nothing pushed it.
+- **"the driver didn't switch to navigation mode"**: the driver is busy or refused; nothing
+  drove. Restart the stage.
 - **"the localizer is tracking in 'base_link'"**: the localizer started before odom existed. Restart it.
 - **Never finds it**: look at `/bottle/debug/head`. If the band isn't outlined, the hue range or
   the light is off (glossy tape reflects white). Try `band.min_saturation: 70`.
