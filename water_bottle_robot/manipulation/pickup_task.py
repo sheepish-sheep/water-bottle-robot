@@ -48,7 +48,14 @@ class PickupConfig:
     kin: Kinematics = field(default_factory=Kinematics)
     lim: Limits = field(default_factory=Limits)
     # search
-    search_tilts: tuple = (-0.5, -0.8, -0.25)    # rad, rows of the head scan
+    search_mode: str = "sweep"                   # sweep: pan continuously, stop on the first sighting
+                                                 # grid: the old stop-and-look scan
+    sweep_speed: float = 0.5                     # rad/s: at 15 Hz a frame every 0.033 rad, the view is
+                                                 # ~0.7 rad wide; blur ~9 px at 20 ms exposure (the band
+                                                 # survives it; markers are for close up anyway)
+    sweep_tilts: tuple = (-0.45, -0.8)           # rad: -0.45 covers table tops 0.4 m .. the horizon from
+                                                 # the 1.3 m camera (69 deg tall view); -0.8 for near/low
+    search_tilts: tuple = (-0.5, -0.8, -0.25)    # rad, rows of the grid scan
     search_pan_step: float = 0.55                # rad (~ the head camera's horizontal view)
     search_pan_range: tuple = (-3.4, 1.6)        # rad, inside the head's range (-4.04 .. 1.73)
     search_dwell: float = 0.7                    # s per head pose
@@ -128,7 +135,72 @@ class Ctx:
 # ------------------------------------------------------------------ skills
 
 def search(ctx: Ctx):
-    """Scan with the head until the bottle is seen. Returns True if found."""
+    """Find the bottle with the head camera. Returns True if found."""
+    if ctx.cfg.search_mode == "grid":
+        return (yield from search_grid(ctx))
+    return (yield from search_sweep(ctx))
+
+
+def _found(ctx, how):
+    v = ctx.robot.bottle()
+    ctx.note("FOUND", f"at {np.round(v.position, 2).tolist()} (base frame) by {list(v.sources)} {how}")
+    return True
+
+
+def _sweep_to(ctx, pan, tilt, timeout):
+    """Pan the head to `pan` at sweep speed; return True as soon as the bottle is seen (the head
+    stops there), False when it gets there without a sighting."""
+    r, c = ctx.robot, ctx.cfg
+    r.move("head_tilt", float(tilt), 2.0)
+    r.move("head_pan", float(pan), c.sweep_speed)
+    r.send()
+    t = 0.0
+    while t < timeout:
+        if r.bottle() is not None:
+            r.move("head_pan", r.joint("head_pan"), 2.0)      # stop here: it's in view
+            r.send()
+            return True
+        if abs(r.joint("head_pan") - pan) < 0.03 and abs(r.joint("head_tilt") - tilt) < 0.05:
+            return False
+        yield
+        t += r.dt
+    return False
+
+
+def search_sweep(ctx: Ctx):
+    """Continuous search: pan the head steadily across its range while the localizer runs on
+    every frame (~15 Hz), and stop at the first sighting. Per base heading: from where the head
+    points to the nearer end of the range, then back across all of it; one row per tilt. Much
+    quicker than stopping at each pose (~10 s per full sweep vs ~45-60 s for the grid)."""
+    r, c = ctx.robot, ctx.cfg
+    if r.bottle() is not None:
+        return True
+    ctx.phase("SEARCH")
+    lo, hi = c.search_pan_range
+    full = (hi - lo) / c.sweep_speed + 3.0
+    ctx.track = False
+    try:
+        for turn in range(c.search_base_turns + 1):
+            if turn:
+                ctx.note("SEARCH_TURN", f"turning the base {math.degrees(2 * math.pi / (c.search_base_turns + 1)):.0f} deg")
+                r.turn_base(2 * math.pi / (c.search_base_turns + 1), c.turn_speed)
+                yield from ctx.settle()
+                if r.bottle() is not None:
+                    return _found(ctx, "(after the turn)")
+            for k, tilt in enumerate(c.sweep_tilts):
+                here = min(max(r.joint("head_pan"), lo), hi)
+                ends = (lo, hi) if here - lo < hi - here else (hi, lo)     # nearer end first
+                for end in ends:
+                    if (yield from _sweep_to(ctx, end, tilt, full)):
+                        return _found(ctx, f"(sweep, tilt {tilt:.2f})")
+                # sweeps go one way at each tilt, so the next row continues from this end
+    finally:
+        ctx.track = True
+    return False
+
+
+def search_grid(ctx: Ctx):
+    """Scan with the head until the bottle is seen (stop and look at each pose). Returns True if found."""
     r, c = ctx.robot, ctx.cfg
     if r.bottle() is not None:
         return True

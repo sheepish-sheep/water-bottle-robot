@@ -73,6 +73,9 @@ class RosPickupRobot(RosRobot, PickupRobot):
         with self._lock:
             return self.grid
 
+    def send(self):
+        self.flush()
+
     def clear_obstacle_map(self):
         from std_srvs.srv import Trigger
         cli = getattr(self, "clear_map_client", None)

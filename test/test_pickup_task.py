@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from water_bottle_robot.manipulation.handoff_controller import Kinematics, Limits, Result
-from water_bottle_robot.manipulation.pickup_task import PickupConfig, pickup
+from water_bottle_robot.manipulation.pickup_task import Ctx, PickupConfig, pickup, search
 from water_bottle_robot.manipulation.robot_api import BottleView, PickupRobot
 
 KIN, LIM = Kinematics(), Limits()
@@ -69,6 +69,8 @@ class FakeRobot(PickupRobot):
 
     def move(self, joint, target, speed):
         self.targets[joint] = float(target)
+        if joint == "head_pan":
+            self.pan_speed = float(speed)        # the head pans at its commanded speed (sweeps)
 
     def set_gripper(self, opening):
         self.grip = opening
@@ -101,6 +103,7 @@ class FakeRobot(PickupRobot):
 
     def look_at(self, point_base, speed=1.0):
         self.targets["head_pan"] = math.atan2(point_base[1], point_base[0])
+        self.pan_speed = None
 
     def bottle(self):
         if not self.seen_t:
@@ -119,7 +122,12 @@ class FakeRobot(PickupRobot):
     def _step(self):
         self.t += self.dt
         for k, v in self.targets.items():
-            self.j[k] = v
+            sp = getattr(self, "pan_speed", None) if k == "head_pan" else None
+            if sp:
+                step = sp * self.dt
+                self.j[k] += max(-step, min(step, v - self.j[k]))
+            else:
+                self.j[k] = v
         if self.holding:
             # the bottle moves with the gripper (it's in it)
             if self.slips and self.j["lift"] > 0:
@@ -231,3 +239,47 @@ def test_no_clear_way_fails_cleanly():
     res = run(r)
     assert not res.ok and "no clear way" in res.reason
     assert r.base_moves == [] and r.j["arm"] == 0.0
+
+
+def _search_time(r, mode):
+    import dataclasses
+    cfg = dataclasses.replace(PickupConfig(), search_mode=mode)
+    res = Result()
+    ctx = Ctx(r, cfg, res)
+    gen = search(ctx)
+    t0 = r.t
+    try:
+        while True:
+            next(gen)
+            r._step()
+            r._update_seen()
+    except StopIteration as e:
+        return e.value, r.t - t0, res
+
+
+def test_sweep_finds_the_bottle_much_faster_than_the_grid():
+    # bottle behind-left: neither search starts facing it
+    sweep_found, sweep_t, res = _search_time(FakeRobot((-0.3, 1.2, 0.88)), "sweep")
+    grid_found, grid_t, _ = _search_time(FakeRobot((-0.3, 1.2, 0.88)), "grid")
+    assert sweep_found and grid_found
+    assert any(n == "FOUND" and "sweep" in s for n, s in res.log)
+    assert sweep_t < 12.0, sweep_t
+    assert sweep_t < 0.5 * grid_t, (sweep_t, grid_t)
+
+
+def test_sweep_stops_the_head_on_the_bottle():
+    r = FakeRobot((0.2, 1.0, 0.88))
+    found, _, _ = _search_time(r, "sweep")
+    assert found
+    ang = math.atan2(1.0, 0.2)
+    for _ in range(20):                       # the head was told to stop: it stays near the bottle
+        r._step()
+    d = (ang - r.j["head_pan"] + math.pi) % (2 * math.pi) - math.pi
+    assert abs(d) < r.head_fov
+
+
+def test_sweep_turns_the_base_and_gives_up_when_nothing_is_there():
+    r = FakeRobot((1.0, 0.2, 0.88), visible=False)
+    found, t, res = _search_time(r, "sweep")
+    assert not found
+    assert [m for m in r.base_moves if m[0] == "turn"] and t < 120

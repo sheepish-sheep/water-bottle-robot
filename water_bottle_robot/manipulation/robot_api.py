@@ -45,6 +45,11 @@ class PickupRobot(RobotInterface):
     """RobotInterface (move / set_gripper / joint / arm_effort / gripper_holding / waits)
     plus the pieces below. `move` also takes "head_pan" and "head_tilt"."""
 
+    def send(self):
+        """Send queued moves NOW, without waiting for them (for motions watched while they run,
+        like the head sweep). Robots that send each move immediately need nothing here."""
+        return None
+
     def base_pose(self):
         """(x, y, yaw) of the base in odom."""
         raise NotImplementedError
