@@ -141,6 +141,15 @@ class LocalMap:
         """Can the base turn in place at (x, y)? (its sweep is a circle)"""
         return not self._lookup(self._turn_grid(margin, occ), [x], [y])[0]
 
+    def free_rotation(self, x, y, yaw_from, yaw_to, margin=0.04, occ=None, step=math.radians(5)):
+        """Can the base turn in place at (x, y) from yaw_from to yaw_to (the shorter way, as
+        drive_route turns)? Checks the footprint along the arc it sweeps, not the full circle:
+        next to a table the full circle is blocked though a quarter turn fits."""
+        occ = self.occupied() if occ is None else occ
+        d = (yaw_to - yaw_from + math.pi) % (2 * math.pi) - math.pi
+        n = max(1, int(math.ceil(abs(d) / step)))
+        return all(self.free_footprint(x, y, yaw_from + d * k / n, margin=margin, occ=occ) for k in range(n + 1))
+
     def _turn_grid(self, margin, occ):
         key = (margin, id(occ))
         if getattr(self, "_tg_key", None) != key:
@@ -181,44 +190,53 @@ def _turn_cost(a, b):
     return abs((b - a + math.pi) % (2 * math.pi) - math.pi)
 
 
-def plan_base_route(grid, bottle_xy, robot_pose, reach, step_deg=15, via_radii=(0.9, 1.3, 1.7), via_step_deg=20):
+def plan_base_route(grid, bottle_xy, robot_pose, reach, step_deg=15, via_radii=(0.9, 1.3, 1.7), via_step_deg=20,
+                    reach_cost=1.0):
     """Where to put the base, and how to get there: a list of waypoints (x, y) to drive
     through (turn to face each, drive straight) ending at the grasp pose (x, y, yaw).
     Tries every approach direction around the bottle; if the straight drive there is
     blocked (the bottle is across the table), one waypoint around the obstacle.
-    Returns (waypoints, final_pose) or None. Cost: driving distance + turning."""
+    `reach` (m, base center to the bottle) is one value or several, preferred first: a longer
+    one stands the base further back, for a bottle further onto the table. Each extra meter
+    costs `reach_cost`. Returns (waypoints, final_pose) or None. Cost: driving distance + turning."""
     occ = grid.occupied()
     rx, ry, ryaw = robot_pose
     bx, by = bottle_xy
+    reaches = [reach] if np.isscalar(reach) else list(reach)
     vias = [(bx + r * math.cos(math.radians(a)), by + r * math.sin(math.radians(a)))
             for r in via_radii for a in range(0, 360, via_step_deg)]
     vias = [v for v in vias if grid.free_turn(v[0], v[1], occ=occ)]
     best, best_cost = None, float("inf")
-    for k in range(int(360 / step_deg)):
-        a = math.radians(k * step_deg)
-        x, y, yaw = grasp_pose_for(bottle_xy, a, reach)
-        if not grid.free_footprint(x, y, yaw, occ=occ) or not grid.free_turn(x, y, occ=occ):
-            continue
-        routes = []
-        if math.hypot(x - rx, y - ry) < 0.03 or grid.free_path((rx, ry, ryaw), (x, y), occ=occ):
-            routes.append([])
-        else:
-            for v in vias:
-                if grid.free_path((rx, ry, ryaw), v, occ=occ) and grid.free_path((v[0], v[1], 0.0), (x, y), occ=occ):
-                    routes.append([v])
-        for wps in routes:
-            pts = [(rx, ry)] + list(wps) + [(x, y)]
-            dist = sum(math.hypot(q[0] - p[0], q[1] - p[1]) for p, q in zip(pts, pts[1:]))
-            heading, turns = ryaw, 0.0
-            for p, q in zip(pts, pts[1:]):
-                if math.hypot(q[0] - p[0], q[1] - p[1]) > 0.03:
-                    h = math.atan2(q[1] - p[1], q[0] - p[0])
-                    turns += _turn_cost(heading, h)
-                    heading = h
-            turns += _turn_cost(heading, yaw)
-            cost = dist + 0.15 * turns
-            if cost < best_cost:
-                best, best_cost = (list(wps), (x, y, yaw)), cost
+    for rc in reaches:
+        for k in range(int(360 / step_deg)):
+            a = math.radians(k * step_deg)
+            x, y, yaw = grasp_pose_for(bottle_xy, a, rc)
+            if not grid.free_footprint(x, y, yaw, occ=occ):
+                continue
+            routes = []
+            if math.hypot(x - rx, y - ry) < 0.03 or grid.free_path((rx, ry, ryaw), (x, y), occ=occ):
+                routes.append([])
+            else:
+                for v in vias:
+                    if grid.free_path((rx, ry, ryaw), v, occ=occ) and \
+                            grid.free_path((v[0], v[1], 0.0), (x, y), occ=occ):
+                        routes.append([v])
+            for wps in routes:
+                pts = [(rx, ry)] + list(wps) + [(x, y)]
+                dist = sum(math.hypot(q[0] - p[0], q[1] - p[1]) for p, q in zip(pts, pts[1:]))
+                heading, turns = ryaw, 0.0
+                for p, q in zip(pts, pts[1:]):
+                    if math.hypot(q[0] - p[0], q[1] - p[1]) > 0.03:
+                        h = math.atan2(q[1] - p[1], q[0] - p[0])
+                        turns += _turn_cost(heading, h)
+                        heading = h
+                # the last turn, at the grasp pose next to the table: only the arc it sweeps
+                if not grid.free_rotation(x, y, heading, yaw, occ=occ):
+                    continue
+                turns += _turn_cost(heading, yaw)
+                cost = dist + 0.15 * turns + reach_cost * abs(rc - reaches[0])
+                if cost < best_cost:
+                    best, best_cost = (list(wps), (x, y, yaw)), cost
     return best
 
 

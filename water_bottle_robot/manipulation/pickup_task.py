@@ -66,6 +66,8 @@ class PickupConfig:
     reach_arm: float = 0.30                      # m: arm extension we place the base for (0.155..0.48)
     reach_band: tuple = (0.22, 0.38)             # m: no base move if the grasp arm falls in here (narrow:
                                                  # the head camera's distance can be a few cm off)
+    place_arms: tuple = (0.30, 0.34, 0.37)       # m: arm extensions the base may be placed for, preferred
+                                                 # first (longer stands back: bottle further onto a table)
     turn_speed: float = 0.4                      # rad/s
     use_map: bool = True                         # plan the base route on the robot's obstacle map, if it has one
     survey_dwell: float = 0.45                   # s per head pose when mapping around the bottle
@@ -333,7 +335,8 @@ def place_base_mapped(ctx: Ctx, v, grid):
     v = r.bottle() or v
     pose = r.base_pose()
     b = to_odom(pose, v.position)
-    reach = -(kin.gy0 - c.reach_arm + lim.grasp_depth)            # base center -> bottle along -y
+    arms = [c.reach_arm] + [a for a in c.place_arms if a != c.reach_arm]
+    reach = [-(kin.gy0 - a + lim.grasp_depth) for a in arms]     # base center -> bottle along -y
     route = plan_base_route(grid, b, pose, reach)
     if route is None:
         ctx.note("NO_ROUTE", "the obstacle map shows no clear spot to grasp from: going straight")

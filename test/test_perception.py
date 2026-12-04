@@ -235,6 +235,25 @@ def test_planner_approaches_from_the_open_side_of_the_table():
     assert x2 < 1.2 and math.hypot(x2, y2) < 1.0
 
 
+def test_planner_needs_room_only_for_the_turn_it_makes():
+    """A long table with the bottle 25 cm in from the edge (the real robot's first runs): at
+    the grasp pose there's no room for a full 360 deg turn, but the quarter turn the base
+    actually makes fits. Planning used to demand the full circle and found nothing."""
+    from water_bottle_robot.perception.occupancy import LocalMap, plan_base_route
+    grid = LocalMap(center=(1.0, 0.0))
+    grid.add_points(_table_points(1.95, 0.0, 0.8, 2.4, 0.74), ignore=[(1.80, 0.0)])   # edge at x = 1.55
+    edge, bottle = 1.55, (1.80, 0.0)
+    occ = grid.occupied()
+    route = plan_base_route(grid, bottle, (0.0, 0.0, 0.0), reach=0.665)
+    assert route is not None
+    wps, (x, y, yaw) = route
+    assert grid.free_footprint(x, y, yaw) and not grid.free_turn(x, y, occ=occ)   # couldn't spin all the way
+    assert x < edge
+    # several arm extensions, preferred first: still the preferred one when it fits
+    route2 = plan_base_route(grid, bottle, (0.0, 0.0, 0.0), reach=[0.665, 0.705, 0.735])
+    assert route2 is not None and route2[1] == route[1]
+
+
 def test_planner_gives_up_when_boxed_in():
     from water_bottle_robot.perception.occupancy import LocalMap, plan_base_pose
     grid = LocalMap(center=(1.0, 0.0))
