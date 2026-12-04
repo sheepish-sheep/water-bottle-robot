@@ -19,8 +19,8 @@ def test_plan_limits():
 
 def test_tall_table_needs_room_to_unfold():
     assert "--table-edge" in make_plan(0.70, 0.91)[3]
-    assert "--table-edge" in make_plan(0.70, 0.91, table_edge=0.45)[3]   # hit the edge in sim
-    assert make_plan(0.70, 0.91, table_edge=0.50)[3] == ""
+    assert "--table-edge" in make_plan(0.75, 0.91, table_edge=0.55)[3]   # hit the edge in sim
+    assert make_plan(0.75, 0.91, table_edge=0.60)[3] == ""
 
 
 def run_fake(monkeypatch, dry_run):
@@ -53,10 +53,18 @@ def test_dry_run_never_closes_the_gripper(monkeypatch):
     assert robot.grip_cmd == "open"
 
 
+def test_wrist_unfolds_with_the_arm_out(monkeypatch):
+    """At arm 0 the gripper's swing can hit the lift's rail (seen on the robot)."""
+    node, _, _ = run_fake(monkeypatch, dry_run=True)
+    unfold = next(i for i, g in enumerate(node.goals) if "joint_wrist_yaw" in g)
+    arm = [g["wrist_extension"][0] for g in node.goals[:unfold] if "wrist_extension" in g]
+    assert arm[-1] == pytest.approx(0.10)
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("height, case", [
     (0.75, {}), (0.75, {"dry_run": True}), (0.80, {"table_edge": 0.30}), (0.75, {"bottle_error": (0.02, 0.0)}),
-    (0.91, {"table_edge": 0.50})])
+    (0.91, {"table_edge": 0.60, "distance": 0.75})])
 def test_sim(height, case):
-    out = simulate(0.70, height, **case)
+    out = simulate(**{"distance": 0.70, "table_height": height, **case})
     assert out["passed"], out

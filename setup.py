@@ -12,6 +12,7 @@ setup(
         ("share/ament_index/resource_index/packages", ["resource/" + PKG]),
         ("share/" + PKG, ["package.xml"]),
         ("share/" + PKG + "/launch", glob("launch/*.launch.py")),
+        ("share/" + PKG + "/config", glob("config/*.yaml") + glob("config/*.rviz")),
     ],
     install_requires=["setuptools"],
     extras_require={"test": ["pytest"]},
@@ -20,6 +21,8 @@ setup(
     license="TODO: License declaration",
     entry_points={
         "console_scripts": [
+            "bottle_profile = water_bottle_robot.bottle_profile:main",
+            "bottle_watch = water_bottle_robot.tools.bottle_watch:main",
             # manipulation: bottle handoff
             "handoff_sim = water_bottle_robot.manipulation.handoff_sim:main",
             "handoff_real = water_bottle_robot.manipulation.handoff_real:main",
@@ -32,6 +35,11 @@ setup(
             # perception
             "offered_bottle_detector = water_bottle_robot.perception.offered_bottle_detector:main",
             "gripper_bottle_detector = water_bottle_robot.perception.gripper_bottle_detector:main",
+            "bottle_localizer = water_bottle_robot.perception.bottle_localizer:main",
+            "pickup_ros = water_bottle_robot.manipulation.pickup_ros:main",
+            "pickup_sim = water_bottle_robot.sim.pickup_sim:main",
+            "export_detector = water_bottle_robot.tools.export_detector:main",
+            "collect_bottle_data = water_bottle_robot.tools.collect_bottle_data:main",
             # sim test tools
             "nav_goal_test = water_bottle_robot.tools.nav_goal_test:main",
             "contact_replay = water_bottle_robot.tools.contact_replay:main",

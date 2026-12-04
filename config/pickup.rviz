@@ -1,0 +1,89 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+  - Class: rviz_common/Views
+    Name: Views
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Grid
+      Enabled: true
+      Cell Size: 0.5
+      Plane Cell Count: 20
+      Reference Frame: <Fixed Frame>
+    - Class: rviz_default_plugins/RobotModel
+      Name: RobotModel
+      Enabled: true
+      Description Source: Topic
+      Description Topic:
+        Value: /robot_description
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+      Visual Enabled: true
+      Collision Enabled: false
+    - Class: rviz_default_plugins/Map
+      Name: Obstacles (head depth)
+      Enabled: true
+      Topic:
+        Value: /bottle/obstacles
+        Durability Policy: Volatile
+        Reliability Policy: Reliable
+      Color Scheme: costmap
+      Alpha: 0.6
+    - Class: rviz_default_plugins/PoseWithCovariance
+      Name: Bottle estimate
+      Enabled: true
+      Topic:
+        Value: /bottle/estimate
+        Durability Policy: Volatile
+        Reliability Policy: Reliable
+      Shape: Axes
+      Axes Length: 0.15
+      Axes Radius: 0.01
+      Covariance:
+        Value: true
+        Position:
+          Value: true
+          Color: 255; 50; 200
+          Alpha: 0.5
+          Scale: 3
+        Orientation:
+          Value: false
+    - Class: rviz_default_plugins/Image
+      Name: Head camera (debug)
+      Enabled: true
+      Topic:
+        Value: /bottle/debug/head
+        Durability Policy: Volatile
+        Reliability Policy: Reliable
+    - Class: rviz_default_plugins/Image
+      Name: Gripper camera (debug)
+      Enabled: true
+      Topic:
+        Value: /bottle/debug/gripper
+        Durability Policy: Volatile
+        Reliability Policy: Reliable
+  Enabled: true
+  Global Options:
+    Background Color: 48; 48; 48
+    Fixed Frame: odom
+    Frame Rate: 30
+  Name: root
+  Tools:
+    - Class: rviz_default_plugins/Interact
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/Select
+  Value: true
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Name: Current View
+      Target Frame: base_link
+      Distance: 3.5
+      Pitch: 0.6
+      Yaw: 3.6
+      Focal Point:
+        X: 0.5
+        Y: 0
+        Z: 0.5

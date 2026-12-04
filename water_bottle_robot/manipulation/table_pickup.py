@@ -29,12 +29,13 @@ import time
 from water_bottle_robot.manipulation.handoff_controller import (
     Kinematics, Limits, Result, grasp_height, plan_reach, run_handoff)
 
+UNFOLD_ARM = 0.10    # m: arm out this far before the gripper unfolds, or it can hit the lift's rail
 LIFT_OFF = 0.05      # m: raise the bottle this far before pulling the arm in
 
 # The gripper can't unfold above lift 0.75 m (it would hit the robot's head), so for a taller table it
 # swings out BELOW the table top and then rises. That needs the table's edge to be out of its way.
 TALL_TABLE = 0.80    # m
-TALL_TABLE_EDGE = 0.50   # m, middle of the base to the table's near edge (sim: hits at 0.45, clear at 0.48)
+TALL_TABLE_EDGE = 0.60   # m, middle of the base to the table's near edge (sim: hits at 0.55, clear at 0.60)
 
 
 def make_plan(distance, table_height, bottle_height=0.20, grasp_above=0.10, speed=0.5, table_edge=None):
@@ -44,7 +45,8 @@ def make_plan(distance, table_height, bottle_height=0.20, grasp_above=0.10, spee
     lim = dataclasses.replace(
         lim, lift_speed=lim.lift_speed * speed, arm_speed=lim.arm_speed * speed,
         arm_approach_speed=lim.arm_approach_speed * speed, wrist_speed=lim.wrist_speed * speed,
-        hand_clearance=grasp_above, take_lift=LIFT_OFF, release_wait=0.5)
+        hand_clearance=grasp_above, take_lift=LIFT_OFF, release_wait=0.5,
+        unfold_arm=UNFOLD_ARM)
     spot = {"axis_xy": (kin.gx, -distance), "hand_top_z": table_height, "top_z": table_height + bottle_height}
     if table_height > TALL_TABLE and (table_edge is None or table_edge < TALL_TABLE_EDGE):
         return kin, lim, spot, (
@@ -157,12 +159,15 @@ def run_on_robot(args, kin, lim, spot):
     from water_bottle_robot.manipulation import handoff_ros
     from water_bottle_robot.manipulation.handoff_real import (
         LOG_COLUMNS, Abort, confirm, hand_over_if_holding, new_log)
+    from water_bottle_robot.manipulation.pickup_ros import DRIVER_GOAL_TIMEOUT, set_driver_goal_timeout
 
     print("connecting to the driver (stretch_driver) ...")
     node, Bool = handoff_ros.make_node()
     log_path, log_file, log = new_log(LOG_COLUMNS[:5] + ["finger_rad", "arm_effort_pct"])
     robot = handoff_ros.RosRobot(node, spot, close_pct=args.close_pct, log=log)
     node.create_subscription(Bool, "/is_runstopped", lambda m: setattr(robot, "runstopped", bool(m.data)), 1)
+    homed = []
+    node.create_subscription(Bool, "/is_homed", lambda m: homed.append(bool(m.data)), 1)
     if args.camera:
         robot.enable_camera()
     try:
@@ -176,6 +181,11 @@ def run_on_robot(args, kin, lim, spot):
         if robot.runstopped:
             print("run-stop is pressed: release it and try again.")
             return 1
+        problem = handoff_ros.preflight(homed, args.camera, node.count_publishers("/gripper_bottle/point"))
+        if problem:
+            print(problem)
+            return 1
+        set_driver_goal_timeout(node, DRIVER_GOAL_TIMEOUT)   # slow moves take longer than the driver's 10 s
         node.switch_to_position_mode()
         if not confirm():
             return 0
@@ -208,6 +218,7 @@ def run_on_robot(args, kin, lim, spot):
         log_file.close()
         print("log:", log_path)
         node.destroy_node()
+        handoff_ros.shutdown_ros(node)
         if rclpy.ok():
             rclpy.shutdown()
 

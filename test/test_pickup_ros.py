@@ -1,0 +1,247 @@
+"""ROS plumbing for the two-camera pickup, without a robot or sim:
+
+- bottle_localizer: a camera image (a green sleeve, color detector) + camera_info + TF in,
+  /bottle/state out, at the right place in odom.
+- RosPickupRobot: base turns go to the driver as rotate_mobile_base goals; the localizer's
+  odom estimate comes back in base_link through TF; the head is pointed from TF.
+
+    python3 -m pytest test/test_pickup_ros.py -q      # needs ROS + ~/ament_ws sourced
+"""
+import json
+import math
+import time
+import types
+
+import numpy as np
+import pytest
+
+rclpy = pytest.importorskip("rclpy")
+tf2_ros = pytest.importorskip("tf2_ros")
+from geometry_msgs.msg import TransformStamped  # noqa: E402
+
+OPTICAL = (-0.5, 0.5, -0.5, 0.5)     # base_link -> a level camera looking along +x (optical frame)
+
+
+def tf_msg(parent, child, xyz, q=(0, 0, 0, 1)):
+    t = TransformStamped()
+    t.header.frame_id, t.child_frame_id = parent, child
+    t.transform.translation.x, t.transform.translation.y, t.transform.translation.z = (float(v) for v in xyz)
+    t.transform.rotation.x, t.transform.rotation.y, t.transform.rotation.z, t.transform.rotation.w = \
+        (float(v) for v in q)
+    return t
+
+
+@pytest.fixture
+def ros():
+    rclpy.init()
+    yield
+    rclpy.try_shutdown()
+
+
+def test_localizer_publishes_the_bottle_in_odom(ros):
+    import threading
+    from cv_bridge import CvBridge
+    from rclpy.executors import MultiThreadedExecutor
+    from sensor_msgs.msg import CameraInfo, Image
+    from std_msgs.msg import String
+    from water_bottle_robot.perception import bottle_localizer as bl
+
+    # a 4.7 cm green sleeve 0.6 m ahead of a level camera that sits 1 m up, 0.2 m ahead of base_link;
+    # base_link is at (2, 1) in odom, turned 90 deg left
+    W, H, f, z, D = 424, 240, 300.0, 0.6, 0.047
+    half = f * math.tan(math.asin((D / 2) / z))
+    img = np.zeros((H, W, 3), np.uint8)
+    img[80:160, int(W / 2 - half):int(W / 2 + half)] = (0, 200, 0)
+
+    def run_node():
+        argv = ["bottle_localizer", "--ros-args", "-p", "head.detector:=color:35-85", "-p", "gripper.enabled:=false",
+                "-p", f"diameter:={D}", "-p", "head.image_topic:=/t/image", "-p", "head.info_topic:=/t/info",
+                "-p", "head.depth_topic:=''"]
+        bl.main(argv)
+    # bl.main calls rclpy.init itself: give it its own context by shutting down ours first
+    rclpy.shutdown()
+    th = threading.Thread(target=run_node, daemon=True)
+    th.start()
+    time.sleep(2.0)
+    ctx = rclpy.context.Context()
+    rclpy.init(context=ctx)
+    helper = rclpy.create_node("helper", context=ctx)
+    states = []
+    helper.create_subscription(String, "/bottle/state", lambda m: states.append(json.loads(m.data)), 10)
+    pub_img = helper.create_publisher(Image, "/t/image", 10)
+    pub_info = helper.create_publisher(CameraInfo, "/t/info", 10)
+    stat = tf2_ros.StaticTransformBroadcaster(helper)
+    s2 = math.sqrt(0.5)
+    stat.sendTransform([tf_msg("odom", "base_link", (2.0, 1.0, 0.0), (0, 0, s2, s2)),
+                        tf_msg("base_link", "cam_optical", (0.2, 0.0, 1.0), OPTICAL)])
+    info = CameraInfo(width=W, height=H)
+    info.header.frame_id = "cam_optical"
+    info.k = [f, 0.0, (W - 1) / 2, 0.0, f, (H - 1) / 2, 0.0, 0.0, 1.0]
+    msg = CvBridge().cv2_to_imgmsg(img, "bgr8")
+    msg.header.frame_id = "cam_optical"
+    ex = MultiThreadedExecutor(context=ctx)
+    ex.add_node(helper)
+    t0 = time.time()
+    while time.time() - t0 < 15.0 and not any(s.get("seen") for s in states):
+        pub_info.publish(info)
+        pub_img.publish(msg)
+        ex.spin_once(timeout_sec=0.05)
+    seen = [s for s in states if s.get("seen")]
+    helper.destroy_node()
+    rclpy.shutdown(context=ctx)
+    assert seen, states[-1:] if states else "no /bottle/state"
+    s = seen[-1]
+    assert s["frame"] == "odom" and "head" in s["sources"]
+    # camera at odom (2, 1.2, 1) looking along odom +y (base turned 90 deg): the bottle 0.6 m further along +y
+    assert s["position"][0] == pytest.approx(2.0, abs=0.02)
+    assert s["position"][1] == pytest.approx(1.2 + 0.6, abs=0.04)
+    assert s["cameras"]["head"]["fps"] >= 0
+
+
+def test_ros_pickup_robot_turns_reads_and_looks(ros, monkeypatch):
+    pytest.importorskip("hello_helpers.gripper_conversion")
+    import sys
+    sys.path.insert(0, __file__.rsplit("/", 1)[0])
+    from test_handoff_ros import FakeNode
+    from water_bottle_robot.manipulation import pickup_ros
+
+    node = FakeNode()
+    node.pos.update({"joint_head_pan": 0.0, "joint_head_tilt": 0.0})
+    node.NAMES = FakeNode.NAMES + ["joint_head_pan", "joint_head_tilt"]
+    buf = tf2_ros.Buffer()
+    s2 = math.sqrt(0.5)
+    zero = rclpy.time.Time().to_msg()
+    for t in (tf_msg("odom", "base_link", (2.0, 1.0, 0.0), (0, 0, s2, s2)),
+              tf_msg("base_link", "link_head_pan", (0.0, 0.0, 1.3)),
+              tf_msg("base_link", "link_head_tilt", (0.0, 0.0, 1.35))):
+        t.header.stamp = zero
+        buf.set_transform_static(t, "test")
+    node.tf2_buffer = buf
+    rr = pickup_ros.RosPickupRobot(node)
+
+    rr.turn_base(math.radians(30), 0.3)
+    assert node.goals[-1] == {"rotate_mobile_base": (pytest.approx(math.radians(30)), 0.3)}
+    assert rr.base_future is not None
+    assert rr.base_pose() == pytest.approx((2.0, 1.0, math.pi / 2))
+
+    # the localizer says the bottle is at odom (2, 2, 0.9): 1 m ahead of the base (it faces +y)
+    rr.on_state(types.SimpleNamespace(data=json.dumps(
+        {"frame": "odom", "seen": True, "position": [2.0, 2.0, 0.9], "cov": np.eye(3).tolist(), "age": 0.1,
+         "sources": {"head": 0.1}, "n": 5, "generation": 2})))
+    v = rr.bottle()
+    assert v.position == pytest.approx((1.0, 0.0, 0.9), abs=1e-6)
+    assert v.generation == 2 and v.seen_by("head")
+
+    rr.look_at(v.position)                                           # sent at once, no flush needed
+    g = node.goals[-1]
+    assert g["joint_head_pan"][0] == pytest.approx(0.0, abs=1e-6)                       # straight ahead
+    assert g["joint_head_tilt"][0] == pytest.approx(math.atan2(0.9 - 1.35, 1.0), abs=1e-6)   # looking down
+
+    t = time.time()
+    monkeypatch.setattr(pickup_ros.time, "time", lambda: t + 5.0)
+    assert rr.bottle() is None                                       # stale localizer output: not seen
+
+
+def test_base_moves_are_tracked_on_odom_not_the_drivers_early_ok(ros, monkeypatch):
+    """stretch_driver reports a base goal done as soon as it's commanded; the robot must wait
+    until odom shows it moved the distance AND stopped."""
+    pytest.importorskip("hello_helpers.gripper_conversion")
+    import sys
+    sys.path.insert(0, __file__.rsplit("/", 1)[0])
+    from test_handoff_ros import FakeNode
+    from water_bottle_robot.manipulation import handoff_ros, pickup_ros
+
+    clock = [100.0]
+    monkeypatch.setattr(handoff_ros.time, "time", lambda: clock[0])
+    node = FakeNode()
+    buf = tf2_ros.Buffer()
+    node.tf2_buffer = buf
+
+    def odom(x, yaw=0.0):
+        t = tf_msg("odom", "base_link", (x, 0.0, 0.0), (0, 0, math.sin(yaw / 2), math.cos(yaw / 2)))
+        t.header.stamp = rclpy.time.Time().to_msg()
+        buf.set_transform_static(t, "test")
+
+    odom(0.0)
+    rr = pickup_ros.RosPickupRobot(node)
+    rr.translate_base(0.20, 0.05)
+    assert not rr.motion_done()                      # the driver already said OK; odom hasn't moved
+    for x in (0.05, 0.12, 0.19, 0.2):
+        clock[0] += 0.3
+        odom(x)
+        assert not rr.motion_done()                  # still moving
+    clock[0] += 0.3
+    assert rr.motion_done()                          # there and stopped
+
+    rr.turn_base(math.radians(90), 0.3)
+    clock[0] += 0.3
+    assert not rr.motion_done()
+    odom(0.2, math.radians(89.5))
+    clock[0] += 0.3
+    rr.motion_done()
+    clock[0] += 0.3
+    assert rr.motion_done()
+
+
+def test_obstacle_map_survives_the_ros_message():
+    pytest.importorskip("nav_msgs")
+    from water_bottle_robot.perception.occupancy import LocalMap, map_from_msg, map_to_msg
+    g = LocalMap(size=4.0, center=(1.0, -0.5))
+    g.add_points(np.array([[1.6, 0.2, 0.7]] * 3 + [[0.4, -1.1, 0.3]] * 3))
+    back = map_from_msg(map_to_msg(g, "odom"))
+    assert (back.occupied() == g.occupied()).all()
+    assert back.free_footprint(0.0, 0.0, 0.0) and not back.free_footprint(1.6, 0.2, 0.0)
+
+
+def test_velocity_drive_uses_navigation_mode_and_always_switches_back(ros, monkeypatch):
+    """drive_velocity: navigation mode once, a Twist per call on /stretch/cmd_vel; stop_base: zero
+    twist + position mode. Stale odom stops it. halt() stops a velocity drive too."""
+    pytest.importorskip("hello_helpers.gripper_conversion")
+    import sys
+    sys.path.insert(0, __file__.rsplit("/", 1)[0])
+    from test_handoff_ros import FakeNode
+    from water_bottle_robot.manipulation import pickup_ros
+    from water_bottle_robot.manipulation.handoff_real import Abort
+
+    node = FakeNode()
+    real = rclpy.create_node("vel_test")
+    node.get_clock = real.get_clock
+    calls, sent = [], []
+
+    def service(mode):
+        def call_async(req):
+            calls.append(mode)
+            return types.SimpleNamespace(done=lambda: True, result=lambda: types.SimpleNamespace(success=True))
+        return types.SimpleNamespace(call_async=call_async)
+    node.switch_to_navigation_mode_service = service("navigation")
+    node.switch_to_position_mode_service = service("position")
+    node.create_publisher = lambda typ, topic, depth: types.SimpleNamespace(
+        publish=lambda m: sent.append((topic, m.linear.x, m.angular.z)))
+
+    def odom(age=0.0):
+        t = tf_msg("odom", "base_link", (0.0, 0.0, 0.0))
+        now = real.get_clock().now().nanoseconds * 1e-9 - age
+        t.header.stamp.sec, t.header.stamp.nanosec = int(now), int((now % 1) * 1e9)
+        node.tf2_buffer = tf2_ros.Buffer()                 # only this transform (the latest wins otherwise)
+        node.tf2_buffer.set_transform(t, "test")
+
+    odom()
+    rr = pickup_ros.RosPickupRobot(node)
+    rr.drive_velocity(0.1, 0.2)
+    rr.drive_velocity(0.1, 0.3)
+    assert calls == ["navigation"] and sent[-1] == ("/stretch/cmd_vel", 0.1, 0.3)
+    rr.stop_base()
+    assert calls == ["navigation", "position"] and sent[-1][1:] == (0.0, 0.0)
+    rr.stop_base()                                         # twice is fine: no second mode switch
+    assert calls == ["navigation", "position"]
+
+    odom(age=1.0)                                          # odom stopped updating
+    with pytest.raises(Abort):
+        rr.drive_velocity(0.1, 0.0)
+    assert calls[-1] == "position" and sent[-1][1:] == (0.0, 0.0)
+
+    odom()
+    rr.drive_velocity(0.05, 0.0)
+    rr.halt()
+    assert calls[-1] == "position" and sent[-1][1:] == (0.0, 0.0) and node.stopped == 1
+    real.destroy_node()

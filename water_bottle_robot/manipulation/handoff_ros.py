@@ -41,7 +41,7 @@ class RosRobot(RobotInterface):
     JOINTS = {"lift": "joint_lift", "arm": "wrist_extension", "wrist_yaw": "joint_wrist_yaw",
               "wrist_pitch": "joint_wrist_pitch", "wrist_roll": "joint_wrist_roll"}
     GRIPPER = "joint_gripper_finger_left"
-    TOL = {"lift": 0.01, "arm": 0.01, "wrist_yaw": 0.05, "wrist_pitch": 0.05, "wrist_roll": 0.05}
+    TOL = {"lift": 0.015, "arm": 0.01, "wrist_yaw": 0.05, "wrist_pitch": 0.05, "wrist_roll": 0.05}
     STILL = {"lift": 0.005, "arm": 0.005}   # m/s; wrist joints use 0.05 rad/s
     GOAL_RETRY_S = 3.0
     REPLY_TIMEOUT_S = 3.0      # driver not answering for this long = it's gone
@@ -70,6 +70,11 @@ class RosRobot(RobotInterface):
         self.runstopped = False
         self._lock = threading.Lock()
         self.base_future = None    # result of the last base goal (translate), None = no base motion
+        # The driver reports a base goal done as soon as it has COMMANDED it (base joints have no
+        # joint state), so base moves are tracked on odom: (kind, start pose, amount, t0, expected s)
+        self.base_goal = None
+        self._base_last = None     # (time, pose) for "has it stopped"
+        self.results = []          # (goal, result future) of goals sent: the driver's verdict on each
         self.camera = None         # (seq, (x, y, z) in base_link, wall time) from /gripper_bottle/point
         self._cam_seq = 0
 
@@ -110,6 +115,51 @@ class RosRobot(RobotInterface):
         self.flush()
         handle = self._send({"translate_mobile_base": (float(dx), float(speed))})
         self.base_future = handle.get_result_async()
+        self._start_base_goal("drive", dx, speed)
+
+    def odom_pose(self):
+        """(x, y, yaw) of base_link in odom, or None (driver not publishing odom)."""
+        import rclpy.time
+        try:
+            tf = self.node.tf2_buffer.lookup_transform("odom", "base_link", rclpy.time.Time())
+        except Exception:
+            return None
+        q = tf.transform.rotation
+        return (tf.transform.translation.x, tf.transform.translation.y,
+                math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z)))
+
+    def _start_base_goal(self, kind, amount, speed):
+        expected = abs(amount) / max(1e-3, abs(speed)) + 1.0
+        self.base_goal = (kind, self.odom_pose(), float(amount), time.time(), expected)
+        self._base_last = None
+
+    BASE_TOL = {"drive": 0.015, "turn": math.radians(2.0)}
+
+    def base_done(self):
+        """Has the base reached its goal and stopped? On odom if there is one, else on time."""
+        if self.base_goal is None:
+            return True
+        kind, start, amount, t0, expected = self.base_goal
+        now = time.time()
+        pose = self.odom_pose()
+        if start is None or pose is None:
+            done = now - t0 > expected * 1.5           # no odom: a conservative timer
+        else:
+            if kind == "drive":
+                moved = (pose[0] - start[0]) * math.cos(start[2]) + (pose[1] - start[1]) * math.sin(start[2])
+            else:
+                moved = (pose[2] - start[2] + math.pi) % (2 * math.pi) - math.pi
+            still = False
+            if self._base_last is not None and now - self._base_last[0] > 0.2:
+                lp = self._base_last[1]
+                still = math.hypot(pose[0] - lp[0], pose[1] - lp[1]) < 0.002 and abs(pose[2] - lp[2]) < 0.003
+                self._base_last = (now, pose)
+            elif self._base_last is None:
+                self._base_last = (now, pose)
+            done = still and (abs(moved - amount) < self.BASE_TOL[kind] or now - t0 > expected * 2)
+        if done:
+            self.base_goal = None
+        return done
 
     # --- state (from /stretch/joint_states) ---
     def _js(self, name):
@@ -176,14 +226,17 @@ class RosRobot(RobotInterface):
             return
         pose = dict(self.pending)
         self.pending.clear()
-        speeds = [v for _, v in pose.values()]
-        if any(v is None for v in speeds):
-            if len(pose) > 1:
-                raise Abort(f"can't send joints with and without speeds in one goal: {pose}")
-            goal = {k: p for k, (p, _) in pose.items()}          # gripper alone: driver default speed
-        else:
-            goal = {k: (p, v) for k, (p, v) in pose.items()}     # every joint has an explicit speed
-        self._send(goal)
+        # A goal can't mix joints with and without speeds (a missing speed reaches the motors as
+        # "no limit"), so the speed-less ones (the gripper, at the driver's default speed) go first,
+        # as a goal of their own
+        plain = {k: p for k, (p, v) in pose.items() if v is None}
+        timed = {k: (p, v) for k, (p, v) in pose.items() if v is not None}
+        if plain:
+            self._send(plain)
+            if timed:
+                time.sleep(0.25)                                  # the driver rejects goals < 0.2 s apart
+        if timed:
+            self._send(timed)
 
     def _send(self, goal):
         """Send one goal, retrying while the driver rejects it. Returns the accepted goal handle."""
@@ -197,6 +250,7 @@ class RosRobot(RobotInterface):
                 time.sleep(0.01)
             handle = fut.result() if fut is not None else None
             if handle is not None and handle.accepted:
+                self.results.append((goal, handle.get_result_async()))
                 return handle
             if time.time() - t0 > self.GOAL_RETRY_S:
                 raise Abort(f"driver rejected the goal {goal} (is it in position mode?)")
@@ -218,17 +272,32 @@ class RosRobot(RobotInterface):
             print("halt: the driver didn't confirm the stop. USE THE RUN-STOP BUTTON.")
 
     # --- waiting ---
+    def check_results(self):
+        """Raise if the driver aborted a goal it had accepted (it then just doesn't move, so
+        without this all you'd see is a timeout). The reason is in its error_string."""
+        pending = []
+        for goal, fut in self.results:
+            if not fut.done():
+                pending.append((goal, fut))
+                continue
+            res = fut.result()
+            r = getattr(res, "result", None)
+            code = getattr(r, "error_code", 0)
+            if code != 0:
+                raise Abort(f"the driver refused the move {goal}: {getattr(r, 'error_string', '') or code}")
+        self.results = pending
+
     def motion_done(self):
+        self.check_results()
         if self.base_future is not None:
             if not self.base_future.done():
                 return False
             from action_msgs.msg import GoalStatus
             done, self.base_future = self.base_future.result(), None
-            res = done.result
-            # Out of time a few mm short is fine (ALIGN looks again); anything else (e.g. the
-            # wheels hit something) must not be retried.
-            if done.status != GoalStatus.STATUS_SUCCEEDED and res.error_code != res.PATH_TOLERANCE_VIOLATED:
-                raise Abort(f"the base move failed: {res.error_string or 'interrupted'}")
+            if done.status != GoalStatus.STATUS_SUCCEEDED:     # errors are caught by check_results above
+                raise Abort("the base move was interrupted")
+        if not self.base_done():
+            return False
         for j, tgt in self.targets.items():
             pos, vel, _ = self._js(self.JOINTS[j])
             if abs(pos - tgt) > self.TOL[j] or abs(vel) > self.STILL.get(j, 0.05):
@@ -275,6 +344,20 @@ class RosRobot(RobotInterface):
                                f"{self._js('wrist_extension')[2]:.2f}"])
 
 
+def shutdown_ros(node, wait=2.0):
+    """Stop ROS before Python exits. HelloNode spins in a DAEMON thread: exiting while it's
+    inside rclpy's C++ code ends in 'terminate called without an active exception' and an
+    'Aborted' exit, which made successful runs look like crashes (seen on the robot)."""
+    import rclpy
+    try:
+        rclpy.try_shutdown()            # makes the executor's spin() return
+    except Exception:
+        pass
+    t = getattr(node, "new_thread", None)
+    if t is not None:
+        t.join(wait)
+
+
 def make_node():
     import hello_helpers.hello_misc as hm
     from rclpy.signals import uninstall_signal_handlers
@@ -285,6 +368,19 @@ def make_node():
     # Without it Ctrl-C is a plain KeyboardInterrupt; main() stops the robot, then shuts ROS down.
     uninstall_signal_handlers()
     return node, Bool
+
+
+def preflight(homed, camera, n_detectors):
+    """Why the handoff can't start, or None. homed: /is_homed messages received so far."""
+    if homed and not homed[-1]:
+        # the driver accepts moves on an unhomed robot and then just doesn't make them
+        return ("the robot isn't homed (driver's /is_homed is false). Home it, then try again:\n"
+                "  ros2 service call /home_the_robot std_srvs/srv/Trigger    # MOVES the robot\n"
+                "or stop the driver and run stretch_robot_home.py")
+    if camera and n_detectors == 0:
+        return ("--camera, but nothing publishes /gripper_bottle/point: start the gripper camera "
+                "(ros2 launch stretch_core d405_basic.launch.py) and gripper_bottle_detector first")
+    return None
 
 
 def main(argv=None):
@@ -314,6 +410,8 @@ def main(argv=None):
     def on_runstop(msg):
         rr.runstopped = bool(msg.data)
     node.create_subscription(Bool, "/is_runstopped", on_runstop, 1)
+    homed = []
+    node.create_subscription(Bool, "/is_homed", lambda m: homed.append(bool(m.data)), 1)
     if args.camera:
         rr.enable_camera()
     try:
@@ -326,6 +424,10 @@ def main(argv=None):
         time.sleep(0.5)   # let /is_runstopped arrive
         if rr.runstopped:
             print("run-stop is pressed: release it and try again.")
+            return 1
+        problem = preflight(homed, args.camera, node.count_publishers("/gripper_bottle/point"))
+        if problem:
+            print(problem)
             return 1
         node.switch_to_position_mode()
         if not args.yes and not confirm():
@@ -345,6 +447,7 @@ def main(argv=None):
         log_file.close()
         print("log:", log_path)
         node.destroy_node()
+        shutdown_ros(node)
         if rclpy.ok():
             rclpy.shutdown()
 

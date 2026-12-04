@@ -30,6 +30,9 @@ ARGS = {
     "use_cameras": "false",
     "mode": "navigation",
     "use_robocasa": "true",    # false: empty scene (no kitchen; spawn pose / wheel fix don't apply)
+    # with use_robocasa:=false: a table + bottle instead of the empty scene (sim/pickup_scene.py), e.g.
+    #   pickup_scene:="look=clear,tag;table=1.0,-0.2,0,0.74;bottle=0.85,-0.2"
+    "pickup_scene": "",
 }
 
 
@@ -58,6 +61,7 @@ def generate_launch_description():
         # multiprocessing 'spawn' child, which re-imports the main module by name.
         cmd=["python3", "-m", "water_bottle_robot.sim.spawn_driver",
              "--spawn", LC("spawn_x"), LC("spawn_y"), LC("spawn_yaw"), "--seed", LC("seed"), ["--obstacles=", LC("obstacles")],
+             ["--pickup-scene=", LC("pickup_scene")],
              "--ros-args",
              "-r", "__node:=stretch_mujoco_driver",
              "-r", "cmd_vel:=/stretch/cmd_vel",

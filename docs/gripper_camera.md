@@ -40,7 +40,16 @@ bottle. A box 3 px too wide reads about 1 cm too close.
 
 ## On the robot
 
-Once: `pip3 install ultralytics` (YOLO; `yolov8n.pt` downloads on first run).
+Once, install YOLO **without letting it upgrade NumPy**. ROS Humble's
+`cv_bridge` is built for NumPy 1.x; a plain `pip3 install ultralytics` pulls in
+NumPy 2 and the detector crashes with `_ARRAY_API not found` / a segfault:
+
+```bash
+pip3 install ultralytics "numpy<2" "opencv-python<4.12"
+python3 -c "from cv_bridge import CvBridge; CvBridge(); from ultralytics import YOLO; print('ok')"
+```
+
+`yolov8n.pt` downloads on the first run, into the folder you start the detector from.
 Then rebuild as usual (`cd ~/ament_ws && colcon build --packages-select water_bottle_robot`).
 
 Four terminals (each `source ~/ament_ws/install/setup.bash`):
