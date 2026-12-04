@@ -12,7 +12,7 @@ setup(
         ("share/ament_index/resource_index/packages", ["resource/" + PKG]),
         ("share/" + PKG, ["package.xml"]),
         ("share/" + PKG + "/launch", glob("launch/*.launch.py")),
-        ("share/" + PKG + "/config", glob("config/*.yaml")),
+        ("share/" + PKG + "/config", glob("config/*.yaml") + glob("config/*.rviz")),
     ],
     install_requires=["setuptools"],
     extras_require={"test": ["pytest"]},
