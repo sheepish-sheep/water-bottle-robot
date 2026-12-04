@@ -99,6 +99,7 @@ class CameraPipeline:
 
     def process(self, bgr, K: Intrinsics, up=None, depth=None, stamp=None) -> Optional[Measurement]:
         view = UprightView.make(K, up)
+        self.last_view = view                     # for drawing the debug image upright
         img = view.image(bgr)
         up_v = view.up(up)
         if hasattr(self.detector, "up"):

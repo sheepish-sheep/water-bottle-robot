@@ -80,6 +80,20 @@ class UprightView:
     def point_from_raw(self, p):
         return tuple(_rot_point(p, self.k))
 
+    def box_from_raw(self, box):
+        """Box in the raw image -> box in the rotated image."""
+        x1, y1, x2, y2 = box[:4]
+        W, H = self.K_raw.width, self.K_raw.height
+        out = []
+        for u, v in [(x1, y1), (x2, y1), (x2, y2), (x1, y2)]:
+            w_i = W
+            for i in range(self.k):
+                u, v = v, (w_i - 1) - u          # one CCW turn: new u = old v, new v = (W - 1) - old u
+                w_i = H if w_i == W else W
+            out.append((u, v))
+        us, vs = zip(*out)
+        return (min(us), min(vs), max(us), max(vs))
+
     def box_to_raw(self, box):
         """Box in the rotated image -> box in the raw image."""
         x1, y1, x2, y2 = box[:4]

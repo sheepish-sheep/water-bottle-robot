@@ -114,7 +114,9 @@ def create_node(detect=None):
             self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
             self.K, self.prev, self.last_t, self.last_report = None, None, 0.0, 0.0
             self.seen = 0
-            qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)   # newest frame only
+            # newest frame only; RELIABLE: best-effort drops most frames of a big image (bottle_localizer.py)
+            rel = ReliabilityPolicy.RELIABLE if p("image_reliable", True).value else ReliabilityPolicy.BEST_EFFORT
+            qos = QoSProfile(depth=1, reliability=rel)
             self.create_subscription(CameraInfo, self.info_topic, self.on_info, qos)
             self.create_subscription(Image, self.image_topic, self.on_image, qos)
             self.pub_point = self.create_publisher(PointStamped, "/gripper_bottle/point", 10)

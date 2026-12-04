@@ -33,6 +33,8 @@ Parameters (per camera: head.* and gripper.*)
   bottle_file              config/bottle.yaml (or a path): sets diameter, bottle_height and each camera's
                            detector and feature_height from one file (bottle_profile.py). Any of those
                            given with -p still win.
+  image_reliable           true (false with sim:=true): RELIABLE image subscriptions. Best-effort loses
+                           most 1280x720 frames on the robot (15 Hz published, ~4 Hz received).
   diameter                 m, the bottle's (width-based distance depends on it)
   fixed_frame              odom (falls back to base_link if odom isn't in TF)
   q                        m/sqrt(s), how fast the bottle may wander (person-held ~0.05, table ~0.01)
@@ -66,11 +68,14 @@ def quat_to_R(x, y, z, w):
                      [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
 
 
-def draw(bgr, m, fps, name):
+def draw(bgr, m, fps, name, view=None):
+    """The debug image, UPRIGHT (the head camera is mounted sideways: its raw image is turned
+    90 deg; this is the view the detectors see)."""
     import cv2
-    img = bgr.copy()
+    img = view.image(bgr).copy() if view is not None else bgr.copy()
     if m is not None:
-        x1, y1, x2, y2 = (int(v) for v in m.box_raw)
+        box = view.box_from_raw(m.box_raw) if view is not None else m.box_raw
+        x1, y1, x2, y2 = (int(v) for v in box)
         cv2.rectangle(img, (x1, y1), (x2, y2), (0, 200, 0), 2)
         cv2.putText(img, f"{m.method} {m.point[2] * 100:.0f}cm +-{m.sigma[2] * 100:.0f}", (x1, max(14, y1 - 4)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 200, 0), 1)
@@ -102,7 +107,11 @@ def main(argv=None):
             self.K, self.latest, self.latest_depth = None, None, None
             self.cv = threading.Condition()
             self.fps, self.ms, self._times = 0.0, 0.0, []
-            qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+            # RELIABLE on the robot: a 1280x720 frame is split into hundreds of packets, and best-effort
+            # drops the whole frame if one is lost: measured on the real Stretch, 15 Hz published ->
+            # ~3-5 Hz received best-effort, 15 Hz reliable. (depth 1: still only the newest frame)
+            rel = ReliabilityPolicy.RELIABLE if node.image_reliable else ReliabilityPolicy.BEST_EFFORT
+            qos = QoSProfile(depth=1, reliability=rel)
             node.create_subscription(CameraInfo, cfg["info_topic"], self.on_info, qos)
             node.create_subscription(Image, cfg["image_topic"], self.on_image, qos)
             if cfg["depth_topic"]:
@@ -174,7 +183,7 @@ def main(argv=None):
                 with n.lock:
                     n.tracker.update(z, C, time.time(), self.name)
             if self.debug is not None and self.debug.get_subscription_count() > 0:
-                img = n.bridge.cv2_to_imgmsg(draw(bgr, m, self.fps, self.name), "bgr8")
+                img = n.bridge.cv2_to_imgmsg(draw(bgr, m, self.fps, self.name, getattr(self.pipeline, "last_view", None)), "bgr8")
                 img.header = msg.header
                 self.debug.publish(img)
 
@@ -183,6 +192,8 @@ def main(argv=None):
             super().__init__("bottle_localizer")
             p = self.declare_parameter
             sim = p("sim", False).value
+            # see CameraWorker: reliable on the real robot; the sim's ROS runs were validated best-effort
+            self.image_reliable = p("image_reliable", not sim).value
             # the bottle file (config/bottle.yaml) gives the defaults below; a -p on the command line still wins
             bottle_file = p("bottle_file", "").value
             prof = {}

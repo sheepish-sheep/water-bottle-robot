@@ -54,7 +54,7 @@ def grab_frame(topic, timeout=10.0):
     rclpy.init()
     node = rclpy.create_node("benchmark_detector")
     got = []
-    node.create_subscription(Image, topic, got.append, QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+    node.create_subscription(Image, topic, got.append, QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE))
     t0 = time.time()
     while not got and time.time() - t0 < timeout:
         rclpy.spin_once(node, timeout_sec=0.1)

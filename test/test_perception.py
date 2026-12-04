@@ -254,3 +254,19 @@ def test_feature_height_shift_moves_measurements_to_the_bottles_middle():
     b = shifted.process(img, K, (0, -1, 0)).point
     assert b[1] == pytest.approx(a[1] - 0.10, abs=1e-6)      # 10 cm UP (camera -y)
     assert b[0] == pytest.approx(a[0]) and b[2] == pytest.approx(a[2])
+
+
+def test_box_from_raw_inverts_box_to_raw():
+    from water_bottle_robot.perception.bottle_geometry import Intrinsics
+    from water_bottle_robot.perception.views import UprightView
+    K = Intrinsics(fx=900, fy=900, cx=640, cy=360, width=1280, height=720)
+    img = np.zeros((720, 1280, 3), np.uint8)
+    img[100:150, 300:500] = 255                                     # a box in the raw image
+    for k, up in enumerate([(0, -1, 0), (1, 0, 0), (0, 1, 0), (-1, 0, 0)]):
+        v = UprightView.make(K, up)
+        rot = v.image(img)
+        ys, xs = np.nonzero(rot[..., 0])
+        expect = (xs.min(), ys.min(), xs.max(), ys.max())          # where the box landed after turning
+        got = v.box_from_raw((300, 100, 499, 149))
+        assert np.allclose(got, expect, atol=1), (k, got, expect)
+        assert np.allclose(v.box_to_raw(got), (300, 100, 499, 149), atol=1)
