@@ -25,7 +25,7 @@ import numpy as np
 
 from water_bottle_robot.manipulation.handoff_controller import Result
 from water_bottle_robot.manipulation.handoff_real import Abort, new_log
-from water_bottle_robot.manipulation.handoff_ros import RosRobot, make_node, preflight
+from water_bottle_robot.manipulation.handoff_ros import RosRobot, make_node, preflight, shutdown_ros
 from water_bottle_robot.manipulation.pickup_task import PickupConfig, pickup
 from water_bottle_robot.manipulation.robot_api import BottleView, PickupRobot
 
@@ -353,7 +353,8 @@ def main(argv=None):
         return 4
     finally:
         log_file.close()
-        print("log:", log_path)
+        print("log:", log_path, flush=True)
+        shutdown_ros(node)
 
 
 if __name__ == "__main__":

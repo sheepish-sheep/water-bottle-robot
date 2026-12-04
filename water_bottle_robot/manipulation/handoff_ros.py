@@ -323,6 +323,20 @@ class RosRobot(RobotInterface):
                                f"{self._js('wrist_extension')[2]:.2f}"])
 
 
+def shutdown_ros(node, wait=2.0):
+    """Stop ROS before Python exits. HelloNode spins in a DAEMON thread: exiting while it's
+    inside rclpy's C++ code ends in 'terminate called without an active exception' and an
+    'Aborted' exit, which made successful runs look like crashes (seen on the robot)."""
+    import rclpy
+    try:
+        rclpy.try_shutdown()            # makes the executor's spin() return
+    except Exception:
+        pass
+    t = getattr(node, "new_thread", None)
+    if t is not None:
+        t.join(wait)
+
+
 def make_node():
     import hello_helpers.hello_misc as hm
     from std_msgs.msg import Bool
@@ -408,6 +422,7 @@ def main(argv=None):
         log_file.close()
         print("log:", log_path)
         node.destroy_node()
+        shutdown_ros(node)
         if rclpy.ok():
             rclpy.shutdown()
 
