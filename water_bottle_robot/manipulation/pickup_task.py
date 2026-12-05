@@ -369,7 +369,7 @@ def _body_turn_stabilized(ctx, total, tilt, rejected, seen):
 class _TurnObstacles:
     """What a turn in place can hit, in odom: `low` points against the base footprint, `high`
     points (above HIGH_Z) against the stowed gripper too, each with its own padding (a map cell's
-    half width). `source` says where they came from (for the log)."""
+    half width; ~1 cm for lidar points). `source` says where the low ones came from (for the log)."""
 
     def __init__(self, low, low_pad, high, high_pad, source):
         self.low, self.low_pad = np.asarray(low, float).reshape(-1, 2), low_pad
@@ -383,13 +383,19 @@ def _cells(grid, occ):
 
 
 def _turn_obstacles(r, grid):
-    """The obstacles a turn in place is checked against: the head's map (low layer against the
-    base, high layer against the stowed gripper). None without a map. (A lidar scan could replace
-    the low layer later: the head is blind right behind the base, where the mast hides it.)"""
-    if grid is None:
+    """What a turn in place is checked against. The base: the lidar when there's a fresh scan (all
+    around, at base height, live; the head's map is blind right behind the base, where the mast
+    hides it, and on robot 3061 specks there refused every turn), else the head's map. The stowed
+    gripper: always the head's high layer (the lidar's one plane at ~0.2 m can't see table tops or
+    anything else up at the arm). None if there's nothing to check against."""
+    scan = r.scan_points() if hasattr(r, "scan_points") else None
+    if grid is None and scan is None:
         return None
-    return _TurnObstacles(_cells(grid, grid.occupied()), grid.res / 2,
-                          _cells(grid, grid.occupied_high()), grid.res / 2, "head map")
+    high = _cells(grid, grid.occupied_high()) if grid is not None else np.zeros((0, 2))
+    hpad = grid.res / 2 if grid is not None else 0.0
+    if scan is not None:
+        return _TurnObstacles(scan, 0.01, high, hpad, "lidar")
+    return _TurnObstacles(_cells(grid, grid.occupied()), grid.res / 2, high, hpad, "head map")
 
 
 def _box_radius(box):
@@ -441,9 +447,10 @@ def _clear_angle(obs, x, y, yaw, angle, step=math.radians(5)):
 
 
 def _clear_turn(ctx, turn, tilt):
-    """The search turn, checked on the obstacle map along the arc it sweeps (not the full circle).
-    If it's blocked, give the map a moment to refresh (a person who walked by), then take the
-    clearer direction, as far as it's clear. Returns the turn (rad) or None."""
+    """The search turn, checked along the arc it sweeps (not the full circle): the base against
+    the lidar (or the head's map without it), the stowed gripper against tall obstacles. If it's
+    blocked, a moment for fresh data (a person walking past), then the clearer direction, as far
+    as it's clear. Returns the turn (rad) or None."""
     r = ctx.robot
     obs = _turn_obstacles(r, r.obstacle_map())
     if obs is None:
@@ -457,9 +464,9 @@ def _clear_turn(ctx, turn, tilt):
         return cs * (q[0] - x) + sn * (q[1] - y), -sn * (q[0] - x) + cs * (q[1] - y)
     blk = _turn_blockers(obs, x, y)
     # no look at the blocker: it's next to the base, so the head would look down (never during the
-    # search). Just a moment for a fresh map (published at 1 Hz), in case someone walked past
-    ctx.note("TURN_CHECK", "the turn may be blocked: checking a fresh map")
-    yield from ctx.pause(1.5)
+    # search). Just a moment for fresh data (a scan is 0.1 s; the map is published at 1 Hz)
+    ctx.note("TURN_CHECK", f"the turn may be blocked: checking fresh data ({obs.source})")
+    yield from ctx.pause(0.5 if obs.source == "lidar" else 1.5)
     obs = _turn_obstacles(r, r.obstacle_map()) or obs
     ways = [_clear_angle(obs, x, y, yaw, a) for a in (turn, -turn)]
     best = max(ways, key=abs)

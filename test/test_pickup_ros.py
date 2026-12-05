@@ -436,3 +436,27 @@ def test_nav2_client_sends_cancels_and_times_out(ros):
         ex.shutdown()
         srv_node.destroy_node()
         cli_node.destroy_node()
+
+
+def test_scan_points_are_the_lidar_scan_in_odom():
+    import time as _t
+    import types as _ty
+    from sensor_msgs.msg import LaserScan
+    from water_bottle_robot.manipulation.pickup_ros import RosPickupRobot
+    r = RosPickupRobot.__new__(RosPickupRobot)
+    m = LaserScan()
+    m.header.frame_id = "laser"
+    m.angle_min, m.angle_increment = 0.0, math.pi / 2
+    m.range_min, m.range_max = 0.15, 12.0
+    m.ranges = [1.0, 0.5, float("inf"), 0.01]            # ahead, left, no return, too close
+    r._scan = (_t.time(), m)
+    # the laser at (2, 1) in odom, turned +90 deg
+    q = _ty.SimpleNamespace(x=0.0, y=0.0, z=math.sin(math.pi / 4), w=math.cos(math.pi / 4))
+    tr = _ty.SimpleNamespace(x=2.0, y=1.0, z=0.2)
+    r._tf = lambda target, source: _ty.SimpleNamespace(transform=_ty.SimpleNamespace(rotation=q, translation=tr))
+    p = r.scan_points()
+    assert p.shape == (2, 2)
+    assert p[0] == pytest.approx([2.0, 2.0], abs=1e-6)    # 1 m "ahead" of a laser facing +y
+    assert p[1] == pytest.approx([1.5, 1.0], abs=1e-6)    # 0.5 m to its left = -x
+    r._scan = (_t.time() - 2.0, m)
+    assert r.scan_points() is None                         # stale: not used

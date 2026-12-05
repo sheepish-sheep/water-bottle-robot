@@ -66,9 +66,11 @@ The fixed-spot handoff only reached to a spot you measured. Now:
    (the camera blurs above ~0.2 rad/s, and faster jumps left the real robot's frames shaky), across the ~190°
    on the arm's side (pan −3.2 to +0.1 rad, centred on the arm), where a bottle can be reached
    without turning. Then the base turns ~180° (toward the side the head ended on) with the head
-   still, and the head glances again at the views it hasn't covered. The turn is checked on the
-   obstacle map along the arc it sweeps; if blocked, the head looks at the blocker first (a
-   person who left is cleared), then it turns the clearer way as far as is clear. If neither
+   still, and the head glances again at the views it hasn't covered. The turn is checked along the
+   arc it sweeps: the base against the base lidar (`/scan_filtered`, all around and live;
+   the head's map without it, which is blind right behind the base), the stowed gripper
+   against tall obstacles on the head's map (the lidar's single plane at ~0.2 m can't see them); if blocked, it waits a moment for fresh data (a
+   person walking past), then it turns the clearer way as far as is clear. If neither
    way is clear, the log says what stops each direction (`TURN_BLOCKED`), the map is saved
    (`map_*_turn_blocked.npz` in the log directory) and the head covers the rest of its own
    range instead (all but ~30° behind-left). One tilt row (−0.45 rad) covers tables of every common height, and the head never tilts

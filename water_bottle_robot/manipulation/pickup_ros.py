@@ -57,6 +57,7 @@ class RosPickupRobot(RosRobot, PickupRobot):
         self._map_high = None      # /bottle/obstacles_high, paired with the next /bottle/obstacles
         self._meas = {}            # camera -> [(t, frame, position)]: its own measurements (grasp check)
         self.driver_mode = None    # stretch_driver's /mode (position / navigation / runstopped ...)
+        self._scan = None          # (receive time, LaserScan) from the base lidar
 
     # --- the localizer ---
     def enable_localizer(self):
@@ -69,6 +70,36 @@ class RosPickupRobot(RosRobot, PickupRobot):
         self.node.create_subscription(OccupancyGrid, "/bottle/obstacles", self.on_map, 1)
         self.reset_client = self.node.create_client(Trigger, "/bottle/reset")
         self.clear_map_client = self.node.create_client(Trigger, "/bottle/clear_map")
+
+    # --- the base lidar (turn checks) ---
+    SCAN_MAX_AGE = 0.5           # s: an older scan isn't used (the head's map is, instead)
+
+    def enable_lidar(self, topic="/scan_filtered"):
+        """stretch_core's rplidar.launch.py: /scan_filtered has the robot's own mast and body
+        filtered out (stretch_core's laser_filter_params.yaml)."""
+        from rclpy.qos import qos_profile_sensor_data
+        from sensor_msgs.msg import LaserScan
+        self.node.create_subscription(LaserScan, topic, lambda m: setattr(self, "_scan", (time.time(), m)),
+                                      qos_profile_sensor_data)
+
+    def scan_points(self):
+        """The latest lidar scan as odom (x, y) points (N x 2), or None if there's no fresh one."""
+        sc = self._scan
+        if sc is None or time.time() - sc[0] > self.SCAN_MAX_AGE:
+            return None
+        m = sc[1]
+        r = np.asarray(m.ranges, float)
+        a = m.angle_min + np.arange(len(r)) * m.angle_increment
+        ok = np.isfinite(r) & (r > max(m.range_min, 0.05)) & (r < min(m.range_max, 3.0))
+        try:
+            tf = self._tf("odom", m.header.frame_id)
+        except Exception:
+            return None
+        from water_bottle_robot.perception.bottle_localizer import quat_to_R
+        q, tr = tf.transform.rotation, tf.transform.translation
+        R = quat_to_R(q.x, q.y, q.z, q.w)
+        p = np.stack([r[ok] * np.cos(a[ok]), r[ok] * np.sin(a[ok]), np.zeros(int(ok.sum()))], 1)
+        return (p @ R.T + np.array([tr.x, tr.y, tr.z]))[:, :2]
 
     def on_state(self, msg):
         st = json.loads(msg.data)
@@ -151,8 +182,10 @@ class RosPickupRobot(RosRobot, PickupRobot):
             return None
         path = os.path.join(LOG_DIR, time.strftime(f"map_%Y%m%d_%H%M%S_{tag}.npz"))
         try:
+            scan = self.scan_points()
             np.savez_compressed(path, occupied=g.occupied(), occupied_high=g.occupied_high(),
-                                origin=g.origin, res=g.res, pose=np.array(self.base_pose()))
+                                origin=g.origin, res=g.res, pose=np.array(self.base_pose()),
+                                scan=np.zeros((0, 2)) if scan is None else scan)
         except Exception as e:                   # diagnostics must never stop a run
             print("saving the map:", e)
             return None
@@ -583,6 +616,7 @@ def main(argv=None):
     robot = RosPickupRobot(node, args.close_pct, args.holding_pct, log, tug_sign=args.tug_sign)
     if not args.release:
         robot.enable_localizer()
+        robot.enable_lidar()
     if not args.no_drive and not args.no_nav:
         up = robot.enable_navigation(args.nav_action)
         print(f"navigation stage: Nav2 at {args.nav_action}" if up else
@@ -620,6 +654,9 @@ def main(argv=None):
         except Exception:
             print("no odom -> base_link transform: start the driver with broadcast_odom_tf:=True")
             return 1
+        print("lidar:", "ok (the search's turn checks use it)" if robot.scan_points() is not None else
+              "no fresh /scan_filtered: turn checks use the head's map only (pickup_robot.launch.py starts "
+              "the lidar; lidar:=false turns it off)")
         if robot.state.get("frame") != "odom":
             print(f"the localizer is tracking in '{robot.state.get('frame')}', not odom: restart it after the "
                   "driver is publishing odom (broadcast_odom_tf:=True)")

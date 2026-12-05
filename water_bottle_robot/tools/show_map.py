@@ -1,7 +1,8 @@
 """
 Draw an obstacle map the pickup saved (map_*.npz, written when a search turn was blocked) to a
 PNG, in the robot's frame at that moment: x forward (up), y left. Low obstacles grey, high ones
-(above 0.8 m: people, shelves) red, the robot's base and stowed-gripper boxes outlined.
+(above 0.8 m: people, shelves) red, the lidar scan green, the robot's base and stowed-gripper
+boxes outlined.
 
     ros2 run water_bottle_robot show_map ~/ament_ws/artifacts/pickup_real/map_..._turn_blocked.npz
     # -> the same path with .png
@@ -34,6 +35,10 @@ def render(path, out=None, view=1.5, px_per_m=200):
             if abs(bx) < view and abs(by) < view:
                 u, v = to_px(bx, by)
                 cv2.rectangle(img, (u - half, v - half), (u + half, v + half), color, -1)
+    for wx, wy in (d["scan"] if "scan" in d.files else []):
+        bx, by = c * (wx - x) + s * (wy - y), -s * (wx - x) + c * (wy - y)
+        if abs(bx) < view and abs(by) < view:
+            cv2.circle(img, to_px(bx, by), 2, (0, 140, 0), -1)
     for box, color in ((FOOTPRINT, (0, 0, 0)), (ARM_BOX, (200, 120, 0))):
         x0, x1, y0, y1 = box
         cv2.rectangle(img, to_px(x1, y1), to_px(x0, y0), color, 2)
@@ -41,7 +46,7 @@ def render(path, out=None, view=1.5, px_per_m=200):
         cv2.circle(img, to_px(0, 0), int(r_m * px_per_m), (220, 220, 220), 1)
     cv2.arrowedLine(img, to_px(0, 0), to_px(0.3, 0), (0, 160, 0), 2)
     cv2.putText(img, "forward", to_px(0.33, 0.05), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 160, 0), 1)
-    cv2.putText(img, "grey: low  red: high (>0.8 m)  rings: 0.5, 1 m", (8, n - 10),
+    cv2.putText(img, "grey: low  red: high (>0.8 m)  green: lidar  rings: 0.5, 1 m", (8, n - 10),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 1)
     out = out or path.rsplit(".", 1)[0] + ".png"
     cv2.imwrite(out, img)

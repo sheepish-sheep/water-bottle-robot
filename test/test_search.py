@@ -390,3 +390,52 @@ def test_the_head_stays_locked_on_the_bottle_through_a_turn_it_cant_see_it_in():
     r.pose[2] = math.radians(-40)                     # the base turned 40 deg toward it
     ctx.aim()
     assert r.targets["head_pan"] == pytest.approx(math.radians(-50), abs=0.02)   # still on it
+
+
+class LidarRobot(MappedRobot):
+    """MappedRobot plus a base lidar: scan_points() is a ring of points around each of `lidar`
+    (odom), as a live scan sees them."""
+
+    def __init__(self, bottle, lidar=(), **kw):
+        super().__init__(bottle, **kw)
+        self.lidar = list(lidar)
+
+    def scan_points(self):
+        a = np.linspace(0, 2 * math.pi, 24, endpoint=False)
+        pts = [np.stack([x + 0.12 * np.cos(a), y + 0.12 * np.sin(a)], 1) for x, y in self.lidar]
+        return np.concatenate(pts) if pts else np.zeros((0, 2))
+
+
+def test_the_lidar_overrules_stale_map_specks_behind_the_base():
+    # robot 3061: the head's map had low specks 8-13 cm behind the base (where the mast hides the
+    # view) and they stopped every turn; the lidar sees nothing there, so it turns
+    specks = [(-0.36, -0.15), (-0.34, 0.19), (-0.41, -0.04)]
+    r = LidarRobot(_at(90), lidar=[])
+    r.obstacle_map = lambda: _person_map(*specks, r=0.02)
+    found, t, res = _search_time(r, "look")
+    names = [n for n, _ in res.log]
+    assert found and "NO_TURN" not in names and "TURN_BLOCKED" not in names, res.log
+    # ...while without a lidar the same map refuses the turn
+    r2 = MappedRobot(_at(90))
+    r2.obstacle_map = lambda: _person_map(*specks, r=0.02)
+    _, _, res2 = _search_time(r2, "look")
+    assert "TURN_BLOCKED" in [n for n, _ in res2.log]
+
+
+def test_a_real_obstacle_the_lidar_sees_still_stops_the_turn():
+    r = LidarRobot(_at(120), lidar=[(-0.45, -0.30), (-0.45, 0.30), (0.40, 0.0)])
+    r.obstacle_map = lambda: _person_map((5.0, 5.0), r=0.02)        # nothing near on the head's map
+    found, t, res = _search_time(r, "look")
+    blocked = [s for n, s in res.log if n == "TURN_BLOCKED"]
+    assert blocked and "lidar" in blocked[0], res.log
+
+
+def test_tall_obstacles_still_guard_the_gripper_when_the_lidar_is_clear():
+    # the lidar's one plane at ~0.2 m can't see a shelf at arm height: the head's high layer can
+    r = LidarRobot(_at(120), lidar=[])
+    # a person-height column behind-right: clockwise would swing the stowed gripper into it
+    r.obstacle_map = lambda: _person_map((-0.40, -0.45))
+    found, t, res = _search_time(r, "look")
+    turns = [m[1] for m in r.base_moves if m[0] == "turn"]
+    assert turns and all(a > 0 for a in turns), (res.log, turns)    # anticlockwise only
+    assert found
