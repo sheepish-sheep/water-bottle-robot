@@ -590,6 +590,8 @@ def main():
     def clearance():
         return float(scan["r"].min()) if scan.get("r") is not None and scan["r"].size else float("nan")
 
+    relay = []      # set if Nav2's /cmd_vel is being forwarded (Nav2 is driving)
+
     # ----- 1. setup -----
     try:
         for node in (["planner_server"] + (["amcl"] if args.localize != "none" else [])
@@ -704,7 +706,6 @@ def main():
             if nav.getResult() != TaskResult.SUCCEEDED:
                 sys.exit(f"Nav2 didn't reach the fountain: {nav.getResult()}")
 
-        relay = []
         if args.controller == "nav2":
             drive_nav2()
         else:
@@ -797,6 +798,11 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        if relay:   # Nav2 was driving: cancel its goal, or its controller keeps going after Ctrl+C
+            try:
+                nav.cancelTask()
+            except Exception:
+                pass
         stop()
         spin_for(0.2)
         nav.destroy_node()
