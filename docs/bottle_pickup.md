@@ -73,7 +73,7 @@ The fixed-spot handoff only reached to a spot you measured. Now:
    obstacle map along the arc it sweeps; if blocked, the head looks at the blocker first (a
    person who left is cleared), then it turns the clearer way as far as is clear. One tilt
    row (−0.45 rad) covers tables of every common height; a lower row comes only after that.
-   A sighting must keep being seen (5 more measurements within 1.2 s, stretched up to 3.6 s
+   A sighting must keep being seen (3 more measurements at the same spot within 1.2 s, stretched up to 3.6 s
    while it keeps showing, or both cameras agreeing) before it counts. On the timed fake robot
    (one camera frame per step, nothing detected above 0.2 rad/s): 0.4–11 s to find a bottle
    anywhere around, mean 5.6 s (the 190° window with a 134° body turn: 6.7 s; the old sweep:

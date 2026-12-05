@@ -72,7 +72,8 @@ class PickupConfig:
     sweep_speed: float = 0.3                     # rad/s: at 15 Hz a frame every 0.02 rad; the view is
                                                  # ~0.7 rad wide, so a bottle stays in it ~2 s (~35 frames)
     confirm_time: float = 1.2                    # s: a sighting is held still this long to be confirmed...
-    confirm_hits: int = 5                        # ...by this many more head measurements...
+    confirm_hits: int = 3                        # ...by this many more head measurements (a one-frame false
+                                                 # positive gets none; a far bottle on the robot got 2-3 at 4 fps)...
     confirm_dist: float = 0.10                   # m: ...that stay this close to where it was first seen
     confirm_max: float = 3.6                     # s: the window stretches up to this while it keeps being seen
     search_first_look: float = 1.0               # s: look where the head points before sweeping

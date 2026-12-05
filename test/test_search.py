@@ -213,3 +213,26 @@ def test_boxed_in_it_says_where_and_keeps_the_head_search():
     found, t, res = _search_time(r, "look")
     no = [s for n, s in res.log if n == "NO_TURN"]
     assert not found and no and "base frame" in no[0] and r.vel == (0.0, 0.0)
+
+
+class BurstRobot(RealisticRobot):
+    """A bottle ~3 m away the detector catches in a short burst, then loses (seen on the robot:
+    2-3 more sightings, then nothing for over a second)."""
+    burst = 4                       # head detections in all (the first sighting + 3 more)...
+    every = 0.3                     # ...at most one per 0.3 s (a flickery detector at ~4 fps)
+
+    def _update_seen(self):
+        if getattr(self, "hits_burst", 0) >= self.burst or self.t - getattr(self, "_last_hit", -9.0) < self.every:
+            self._seen_at = self.t
+            return
+        before = getattr(self, "hits", 0)
+        super()._update_seen()
+        if getattr(self, "hits", 0) != before:
+            self.hits_burst = getattr(self, "hits_burst", 0) + 1
+            self._last_hit = self.t
+
+
+def test_a_far_bottle_seen_in_one_short_burst_is_confirmed():
+    r = BurstRobot(_at(-36, dist=2.9))
+    found, t, res = _search_time(r, "look")
+    assert found and not any(n == "REJECT" for n, _ in res.log), res.log
