@@ -389,7 +389,7 @@ def main(argv=None):
                     "or the bottle file's)")
     ap.add_argument("--hand-top", type=float, default=None,
                     help="handoff: m above the bottle's BOTTOM where the person's hand tops out")
-    ap.add_argument("--speed", type=float, default=0.5, help="fraction of the default speeds")
+    ap.add_argument("--speed", type=float, default=1.0, help="fraction of the default speeds")
     ap.add_argument("--close-pct", type=float, default=-80.0)
     ap.add_argument("--holding-pct", type=float, default=None,
                     help="gripper pct above which closed = holding. Default: none (checked with the cameras)")

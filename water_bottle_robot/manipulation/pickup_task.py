@@ -47,10 +47,24 @@ class PickupConfig:
     scenario: str = "table"            # table | handoff
     bottle_height: float = 0.27        # m, total (the grasp height is planned from it)
     kin: Kinematics = field(default_factory=Kinematics)
-    lim: Limits = field(default_factory=Limits)
+    # free-space moves near Hello Robot's own default speeds (the old 0.10 m/s lift at --speed 0.3 made
+    # a 0.35 m lift move take 12 s); the last few cm to the bottle stay slow (arm_approach_speed)
+    lim: Limits = field(default_factory=lambda: Limits(lift_speed=0.13, arm_speed=0.16, wrist_speed=1.2))
     # search
-    search_mode: str = "sweep"                   # sweep: pan continuously, stop on the first sighting
+    search_mode: str = "look"                    # look: glance (quick head jumps, still looks), then turn the
+                                                 # body for the back half (search_look). sweep: pan continuously.
                                                  # grid: the old stop-and-look scan
+    # look: speeds by stage. Jumps between views are fast (frames during them are blurred anyway);
+    # the camera holds still while it looks (motion blur at 15 Hz ruins detection above ~0.15 rad/s)
+    saccade_speed: float = 2.0                   # rad/s, head pan/tilt between views
+    look_dwell: float = 0.35                     # s holding still at each view (~5 frames at 15 Hz)
+    look_step: float = 0.6                       # rad between views (the head camera is ~0.73 rad wide)
+    look_window: tuple = (-1.75, 1.6)            # rad of head pan the glance covers without turning the body
+    look_tilts: tuple = (-0.45, -0.85)           # rad: table tops 0.3 m .. the horizon first; near/low only then
+    body_turn: str = "auto"                      # stabilized: the base turns steadily while the head holds its
+                                                 # gaze between jumps (needs drive_velocity); discrete: turn,
+                                                 # then glance; auto: stabilized if the robot can
+    body_turn_speed: float = 0.7                 # rad/s
     sweep_speed: float = 0.3                     # rad/s: at 15 Hz a frame every 0.02 rad; the view is
                                                  # ~0.7 rad wide, so a bottle stays in it ~2 s (~35 frames)
     confirm_time: float = 1.2                    # s: a sighting is held still this long to be confirmed...
@@ -72,12 +86,12 @@ class PickupConfig:
                                                  # the head camera's distance can be a few cm off)
     place_arms: tuple = (0.30, 0.34, 0.37)       # m: arm extensions the base may be placed for, preferred
                                                  # first (longer stands back: bottle further onto a table)
-    turn_speed: float = 0.4                      # rad/s
+    turn_speed: float = 0.6                      # rad/s
     use_map: bool = True                         # plan the base route on the robot's obstacle map, if it has one
     smooth_place: bool = True                    # one curve to the grasp pose, followed on odom (base_path.py),
                                                  # on robots that drive by velocity; else turn-drive-turn
     survey_dwell: float = 0.45                   # s per head pose when mapping around the bottle
-    drive_speed: float = 0.12                    # m/s
+    drive_speed: float = 0.16                    # m/s
     # reach (closed loop)
     side_tol: float = 0.01                       # m off the arm's line that we accept (before extending)
     final_side_tol: float = 0.015                # m: at the pre-grasp, only fix bigger errors than this
@@ -157,7 +171,194 @@ def search(ctx: Ctx):
     """Find the bottle with the head camera. Returns True if found."""
     if ctx.cfg.search_mode == "grid":
         return (yield from search_grid(ctx))
-    return (yield from search_sweep(ctx))
+    if ctx.cfg.search_mode == "sweep":
+        return (yield from search_sweep(ctx))
+    return (yield from search_look(ctx))
+
+
+# ---- search by looking around, the way a person does: glance, then turn around ----
+
+HEAD_PAN = (-4.04, 1.73)      # rad: the head's range. It can't wrap around (its cables)
+
+
+def _wrap(a):
+    return (a + math.pi) % (2 * math.pi) - math.pi
+
+
+def _pan_for(world_yaw, base_yaw, near):
+    """Head pan that looks along world_yaw, inside HEAD_PAN, the solution nearest `near` (or None)."""
+    a = _wrap(world_yaw - base_yaw)
+    cands = [a + k * 2 * math.pi for k in (-1, 0, 1) if HEAD_PAN[0] + 0.05 <= a + k * 2 * math.pi <= HEAD_PAN[1] - 0.05]
+    return min(cands, key=lambda p: abs(p - near)) if cands else None
+
+
+class _Seen:
+    """World yaws the head has looked along (at the current tilt row), in look_step bins."""
+    def __init__(self, step):
+        self.step, self.bins = step, set()
+
+    def add(self, yaw):
+        self.bins.add(int(round(_wrap(yaw) / self.step)))
+
+    def covered(self, yaw):
+        return int(round(_wrap(yaw) / self.step)) in self.bins
+
+    def full(self):
+        return len(self.bins) >= int(round(2 * math.pi / self.step))
+
+
+def _stop_and_confirm(ctx, rejected):
+    """There's a sighting: stop the head (and the base) and debounce it. True if confirmed."""
+    r = ctx.robot
+    if getattr(r, "drives_velocity", False):
+        r.stop_base()
+    r.move("head_pan", r.joint("head_pan"), ctx.cfg.saccade_speed)
+    r.send()
+    bad = yield from _confirm(ctx)
+    if bad is None:
+        return True
+    rejected.append(bad)
+    return False
+
+
+def _look(ctx, pan, tilt, rejected, seen):
+    """Jump the head to (pan, tilt), then hold still look_dwell s. True if the bottle is confirmed
+    (a sighting during the jump stops the head right there)."""
+    r, c = ctx.robot, ctx.cfg
+    r.move("head_tilt", float(tilt), c.saccade_speed)
+    r.move("head_pan", float(pan), c.saccade_speed)
+    r.send()
+    t = 0.0
+    while abs(r.joint("head_pan") - pan) > 0.04 or abs(r.joint("head_tilt") - tilt) > 0.05:
+        if _sighting(ctx, rejected) and (yield from _stop_and_confirm(ctx, rejected)):
+            return True
+        yield
+        t += r.dt
+        if t > 4.0:
+            break
+    t = 0.0
+    while t < c.look_dwell:
+        if _sighting(ctx, rejected) and (yield from _stop_and_confirm(ctx, rejected)):
+            return True
+        yield
+        t += r.dt
+    seen.add(r.base_pose()[2] + r.joint("head_pan"))
+    return False
+
+
+def _glance(ctx, tilt, rejected, seen):
+    """Look across the head's window without moving the base: from where the head points to the
+    nearer end, then the other side; views already covered (in the world) are skipped."""
+    r, c = ctx.robot, ctx.cfg
+    lo, hi = c.look_window
+    n = max(1, int(math.ceil((hi - lo) / c.look_step)))
+    pans = list(np.linspace(lo, hi, n + 1))
+    here = r.joint("head_pan")
+    left = [p for p in pans if p > here]
+    right = [p for p in reversed(pans) if p <= here]
+    order = right + left if here - lo < hi - here else left + right
+    yaw = r.base_pose()[2]
+    for pan in order:
+        if seen.covered(yaw + pan):
+            continue
+        if (yield from _look(ctx, pan, tilt, rejected, seen)):
+            return True
+    return False
+
+
+def _body_turn_stabilized(ctx, total, tilt, rejected, seen):
+    """Turn the base by `total` rad at body_turn_speed while the head keeps its gaze still in the
+    world, jumping ahead by look_step after each look (how a person turns around: the eyes hold,
+    then flick ahead). Every look is still though the base never stops."""
+    r, c = ctx.robot, ctx.cfg
+    sgn = 1.0 if total > 0 else -1.0
+    yaw0 = r.base_pose()[2]
+    gaze = yaw0 + r.joint("head_pan") + sgn * c.look_step
+    held, t_cmd, t = 0.0, 1e9, 0.0
+    try:
+        while True:
+            yaw = r.base_pose()[2]
+            if sgn * _wrap(yaw - yaw0) >= abs(total) - 0.02 or t > abs(total) / c.body_turn_speed + 10.0:
+                break
+            r.drive_velocity(0.0, sgn * c.body_turn_speed)
+            pan = _pan_for(gaze, yaw, r.joint("head_pan"))
+            if pan is None or held >= c.look_dwell:
+                if pan is not None:
+                    seen.add(gaze)
+                gaze += sgn * c.look_step                       # jump ahead
+                held = 0.0
+                pan = _pan_for(gaze, yaw, r.joint("head_pan"))
+                if pan is None:                                 # past the end of the head's range: let
+                    pan = HEAD_PAN[0] + 0.1 if sgn < 0 else HEAD_PAN[1] - 0.1   # the base bring it round
+            on_target = abs(r.joint("head_pan") - pan) < 0.05
+            if t_cmd >= 0.1 or not on_target:                   # head goals at ~10 Hz while it tracks
+                r.move("head_pan", float(pan), c.saccade_speed)
+                r.move("head_tilt", float(tilt), c.saccade_speed)
+                r.send()
+                t_cmd = 0.0
+            if on_target:
+                held += r.dt
+                if _sighting(ctx, rejected) and (yield from _stop_and_confirm(ctx, rejected)):
+                    return True
+            yield
+            t += r.dt
+            t_cmd += r.dt
+    finally:
+        r.stop_base()
+    return False
+
+
+def search_look(ctx: Ctx):
+    """Find the bottle the way a person looks around:
+      1. look where the head points (it may be in view already)
+      2. glance across the front: quick head jumps between still looks (_glance)
+      3. turn the body toward the unseen back half; with velocity control the head holds its gaze
+         while the base turns and jumps ahead between looks, else turn first and glance again
+      4. only then the lower tilt row (near / floor)
+    Every sighting is debounced (_confirm) before it counts."""
+    r, c = ctx.robot, ctx.cfg
+    rejected = []
+    t = 0.0
+    while t < c.search_first_look:
+        if _sighting(ctx, rejected):
+            bad = yield from _confirm(ctx)
+            if bad is None:
+                return True
+            rejected.append(bad)
+        yield
+        t += r.dt
+    ctx.phase("SEARCH")
+    stabilized = c.body_turn == "stabilized" or (c.body_turn == "auto" and getattr(r, "drives_velocity", False))
+    ctx.track = False
+    try:
+        for row, tilt in enumerate(c.look_tilts):
+            seen = _Seen(c.look_step)
+            if (yield from _glance(ctx, tilt, rejected, seen)):
+                return _found(ctx, f"(glance, tilt {tilt:.2f})")
+            # the back: turn toward the side the head ended on, by the unseen arc
+            lo, hi = c.look_window
+            unseen = 2 * math.pi - (hi - lo) - c.look_step
+            sgn = -1.0 if r.joint("head_pan") < (lo + hi) / 2 else 1.0
+            grid = r.obstacle_map()
+            if grid is not None:
+                x, y, _ = r.base_pose()
+                if not grid.free_turn(x, y):
+                    ctx.note("NO_TURN", "the obstacle map says turning here could hit something: head only")
+                    continue
+            ctx.note("SEARCH_TURN", f"turning {math.degrees(sgn * unseen):+.0f} deg "
+                                    f"({'gaze held while turning' if stabilized else 'then a glance'})")
+            rejected.clear()                    # spots rejected from here may look different from there
+            if stabilized:
+                if (yield from _body_turn_stabilized(ctx, sgn * unseen, tilt, rejected, seen)):
+                    return _found(ctx, f"(turning, tilt {tilt:.2f})")
+            else:
+                r.turn_base(sgn * math.pi, c.body_turn_speed)
+                yield from ctx.settle()
+                if (yield from _glance(ctx, tilt, rejected, seen)):
+                    return _found(ctx, f"(after turning, tilt {tilt:.2f})")
+    finally:
+        ctx.track = True
+    return False
 
 
 def _found(ctx, how):
@@ -180,9 +381,23 @@ def _confirm(ctx):
     v0 = r.bottle()
     if v0 is None:
         return None
-    p0, n0, g0 = _odom3(r, v0), v0.n, v0.generation
-    r.look_at(v0.position)              # it may be at the edge of the view, or a gripper-camera sighting
-    t, v = 0.0, v0
+    p0, g0 = _odom3(r, v0), v0.generation
+    # center it (it may be at the edge of the view, or a gripper-camera sighting) and only start
+    # counting once the head has stopped there: frames taken on the way are blurred
+    r.look_at(v0.position, c.saccade_speed)
+    r.send()
+    prev, still, t = r.joint("head_pan"), 0, 0.0
+    while still < 3 and t < 2.0:
+        yield
+        t += r.dt
+        cur = r.joint("head_pan")
+        still = still + 1 if abs(cur - prev) < 0.004 else 0
+        prev = cur
+    v = r.bottle()
+    if v is None or v.generation != g0:
+        v = v0
+    n0 = v.n
+    t = 0.0
     while t < c.confirm_time:
         v = r.bottle()
         if v is not None and v.generation == g0 and v.n - n0 >= c.confirm_hits \

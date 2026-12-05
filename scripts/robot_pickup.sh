@@ -8,11 +8,11 @@
 #   scripts/robot_pickup.sh reach     # MOVES: + reaches with the gripper open, pulls back, no grasp
 #   scripts/robot_pickup.sh full      # MOVES: the whole pickup
 # Env: BOTTLE (default: the bottle_file the running bottle_localizer was started with; if you
-# set it and it differs, the script refuses), SPEED=0.3 (fraction of the default speeds; start slow). Extra arguments go to pickup_ros. Every moving stage asks you to type 'go'.
+# set it and it differs, the script refuses), SPEED=1.0 (fraction of the default speeds; the final approach to the bottle is always slow). Extra arguments go to pickup_ros. Every moving stage asks you to type 'go'.
 # Logs: ~/ament_ws/artifacts/pickup_real/ (run_*.csv from pickup_ros, stage_*.log from here).
 set -o pipefail
 STAGE=${1:-check}; shift || true
-SPEED=${SPEED:-0.3}
+SPEED=${SPEED:-1.0}
 source /opt/ros/humble/setup.bash
 source ~/ament_ws/install/setup.bash
 # the task must use the SAME bottle file as the localizer (heights, size): take the localizer's
