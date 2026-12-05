@@ -309,3 +309,29 @@ def test_map_forgets_people_who_walk_away_but_keeps_tables():
     assert g.occupied()[ti, tj], "the table (floor seen under it, but its top too) must stay"
     g.clear()
     assert not g.occupied().any()
+
+
+def test_stowed_gripper_passes_over_a_table_but_not_into_a_person():
+    """The travel pose holds the gripper out on the arm side above HIGH_Z: a table top under it
+    is fine (only the base must stay clear of the table), a person standing there is not."""
+    from water_bottle_robot.perception.occupancy import LocalMap, ARM_BOX
+    pose = (0.0, 0.0, 0.0)                     # arm side (-y) toward the table / person
+    arm_y = (ARM_BOX[2] + ARM_BOX[3]) / 2
+    table = LocalMap()
+    table.add_points(_table_points(0.0, -0.75, 0.8, 0.6, 0.74))     # top at 0.74, edge at y -0.45: under the gripper
+    assert table.free_footprint(*pose, margin=0.0)
+    assert not table.occupied_high().any()
+    person = LocalMap()
+    pts = np.array([[x, y, z] for x in (-0.03, 0.0, 0.03) for y in (arm_y - 0.02, arm_y, arm_y + 0.02)
+                    for z in np.arange(0.1, 1.6, 0.05)])
+    person.add_points(pts)
+    assert person.occupied_high().any() and not person.free_footprint(*pose, margin=0.0)
+    # turning in place sweeps the gripper's circle: blocked by the person, not by the table top
+    assert table.free_turn(0.0, 0.0) and not person.free_turn(0.0, 0.0)
+    # the high layer survives the trip through the two ROS topics
+    pytest.importorskip("nav_msgs")
+    from water_bottle_robot.perception.occupancy import map_from_msg, map_to_msg
+    g = map_from_msg(map_to_msg(person, "odom"), map_to_msg(person, "odom", high=True))
+    assert not g.free_footprint(*pose, margin=0.0)
+    g2 = map_from_msg(map_to_msg(table, "odom"), map_to_msg(table, "odom", high=True))
+    assert g2.free_footprint(*pose, margin=0.0)

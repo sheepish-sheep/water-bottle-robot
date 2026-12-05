@@ -21,6 +21,12 @@ import numpy as np
 # (wheels included) x -0.276..0.052, y +-0.209; the folded wrist/gripper (yaw 4.0) adds x up to
 # +0.11 and y down to -0.242 on the arm side.
 FOOTPRINT = (-0.28, 0.12, -0.25, 0.21)      # x_min, x_max, y_min, y_max
+# The stowed gripper (wrist straight out along the arm, arm in, lift high: pickup_task's travel
+# pose), and a held bottle, stick out on the arm side (-y) ABOVE table height. They're checked only
+# against the map's HIGH layer (obstacles reaching above HIGH_Z: people, walls, shelves), so the
+# gripper can pass over a table top while the base stays clear of the table.
+ARM_BOX = (-0.10, 0.06, -0.52, -0.15)        # x_min, x_max, y_min, y_max (base frame)
+HIGH_Z = 0.80                                # m: the travel pose keeps the gripper / bottle above this
 
 
 class LocalMap:
@@ -30,15 +36,19 @@ class LocalMap:
     # otherwise kept everyone who had walked past as a wall (the planner found no spot at all).
     PER_FRAME, MAX_HITS, FLOOR_BAND = 2.0, 6.0, 0.10
 
-    def __init__(self, size=6.0, res=0.04, z_min=0.06, z_max=1.6, center=(0.0, 0.0)):
+    def __init__(self, size=6.0, res=0.04, z_min=0.06, z_max=1.6, center=(0.0, 0.0), high_z=HIGH_Z):
         self.res, self.size = res, size
         self.n = int(round(size / res))
         self.origin = np.array(center, float) - size / 2
-        self.hits = np.zeros((self.n, self.n), np.float32)
-        self.z_min, self.z_max = z_min, z_max
+        self.hits = np.zeros((self.n, self.n), np.float32)       # anything between z_min and z_max
+        self.high = np.zeros((self.n, self.n), np.float32)       # ...that reaches above high_z
+        self.z_min, self.z_max, self.high_z = z_min, z_max, high_z
+        self._ver = 0                                            # bumps on every change (caches)
 
     def clear(self):
         self.hits[:] = 0
+        self.high[:] = 0
+        self._ver += 1
 
     def cell(self, x, y):
         i = int((x - self.origin[0]) / self.res)
@@ -62,6 +72,9 @@ class LocalMap:
         count = np.zeros_like(self.hits)
         ij = self._cells(pts[keep])
         np.add.at(count, (ij[:, 0], ij[:, 1]), 1.0)
+        count_high = np.zeros_like(self.hits)
+        ij = self._cells(pts[keep & (pts[:, 2] > self.high_z)])
+        np.add.at(count_high, (ij[:, 0], ij[:, 1]), 1.0)
         floor = np.zeros(self.hits.shape, bool)
         fl = self._cells(pts[(pts[:, 2] <= self.z_min) & (pts[:, 2] > -self.FLOOR_BAND)])
         floor[fl[:, 0], fl[:, 1]] = True
@@ -69,6 +82,10 @@ class LocalMap:
         self.hits += np.minimum(count, self.PER_FRAME)
         self.hits[floor] -= 1.0
         np.clip(self.hits, 0.0, self.MAX_HITS, out=self.hits)
+        self.high += np.minimum(count_high, self.PER_FRAME)
+        self.high[floor] -= 1.0
+        np.clip(self.high, 0.0, self.MAX_HITS, out=self.high)
+        self._ver += 1
 
     def add_depth(self, depth, K, R, t, ignore=(), stride=6, max_range=3.5):
         """depth: HxW (m) in a camera with intrinsics K, pose R (3x3), t (3,) in the fixed frame."""
@@ -90,6 +107,8 @@ class LocalMap:
         ii, jj = ii[m] + i0, jj[m] + j0
         ok = (ii >= 0) & (ii < self.n) & (jj >= 0) & (jj < self.n)
         self.hits[ii[ok], jj[ok]] = 0
+        self.high[ii[ok], jj[ok]] = 0
+        self._ver += 1
 
     def clear_capsule(self, a, b, r):
         """Forget obstacles within r of the segment a-b (the robot's own arm, seen by its head)."""
@@ -107,9 +126,19 @@ class LocalMap:
         t = np.clip(((px - a[0]) * ab[0] + (py - a[1]) * ab[1]) / max(1e-9, ab @ ab), 0, 1)
         d = np.hypot(px - (a[0] + t * ab[0]), py - (a[1] + t * ab[1]))
         self.hits[ii[d <= r], jj[d <= r]] = 0
+        self.high[ii[d <= r], jj[d <= r]] = 0
+        self._ver += 1
 
     def occupied(self, min_hits=2):
         return self.hits >= min_hits
+
+    def occupied_high(self, min_hits=2):
+        """Obstacles reaching above high_z (what the stowed gripper, sticking out above table
+        height, could hit). Cached until the map changes."""
+        key = (self._ver, min_hits, id(self.high))
+        if getattr(self, "_hi_key", None) != key:
+            self._hi, self._hi_key = self.high >= min_hits, key
+        return self._hi
 
     def inflated(self, radius, occ=None):
         """Obstacles grown by `radius` (m): a circle of that radius is clear where this is False."""
@@ -127,15 +156,21 @@ class LocalMap:
         out[inside] = grid[i[inside], j[inside]]
         return out
 
-    def free_footprint(self, x, y, yaw, margin=0.05, occ=None):
-        """Is the base's footprint at pose (x, y, yaw) clear?"""
-        occ = self.occupied() if occ is None else occ
-        x0, x1, y0, y1 = FOOTPRINT
+    def _box_hits(self, grid, box, x, y, yaw, margin):
+        x0, x1, y0, y1 = box
         c, s = math.cos(yaw), math.sin(yaw)
         step = self.res / 2
         bx, by = np.meshgrid(np.arange(x0 - margin, x1 + margin + 1e-9, step),
                              np.arange(y0 - margin, y1 + margin + 1e-9, step))
-        return not self._lookup(occ, x + c * bx - s * by, y + s * bx + c * by).any()
+        return self._lookup(grid, x + c * bx - s * by, y + s * bx + c * by).any()
+
+    def free_footprint(self, x, y, yaw, margin=0.05, occ=None):
+        """Is the robot clear at pose (x, y, yaw)? The base against every obstacle, the stowed
+        gripper (ARM_BOX) against the high ones only."""
+        occ = self.occupied() if occ is None else occ
+        if self._box_hits(occ, FOOTPRINT, x, y, yaw, margin):
+            return False
+        return not self._box_hits(self.occupied_high(), ARM_BOX, x, y, yaw, margin)
 
     def free_turn(self, x, y, margin=0.04, occ=None):
         """Can the base turn in place at (x, y)? (its sweep is a circle)"""
@@ -151,11 +186,12 @@ class LocalMap:
         return all(self.free_footprint(x, y, yaw_from + d * k / n, margin=margin, occ=occ) for k in range(n + 1))
 
     def _turn_grid(self, margin, occ):
-        key = (margin, id(occ))
+        key = (margin, id(occ), self._ver)
         if getattr(self, "_tg_key", None) != key:
-            x0, x1, y0, y1 = FOOTPRINT
-            r = max(math.hypot(a, b) for a in (x0, x1) for b in (y0, y1)) + margin
-            self._tg, self._tg_key = self.inflated(r, self.occupied() if occ is None else occ), key
+            r = _radius(FOOTPRINT) + margin
+            self._tg = self.inflated(r, self.occupied() if occ is None else occ) | \
+                self.inflated(_radius(ARM_BOX) + margin, self.occupied_high())
+            self._tg_key = key
         return self._tg
 
     def free_path(self, a, b, occ=None):
@@ -168,11 +204,19 @@ class LocalMap:
         return not self._lookup(g, a[0] + s * (b[0] - a[0]), a[1] + s * (b[1] - a[1])).any()
 
     def _path_grid(self, occ):
-        if getattr(self, "_pg_key", None) != id(occ):
+        key = (id(occ), self._ver)
+        if getattr(self, "_pg_key", None) != key:
             x0, x1, y0, y1 = FOOTPRINT
-            self._pg = self.inflated(max(abs(y0), abs(y1)) + 0.03, self.occupied() if occ is None else occ)
-            self._pg_key = id(occ)
+            self._pg = self.inflated(max(abs(y0), abs(y1)) + 0.03, self.occupied() if occ is None else occ) | \
+                self.inflated(max(abs(ARM_BOX[2]), abs(ARM_BOX[3])) + 0.03, self.occupied_high())
+            self._pg_key = key
         return self._pg
+
+
+def _radius(box):
+    """Farthest corner of a base-frame box from the base center (its sweep when turning in place)."""
+    x0, x1, y0, y1 = box
+    return max(math.hypot(a, b) for a in (x0, x1) for b in (y0, y1))
 
 
 def grasp_pose_for(bottle_xy, approach, reach, gx=-0.021):
@@ -246,7 +290,7 @@ def plan_base_pose(grid, bottle_xy, robot_pose, reach, **kw):
     return None if r is None else r[1]
 
 
-def map_to_msg(m: LocalMap, frame, stamp=None):
+def map_to_msg(m: LocalMap, frame, stamp=None, high=False):
     """nav_msgs/OccupancyGrid (row-major, x fastest) of the map's obstacles."""
     from nav_msgs.msg import OccupancyGrid
     msg = OccupancyGrid()
@@ -257,14 +301,20 @@ def map_to_msg(m: LocalMap, frame, stamp=None):
     msg.info.width = msg.info.height = int(m.n)
     msg.info.origin.position.x, msg.info.origin.position.y = float(m.origin[0]), float(m.origin[1])
     msg.info.origin.orientation.w = 1.0
-    msg.data = (m.occupied().T.astype(np.int8) * 100).ravel().tolist()     # our grid is [i(x), j(y)]
+    grid = m.occupied_high() if high else m.occupied()
+    msg.data = (grid.T.astype(np.int8) * 100).ravel().tolist()     # our grid is [i(x), j(y)]
     return msg
 
 
-def map_from_msg(msg):
+def map_from_msg(msg, high_msg=None):
+    """LocalMap from /bottle/obstacles (and /bottle/obstacles_high, the high layer: without it the
+    stowed gripper is checked against nothing)."""
     n, h = msg.info.width, msg.info.height
     g = LocalMap(size=n * msg.info.resolution, res=msg.info.resolution)
     g.n = n
     g.origin = np.array([msg.info.origin.position.x, msg.info.origin.position.y])
     g.hits = (np.array(msg.data, np.int8).reshape(h, n).T > 50).astype(np.float32) * 2
+    g.high = np.zeros_like(g.hits)
+    if high_msg is not None and len(high_msg.data) == len(msg.data):
+        g.high = (np.array(high_msg.data, np.int8).reshape(h, n).T > 50).astype(np.float32) * 2
     return g

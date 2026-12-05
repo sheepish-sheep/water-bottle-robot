@@ -81,14 +81,15 @@ class PickupConfig:
     # reach (closed loop)
     side_tol: float = 0.01                       # m off the arm's line that we accept (before extending)
     final_side_tol: float = 0.015                # m: at the pre-grasp, only fix bigger errors than this
-    carry_lift: float = 0.40                     # m: lift while traveling: gripper ~0.5 m up, below most tables
-                                                 # but off the floor and in people's view
-    travel_wrist_yaw: float = 4.0                # rad: folded in. The MuJoCo model allows 4.42 but Hello Robot's
-                                                 # driver stops at ~4.10, so stay under it. Measured on the model:
-                                                 # ~3 cm past the base on the arm side (4.2: 2.5 cm, 3.14: ~6 cm)
-    travel_wrist_pitch: float = -0.5
-    swing_arm: float = 0.10                      # m: the arm is out at least this far whenever the wrist folds
-                                                 # or unfolds: at arm 0 the gripper's swing hits the lift's rail
+    # Travel pose: the wrist stays STRAIGHT (yaw 0, out along the arm) the whole time, arm in, lift high,
+    # so the lowest point of the gripper (or of a held bottle) clears table tops. The wrist never swings
+    # next to the mast (that swing hit the lift's rail on the robot), and nothing needs unfolding at
+    # the bottle: only the lift comes down to the grasp height. The gripper sticks out ~0.25 m on the
+    # arm side above HIGH_Z; the planner checks it against the map's high layer (occupancy.ARM_BOX).
+    travel_clear_z: float = 0.85                 # m: lowest point of the gripper / held bottle while traveling
+    swing_arm: float = 0.10                      # m: the ONE fold-out (a run that starts with the wrist folded,
+                                                 # e.g. Hello Robot's stow) happens with the arm out this far:
+                                                 # at arm 0 the gripper's swing hits the lift's rail
     side_fix_max: float = 0.06                   # m: bigger side errors -> re-place the base
     final_sigma: float = 0.015                   # m: needed before the blind final approach
     final_wait: float = 2.0                      # s to wait for the gripper camera at the pre-grasp
@@ -107,6 +108,7 @@ class Ctx:
     def __init__(self, robot, cfg, res):
         self.robot, self.cfg, self.res = robot, cfg, res
         self.track = True          # keep the head on the bottle while waiting
+        self.holding = False       # the bottle is in the gripper (travel pose goes higher, stays open)
 
     def phase(self, name, note=""):
         self.res.phase = name
@@ -172,6 +174,7 @@ def _confirm(ctx):
     if v0 is None:
         return None
     p0, n0, g0 = _odom3(r, v0), v0.n, v0.generation
+    r.look_at(v0.position)              # it may be at the edge of the view, or a gripper-camera sighting
     t, v = 0.0, v0
     while t < c.confirm_time:
         v = r.bottle()
@@ -331,38 +334,58 @@ def to_odom(pose, p):
     return x + c * p[0] - s * p[1], y + s * p[0] + c * p[1]
 
 
-def stow_for_driving(ctx: Ctx):
-    """Fold the gripper in before the base moves: unfolded, it sticks out ~0.5 m to the robot's
-    right, outside the footprint the planner checks, and catches table legs (seen in sim).
-    Same order as stowing elsewhere: close, lift no higher than unfold_lift_max, arm in, fold."""
-    r, c, lim = ctx.robot, ctx.cfg, ctx.cfg.lim
-    carry = min(c.carry_lift, lim.unfold_lift_max)
-    if abs(r.joint("wrist_yaw") - c.travel_wrist_yaw) < 0.1 and r.joint("arm") < 0.03 and abs(r.joint("lift") - carry) < 0.05:
-        return
-    ctx.note("STOW", f"travel pose: gripper folded in, lift at {carry:.2f} m")
-    r.set_gripper("closed")
-    yield from ctx.wait(r.wait_gripper())
-    folded = abs(r.joint("wrist_yaw") - c.travel_wrist_yaw) < 0.1
-    r.move("arm", 0.0 if folded else c.swing_arm, lim.arm_speed)
-    r.move("lift", carry, lim.lift_speed)           # a natural carrying height, not the bottom
-    yield from ctx.settle()
-    if not folded:
-        yield from swing_wrist(ctx, c.travel_wrist_yaw, c.travel_wrist_pitch)
-    r.move("arm", 0.0, lim.arm_speed)
-    yield from ctx.settle()
+def travel_lift(ctx: Ctx):
+    """Lift for the travel pose: the gripper's lowest point (fingertips; the bottom of the bottle
+    when holding one) at travel_clear_z."""
+    c, kin, lim = ctx.cfg, ctx.cfg.kin, ctx.cfg.lim
+    below = c.grasp_frac * c.bottle_height if ctx.holding else lim.finger_below   # under the grasp point
+    return min(c.travel_clear_z - (kin.gz0 - below), kin.lift_max - 0.05)
 
 
-def swing_wrist(ctx: Ctx, yaw, pitch, roll=0.0):
-    """Fold or unfold the gripper with the arm out by swing_arm (extending it first if needed):
-    with the arm all the way in, the gripper's swing hits the lift's rail (seen on the robot)."""
+def wrist_folded(r):
+    return abs(r.joint("wrist_yaw")) > 0.5        # Hello Robot's stow (pi) or the old travel pose (4.0)
+
+
+def straighten_wrist(ctx: Ctx):
+    """Wrist straight out (yaw, pitch, roll 0). If it starts folded in, this is the only swing in
+    the whole task: arm out swing_arm first (at arm 0 the gripper hits the lift's rail), lift no
+    higher than unfold_lift_max (above it the gripper can hit the head)."""
     r, c, lim = ctx.robot, ctx.cfg, ctx.cfg.lim
-    if r.joint("arm") < c.swing_arm - 0.01:
-        r.move("arm", c.swing_arm, lim.arm_speed)
+    if wrist_folded(r):
+        ctx.note("UNFOLD", "wrist starts folded in: swinging it out once, arm out first")
+        r.move("arm", max(c.swing_arm, r.joint("arm")), lim.arm_speed)
+        if r.joint("lift") > lim.unfold_lift_max:
+            r.move("lift", lim.unfold_lift_max, lim.lift_speed)
         yield from ctx.settle()
-    r.move("wrist_yaw", yaw, lim.wrist_speed)
-    r.move("wrist_pitch", pitch, lim.wrist_speed)
-    r.move("wrist_roll", roll, lim.wrist_speed)
+    elif abs(r.joint("wrist_pitch")) < 0.05 and abs(r.joint("wrist_roll")) < 0.05 \
+            and abs(r.joint("wrist_yaw")) < 0.05:
+        return
+    r.move("wrist_yaw", 0.0, lim.wrist_speed)
+    r.move("wrist_pitch", 0.0, lim.wrist_speed)
+    r.move("wrist_roll", 0.0, lim.wrist_speed)
     yield from ctx.settle()
+
+
+def stow_for_driving(ctx: Ctx):
+    """Travel pose before the base moves: wrist straight out, arm in, lift high (travel_lift), gripper
+    closed unless it holds the bottle. Going up, the arm comes in at the same time; going down, the
+    arm comes in first (it's above the table at the grasp height, so it can always pull straight back)."""
+    r, lim = ctx.robot, ctx.cfg.lim
+    lift = travel_lift(ctx)
+    if not wrist_folded(r) and abs(r.joint("wrist_pitch")) < 0.1 and r.joint("arm") < 0.02 \
+            and abs(r.joint("lift") - lift) < 0.03:
+        return
+    ctx.note("STOW", f"travel pose: wrist straight, arm in, lift {lift:.2f} m"
+                     + (" (holding the bottle)" if ctx.holding else ""))
+    yield from straighten_wrist(ctx)
+    r.move("arm", 0.0, lim.arm_speed)
+    if lift < r.joint("lift") - 0.01:
+        yield from ctx.settle()
+    r.move("lift", lift, lim.lift_speed)
+    yield from ctx.settle()
+    if not ctx.holding:                 # close only with the arm in: never on the bottle by accident
+        r.set_gripper("closed")
+        yield from ctx.wait(r.wait_gripper())
 
 
 def drive_route(ctx: Ctx, waypoints, final):
@@ -535,18 +558,16 @@ def grasp_height(ctx: Ctx, v):
 
 
 def prepare_arm(ctx: Ctx, lift):
-    """Raise (unfold no higher than unfold_lift_max), unfold, open, finish raising."""
+    """Lift to the grasp height and open, together. The wrist is already straight (travel pose),
+    so nothing swings near the bottle or the mast. Coming down from the travel height with the arm
+    in keeps the fingertips above the table (the grasp height is above it)."""
     r, lim = ctx.robot, ctx.cfg.lim
     ctx.phase("PREPARE", f"lift {lift:.2f}")
-    r.move("arm", ctx.cfg.swing_arm, lim.arm_speed)  # out ~10 cm first: unfolding at arm 0 hits the rail
-    r.move("lift", min(lift, lim.unfold_lift_max), lim.lift_speed)
-    yield from ctx.settle()
-    yield from swing_wrist(ctx, 0.0, 0.0)
+    yield from straighten_wrist(ctx)
     r.set_gripper("open")
+    r.move("lift", lift, lim.lift_speed)
+    yield from ctx.settle()
     yield from ctx.wait(r.wait_gripper())
-    if lift > lim.unfold_lift_max:
-        r.move("lift", lift, lim.lift_speed)
-        yield from ctx.settle()
 
 
 def _check(ctx, v, gen):
@@ -726,8 +747,7 @@ def pickup(robot, cfg: PickupConfig = PickupConfig(), res: Result = None):
             if cfg.stop_after == "reach":
                 ctx.phase("STOPPED", "at the grasp point, gripper open; pulling back without grasping")
                 yield from back_off(ctx)
-                robot.move("arm", 0.0, lim.arm_speed)
-                yield from ctx.settle()
+                yield from stow_for_driving(ctx)
                 res.ok, res.reason = True, "stopped after the reach"
                 return res
             ok, why = yield from grasp_and_verify(ctx, arm)
@@ -767,11 +787,15 @@ def pickup(robot, cfg: PickupConfig = PickupConfig(), res: Result = None):
         yield from ctx.settle()
     ctx.phase("RETRACT")
     ctx.track = False
+    ctx.holding = True
     robot.move("arm", 0.0, lim.arm_speed)
     yield from ctx.settle()
     if getattr(robot, "senses_holding", True) and not robot.gripper_holding():
         res.ok, res.reason = False, "dropped the bottle while pulling it in"
         return res
+    if cfg.scenario != "handoff":
+        ctx.phase("CARRY", "travel pose with the bottle: above table height")
+        yield from stow_for_driving(ctx)
     ctx.phase("DONE")
     res.ok = True
     return res

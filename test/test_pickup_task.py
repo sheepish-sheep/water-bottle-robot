@@ -63,6 +63,7 @@ class FakeRobot(PickupRobot):
             gp = self.grasp_point_base()
             if np.linalg.norm(pb[:2] - gp[:2]) < 0.4:
                 self.seen_t["gripper"] = self.t
+                self.hits = getattr(self, "hits", 0) + 1
 
     # --- PickupRobot ---
     def joint(self, name):
@@ -320,7 +321,7 @@ def test_sweep_first_looks_where_the_head_points():
     r._update_seen()
     found, t, _ = _search_time(r, "sweep")
     assert found and t < 1.0
-    assert abs(r.j["head_pan"]) < 0.05                # it never turned away
+    assert abs(r.j["head_pan"] - math.atan2(-0.1, 1.0)) < 0.05     # it stayed on the bottle (centered it)
 
 
 class PanLog(FakeRobot):
@@ -409,11 +410,23 @@ class WristLog(FakeRobot):
 
 
 @pytest.mark.parametrize("stop", [None, "reach"])
-def test_the_wrist_only_folds_or_unfolds_with_the_arm_out(stop):
+def test_the_wrist_only_swings_with_the_arm_out(stop):
     # at arm 0 the gripper's swing hits the lift's rail (real robot): every fold and unfold,
     # including the travel pose at the start and the unfold before the reach, has the arm out
     r = WristLog((0.4, 1.5, 0.88))
     res = run(r, stop_after=stop)
     assert res.ok, res.log[-6:]
-    assert len(r.swings) >= 2                          # folded to travel, unfolded to reach
-    assert min(r.swings) >= 0.089, r.swings
+    assert r.swings and min(r.swings) >= 0.089, r.swings
+    yaws = getattr(r, "yaw_after_start", None)
+
+
+def test_the_wrist_swings_once_at_most_and_stays_straight():
+    # the travel pose keeps the wrist straight: a run that starts folded (Hello Robot's stow) swings
+    # it out once, with the arm out; one that starts straight never swings it
+    r = WristLog((0.4, 1.5, 0.88))
+    res = run(r)
+    assert res.ok and len(r.swings) <= 2, r.swings      # one swing (2 steps at most in the fake)
+    r2 = WristLog((0.4, 1.5, 0.88))
+    r2.j["wrist_yaw"] = 0.0
+    res2 = run(r2)
+    assert res2.ok and not getattr(r2, "swings", []), r2.swings

@@ -57,6 +57,8 @@ class RosPickupRobot(RosRobot, PickupRobot):
         from std_srvs.srv import Trigger
         from nav_msgs.msg import OccupancyGrid
         self.node.create_subscription(String, "/bottle/state", self.on_state, 10)
+        self._map_high = None
+        self.node.create_subscription(OccupancyGrid, "/bottle/obstacles_high", self.on_map_high, 1)
         self.node.create_subscription(OccupancyGrid, "/bottle/obstacles", self.on_map, 1)
         self.reset_client = self.node.create_client(Trigger, "/bottle/reset")
         self.clear_map_client = self.node.create_client(Trigger, "/bottle/clear_map")
@@ -65,9 +67,15 @@ class RosPickupRobot(RosRobot, PickupRobot):
         with self._lock:
             self.state, self.state_t = json.loads(msg.data), time.time()
 
+    def on_map_high(self, msg):
+        with self._lock:
+            self._map_high = msg
+
     def on_map(self, msg):
         from water_bottle_robot.perception.occupancy import map_from_msg
-        g = map_from_msg(msg)
+        with self._lock:
+            high = self._map_high
+        g = map_from_msg(msg, high)
         with self._lock:
             self.grid = g
 
