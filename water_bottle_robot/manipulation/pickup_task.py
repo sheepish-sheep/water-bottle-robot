@@ -96,7 +96,13 @@ class PickupConfig:
     lift_tol: float = 0.015                      # m: re-aim the lift during the reach if the height estimate moves more
     # grasp
     grasp_frac: float = 0.40                     # table: grasp at this fraction of the bottle's height
-    verify_lift: float = 0.03                    # m: lift this much to check the bottle comes along
+    verify_lift: float = 0.04                    # m: lift this much to check the bottle comes along
+    verify_look: float = 0.6                     # s of head measurements before and after that lift
+    verify_min_views: int = 3                    # ...at least this many each, or vision can't tell
+    verify_rise_frac: float = 0.5                # held: the head saw it rise >= this x verify_lift
+    verify_max_shift: float = 0.05               # m: ...and not jump sideways more than this
+    grip_effort_margin: float = 8.0              # gripper effort (robot units; % on Stretch) above the
+                                                 # empty close that means it's squeezing the bottle
     attempts: int = 3
     lift_clear: float = 0.06                     # m: table: lift this much before pulling in
     hand_clearance: float = 0.07                 # handoff: grasp this far above the hand
@@ -109,6 +115,7 @@ class Ctx:
         self.robot, self.cfg, self.res = robot, cfg, res
         self.track = True          # keep the head on the bottle while waiting
         self.holding = False       # the bottle is in the gripper (travel pose goes higher, stays open)
+        self.grip_empty_effort = None   # gripper effort closed on nothing, this run (grasp check)
 
     def phase(self, name, note=""):
         self.res.phase = name
@@ -384,8 +391,19 @@ def stow_for_driving(ctx: Ctx):
     r.move("lift", lift, lim.lift_speed)
     yield from ctx.settle()
     if not ctx.holding:                 # close only with the arm in: never on the bottle by accident
-        r.set_gripper("closed")
-        yield from ctx.wait(r.wait_gripper())
+        yield from close_empty(ctx)
+
+
+def close_empty(ctx: Ctx):
+    """Close the gripper on nothing and remember its effort: the grasp check's reference."""
+    r = ctx.robot
+    r.set_gripper("closed")
+    yield from ctx.wait(r.wait_gripper())
+    yield from ctx.pause(0.3)
+    e = yield from _gripper_effort(ctx)
+    if e is not None:
+        ctx.grip_empty_effort = e
+        ctx.note("GRIP_REF", f"gripper effort closed on nothing: {e:.1f}")
 
 
 def drive_route(ctx: Ctx, waypoints, final):
@@ -654,58 +672,95 @@ def reach(ctx: Ctx, v0):
     return target
 
 
+def _gripper_effort(ctx, n=6):
+    """Mean |gripper effort| over a few ticks, or None if the robot doesn't report it."""
+    r, vals = ctx.robot, []
+    for _ in range(n):
+        e = r.gripper_effort()
+        if e is None:
+            return None
+        vals.append(abs(e))
+        yield
+    return float(np.mean(vals))
+
+
+def _head_view(ctx, seconds):
+    """Median of the head camera's OWN measurements over the next `seconds` (base frame), or None."""
+    r = ctx.robot
+    t0 = r.now()
+    yield from ctx.pause(seconds)
+    pts = r.camera_points("head", t0)
+    return (np.median(np.array(pts), 0), len(pts)) if len(pts) >= ctx.cfg.verify_min_views else (None, len(pts))
+
+
 def grasp_and_verify(ctx: Ctx, arm_grasp):
-    """Close and check we have it. Two independent checks, either can fail the grasp:
-    the gripper (stopped on something; only if the robot can sense that) and the cameras
-    (after a small lift the bottle is where the gripper is, and rose with it)."""
-    r, c, kin, lim = ctx.robot, ctx.cfg, ctx.cfg.kin, ctx.cfg.lim
+    """Close and check we have it, from evidence measured in THIS run (no absolute thresholds that
+    depend on the bottle or the light):
+      vision  the head camera's own measurements just after closing vs just after lifting
+              verify_lift: held, the bottle rose with the gripper; missed, it stayed. Both views
+              share the head's biases (fingers hiding part of the band shift the width-based
+              distance and the height, which made the old check -- head after vs fused estimate
+              before -- fail every real grasp), so the difference is trustworthy.
+      effort  the gripper's effort closed on the bottle vs closed on nothing (measured when it
+              closed for the travel pose): squeezing a bottle takes more.
+    Vision decides when it's clear; else the effort; else the robot's own holding sense; else
+    it's taken as held (logged as unverified)."""
+    r, c, lim = ctx.robot, ctx.cfg, ctx.cfg.lim
     senses = getattr(r, "senses_holding", True)
     ctx.phase("GRASP")
     v0 = r.bottle()
-    r.set_gripper("closed")
-    yield from ctx.wait(r.wait_gripper())
-    yield from ctx.pause(0.3)
-    if senses and not r.gripper_holding():
-        return False, "gripper closed on nothing"
-    if c.scenario == "handoff":
-        return True, ""
-    lift0 = r.joint("lift")
-    r.move("lift", lift0 + c.verify_lift, 0.05)
-    yield from ctx.settle()
-    yield from ctx.pause(0.5)
-    if senses and not r.gripper_holding():
-        return False, "bottle slipped out when lifted"
-    # vision: where the cameras see the bottle now (a fresh measurement, not the old estimate).
-    # Look where it should be (in the gripper) so the head camera gets a view.
-    expect_y = kin.gy0 - arm_grasp + lim.grasp_depth
-    # look at the bottle's MIDDLE where it should now be (where it was + the lift): looking at the
-    # grasp point puts the gripper itself between the head camera and the bottle
-    if v0 is not None:
-        expect = np.array(v0.position) + np.array([0.0, 0.0, c.verify_lift])
-    else:
-        expect = np.array([kin.gx, expect_y, r.joint("lift") + kin.gz0])
+    # the head looks at the bottle and holds still for the whole check
     ctx.track = False
-    r.look_at(expect)
-    t, v = 0.0, None
     try:
-        while t < 4.0:
-            v = r.bottle()
-            if v is not None and v.age < 0.6 and t > 0.8:      # a measurement taken after the lift
-                break
-            yield
-            t += r.dt
+        if v0 is not None:
+            r.look_at(np.array(v0.position) + np.array([0.0, 0.0, c.verify_lift / 2]))
+        r.set_gripper("closed")
+        yield from ctx.wait(r.wait_gripper())
+        yield from ctx.pause(0.3)
+        eff = yield from _gripper_effort(ctx)
+        if senses and not r.gripper_holding():
+            return False, "gripper closed on nothing"
+        if c.scenario == "handoff":
+            return True, ""
+        before, nb = yield from _head_view(ctx, c.verify_look)
+        lift0 = r.joint("lift")
+        r.move("lift", lift0 + c.verify_lift, lim.lift_speed * 0.5)
+        yield from ctx.settle()
+        after, na = yield from _head_view(ctx, c.verify_look)
     finally:
         ctx.track = True
-    if v is None or v.age >= 0.6:
-        if senses:
-            ctx.note("VERIFY", "no fresh camera view of the bottle: going on the gripper")
-            return True, ""
-        return False, "couldn't see the bottle to check the grasp"
-    off = math.hypot(v.position[0] - kin.gx, v.position[1] - expect_y)
-    rose = (v.position[2] - v0.position[2]) if v0 is not None else c.verify_lift
-    ctx.note("VERIFY", f"bottle {off * 100:.1f} cm from the gripper, rose {rose * 100:+.1f} cm")
-    if off > 0.05 or rose < 0.4 * c.verify_lift:
-        return False, f"the cameras say it's not in the gripper ({off * 100:.0f} cm away, rose {rose * 100:+.0f} cm)"
+    if senses and not r.gripper_holding():
+        return False, "bottle slipped out when lifted"
+    # --- vision
+    vision, vtxt = None, f"head views {nb}/{na}"
+    if before is not None and after is not None:
+        rose = float(after[2] - before[2])
+        shift = float(np.hypot(*(after[:2] - before[:2])))
+        vtxt = f"head: rose {rose * 100:+.1f} cm of {c.verify_lift * 100:.0f}, moved {shift * 100:.1f} cm sideways"
+        if rose >= c.verify_rise_frac * c.verify_lift and shift < c.verify_max_shift:
+            vision = True
+        elif rose < 0.5 * c.verify_rise_frac * c.verify_lift:
+            vision = False
+    # --- gripper effort, against closing on nothing earlier in this run
+    effort, etxt = None, "effort: no empty-close reference"
+    if eff is not None and ctx.grip_empty_effort is not None:
+        d = eff - ctx.grip_empty_effort
+        etxt = f"effort {eff:.1f} vs {ctx.grip_empty_effort:.1f} empty ({d:+.1f})"
+        if d >= c.grip_effort_margin:
+            effort = True
+        elif d < 0.3 * c.grip_effort_margin:
+            effort = False
+    elif eff is not None:
+        etxt = f"effort {eff:.1f} (no empty-close reference)"
+    ctx.note("VERIFY", f"{vtxt}; {etxt}")
+    for verdict, name in ((vision, "the head camera"), (effort, "the gripper effort")):
+        if verdict is not None:
+            if verdict:
+                return True, ""
+            return False, f"{name} says it's not in the gripper ({vtxt}; {etxt})"
+    if senses:
+        return (True, "") if r.gripper_holding() else (False, "gripper closed on nothing")
+    ctx.note("UNVERIFIED", "neither the cameras nor the effort could tell: going on as if held")
     return True, ""
 
 
@@ -725,6 +780,8 @@ def pickup(robot, cfg: PickupConfig = PickupConfig(), res: Result = None):
     lim = cfg.lim
     ctx.phase("START")
     yield from stow_for_driving(ctx)          # travel pose first: not searching with the gripper at the floor
+    if ctx.grip_empty_effort is None and robot.joint("arm") < 0.05:
+        yield from close_empty(ctx)           # already stowed: still measure the empty close once
     found = yield from search(ctx)
     if not found:
         res.ok, res.reason = False, "didn't find the bottle"

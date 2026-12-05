@@ -50,6 +50,8 @@ class RosPickupRobot(RosRobot, PickupRobot):
         self.reset_client = None
         self.grid = None           # LocalMap from /bottle/obstacles
         self._hist = {}            # joint -> [(t, pos)], to tell if it's still (see _speed)
+        self._map_high = None      # /bottle/obstacles_high, paired with the next /bottle/obstacles
+        self._meas = {}            # camera -> [(t, frame, position)]: its own measurements (grasp check)
 
     # --- the localizer ---
     def enable_localizer(self):
@@ -57,15 +59,57 @@ class RosPickupRobot(RosRobot, PickupRobot):
         from std_srvs.srv import Trigger
         from nav_msgs.msg import OccupancyGrid
         self.node.create_subscription(String, "/bottle/state", self.on_state, 10)
-        self._map_high = None
         self.node.create_subscription(OccupancyGrid, "/bottle/obstacles_high", self.on_map_high, 1)
         self.node.create_subscription(OccupancyGrid, "/bottle/obstacles", self.on_map, 1)
         self.reset_client = self.node.create_client(Trigger, "/bottle/reset")
         self.clear_map_client = self.node.create_client(Trigger, "/bottle/clear_map")
 
     def on_state(self, msg):
+        st = json.loads(msg.data)
         with self._lock:
-            self.state, self.state_t = json.loads(msg.data), time.time()
+            self.state, self.state_t = st, time.time()
+            # each camera's own latest measurement (fixed frame): keep the distinct ones
+            for cam, info in (st.get("cameras") or {}).items():
+                m = info.get("meas")
+                if m is None:
+                    continue
+                buf = self._meas.setdefault(cam, [])
+                if not buf or buf[-1][0] != m["t"]:
+                    buf.append((m["t"], st.get("frame"), np.array(m["position"], float)))
+                    del buf[:-60]
+
+    def now(self):
+        return time.time()
+
+    def camera_points(self, camera, since):
+        """The camera's own measurements after `since`, in the CURRENT base frame (the base holds
+        still while they're used: the grasp check)."""
+        with self._lock:
+            buf = list(self._meas.get(camera, []))
+        out = []
+        for t, frame, z in buf:
+            if t <= since:
+                continue
+            try:
+                tf = self._tf("base_link", frame)
+            except Exception:
+                continue
+            from water_bottle_robot.perception.bottle_localizer import quat_to_R
+            q, tr = tf.transform.rotation, tf.transform.translation
+            out.append(quat_to_R(q.x, q.y, q.z, q.w) @ z + np.array([tr.x, tr.y, tr.z]))
+        return out
+
+    def gripper_effort(self):
+        try:
+            return float(self._js(self.GRIPPER)[2])
+        except Exception:
+            return None
+
+    def sample(self, t):
+        if self.log:
+            self.log.writerow([f"{t:.2f}", self.phase, f"{self.joint('lift'):.4f}", f"{self.joint('arm'):.4f}",
+                               f"{self.joint('wrist_yaw'):.3f}", f"{self.finger():.3f}",
+                               f"{self._js('wrist_extension')[2]:.2f}", f"{self._js(self.GRIPPER)[2]:.2f}"])
 
     def on_map_high(self, msg):
         with self._lock:
@@ -377,7 +421,8 @@ def main(argv=None):
 
     print("connecting to the driver ...")
     node, Bool = make_node()
-    log_path, log_file, log = new_log(["t", "phase", "lift", "arm", "wrist_yaw", "finger_rad", "arm_effort_pct"])
+    log_path, log_file, log = new_log(["t", "phase", "lift", "arm", "wrist_yaw", "finger_rad", "arm_effort_pct",
+                                         "gripper_effort"])
     robot = RosPickupRobot(node, args.close_pct, args.holding_pct, log)
     robot.enable_localizer()
     homed = []

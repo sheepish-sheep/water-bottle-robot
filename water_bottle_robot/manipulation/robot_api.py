@@ -99,4 +99,18 @@ class PickupRobot(RobotInterface):
         """Lift motor effort (for feeling contact when placing). Units are the robot's own."""
         return 0.0
 
+    def now(self):
+        """The robot's clock (s): the same clock as camera_points' times."""
+        raise NotImplementedError
+
+    def camera_points(self, camera, since):
+        """This camera's OWN bottle measurements (not fused with the others) taken after time
+        `since` (now()), as base-frame positions. [] if the robot can't tell."""
+        return []
+
+    def gripper_effort(self):
+        """Gripper motor effort (the robot's own units), or None if unknown. Only compared with
+        the same robot's empty-close effort, measured in the same run."""
+        return None
+
     senses_holding = True   # gripper_holding() is meaningful (False on our real robot: bendy fingers)

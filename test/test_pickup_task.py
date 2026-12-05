@@ -56,9 +56,15 @@ class FakeRobot(PickupRobot):
         pb = self.to_base(self.bottle_w)
         ang = math.atan2(pb[1], pb[0])
         d = (ang - self.j["head_pan"] + math.pi) % (2 * math.pi) - math.pi
-        if abs(d) < self.head_fov and np.linalg.norm(pb[:2]) < 3.0:
+        if abs(d) < self.head_fov and np.linalg.norm(pb[:2]) < 3.0 and not getattr(self, "head_blind", False):
             self.seen_t["head"] = self.t
             self.hits = getattr(self, "hits", 0) + 1          # measurements, like the tracker's n
+            # the head's own measurement: with the fingers closed around the bottle they hide part
+            # of the band, which biases the width-based distance and the height (seen on the robot)
+            z = pb + np.random.default_rng(int(self.t * 1000)).normal(0, 0.004, 3)
+            if self.grip == "closed" and self.grasps and np.linalg.norm(pb[:2] - self.grasp_point_base()[:2]) < 0.1:
+                z = z + np.asarray(getattr(self, "gripped_head_bias", (0.0, 0.0, 0.0)))
+            self.meas = getattr(self, "meas", []) + [(self.t, z)]
         if self.j["wrist_yaw"] < 0.3 and self.j["arm"] > 0.05:
             gp = self.grasp_point_base()
             if np.linalg.norm(pb[:2] - gp[:2]) < 0.4:
@@ -66,6 +72,19 @@ class FakeRobot(PickupRobot):
                 self.hits = getattr(self, "hits", 0) + 1
 
     # --- PickupRobot ---
+    def now(self):
+        return self.t
+
+    def camera_points(self, camera, since):
+        return [z for t, z in getattr(self, "meas", []) if t > since] if camera == "head" else []
+
+    def gripper_effort(self):
+        if not getattr(self, "reports_effort", True):
+            return None
+        if self.grip != "closed":
+            return 1.0
+        return 30.0 if self.holding else 6.0
+
     def joint(self, name):
         return self.j[name]
 
@@ -214,14 +233,46 @@ def test_vision_checks_the_grasp_when_the_gripper_cant_tell():
     r = FakeRobot((1.0, 0.2, 0.88), senses=False)
     res = run(r)
     assert res.ok
-    assert any(n == "VERIFY" and "from the gripper" in s for n, s in res.log)
+    assert any(n == "VERIFY" and "head: rose" in s for n, s in res.log)
+
+
+def test_grasp_check_survives_the_fingers_biasing_the_head():
+    # the real robot's failure: once gripped, the head saw the bottle ~5 cm off and 4.5 cm LOWER
+    # (fingers hiding part of the band). Comparing the head with itself before/after the lift
+    # cancels that; the old check (head vs the fused estimate before closing) failed every grasp
+    r = FakeRobot((1.0, 0.2, 0.88), senses=False)
+    r.gripped_head_bias = (0.04, 0.03, -0.045)
+    r.reports_effort = False
+    res = run(r)
+    assert res.ok, res.log[-5:]
+    assert not any(n == "MISS" for n, _ in res.log)
+
+
+def test_gripper_effort_decides_when_the_head_cant_see():
+    r = FakeRobot((1.0, 0.2, 0.88), senses=False)
+    gen_ok = run_with_blind_verify(r)
+    assert gen_ok.ok and any(n == "VERIFY" and "effort 30.0 vs 6.0" in s for n, s in gen_ok.log)
+    r2 = FakeRobot((1.0, 0.2, 0.88), senses=False, slips=True)
+    res2 = run_with_blind_verify(r2)
+    assert not res2.ok and any(n == "MISS" and "gripper effort" in s for n, s in res2.log)
+
+
+def run_with_blind_verify(r):
+    """Run a pickup where the head camera sees nothing during the grasp check."""
+    res = Result()
+    gen = pickup(r, PickupConfig(bottle_height=0.27), res)
+    for i, _ in enumerate(gen):
+        r.head_blind = res.phase == "GRASP"
+        r._step()
+        assert i < 20000
+    return res
 
 
 def test_vision_catches_a_grasp_that_didnt_hold():
     r = FakeRobot((1.0, 0.2, 0.88), senses=False, slips=True)
     res = run(r)
     assert not res.ok
-    assert any(n == "MISS" and "cameras say" in s for n, s in res.log)
+    assert any(n == "MISS" and "head camera says" in s for n, s in res.log)
 
 
 def test_gives_up_cleanly_when_there_is_no_bottle():

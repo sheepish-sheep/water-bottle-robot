@@ -151,6 +151,7 @@ class SimCamera:
             return None
         z, C = camera_to_fixed(m.point, m.sigma, R, p)
         tracker.update(z, C, t, self.spec.name)
+        self.meas = (getattr(self, "meas", []) + [(t, np.array(z, float))])[-60:]   # its own, unfused
         return m
 
     def close(self):
@@ -231,6 +232,17 @@ class SimStretch(PickupRobot):
 
     def forget_bottle(self):
         self.tracker.reset()
+
+    def now(self):
+        return float(self.d.time)
+
+    def camera_points(self, camera, since):
+        x, y, yaw = self.base_pose()
+        c, s_ = math.cos(yaw), math.sin(yaw)
+        Rb = np.array([[c, -s_, 0], [s_, c, 0], [0, 0, 1.0]])
+        o = np.array([x, y, self.d.xpos[self.base][2]])
+        return [Rb.T @ (z - o) for cam in self.cameras if cam.spec.name == camera
+                for t, z in getattr(cam, "meas", []) if t > since]
 
     def obstacle_map(self):
         return self.map

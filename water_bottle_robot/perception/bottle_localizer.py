@@ -190,6 +190,9 @@ def main(argv=None):
                 if n.height_range[0] <= z[2] <= n.height_range[1]:
                     with n.lock:
                         n.tracker.update(z, C, time.time(), self.name)
+                        # this camera's own latest measurement (not fused): the grasp check compares the
+                        # head's before/after-lift views, which share any bias (e.g. fingers over the band)
+                        self.last_meas = (time.time(), [float(v) for v in z])
                 else:                   # under the floor / over a person's head: a false detection
                     n.get_logger().info(f"{self.name}: ignored a detection {z[2]:+.2f} m above the floor",
                                         throttle_duration_sec=2.0)
@@ -308,6 +311,10 @@ def main(argv=None):
                 e = self.tracker.estimate(time.time())
             cams = {w.name: {"fps": round(w.fps, 1), "detect_ms": round(w.ms, 1),
                              "method": (w.pipeline.last_box is not None)} for w in self.workers}
+            for w in self.workers:
+                lm = getattr(w, "last_meas", None)
+                if lm is not None:
+                    cams[w.name]["meas"] = {"t": round(lm[0], 3), "position": lm[1]}
             state = {"frame": self.fixed_frame, "seen": e is not None, "cameras": cams}
             if e is not None:
                 state.update(position=e.position.tolist(), cov=e.cov.tolist(), age=round(e.age, 3),
