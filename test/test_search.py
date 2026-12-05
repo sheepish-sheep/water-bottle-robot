@@ -439,3 +439,59 @@ def test_tall_obstacles_still_guard_the_gripper_when_the_lidar_is_clear():
     turns = [m[1] for m in r.base_moves if m[0] == "turn"]
     assert turns and all(a > 0 for a in turns), (res.log, turns)    # anticlockwise only
     assert found
+
+
+def test_with_the_map_blocked_the_lidar_decides_the_straight_drive():
+    # robot 3061: the head's map showed no route to the bottle and the pickup gave up; now the
+    # straight way is taken if the live lidar shows it clear (turning to face it, then the strip)
+    from water_bottle_robot.manipulation.handoff_controller import Result
+    from water_bottle_robot.manipulation.pickup_task import Ctx, PickupConfig, _straight_clear
+    p, drive = np.array([1.2, -0.9, 0.88]), 0.8
+    far = lambda: _person_map((5.0, 5.0), r=0.02)                    # noqa: E731
+    clear = LidarRobot(tuple(p), lidar=[(-1.5, 1.5)])
+    clear.obstacle_map = far
+    assert _straight_clear(Ctx(clear, PickupConfig(), Result()), p, drive)
+    in_the_way = LidarRobot(tuple(p), lidar=[(0.55, -0.42)])         # a chair leg on the way
+    in_the_way.obstacle_map = far
+    assert not _straight_clear(Ctx(in_the_way, PickupConfig(), Result()), p, drive)
+    no_lidar = MappedRobot(tuple(p))
+    no_lidar.obstacle_map = far
+    assert not _straight_clear(Ctx(no_lidar, PickupConfig(), Result()), p, drive)
+
+
+class VeryFlakyRobot(FlakyRobot):
+    """A bottle ~1.9 m away the detector catches only every 1.5 s: longer than the confirm window,
+    so the first sighting is rejected (the MuJoCo sim's trial 4: seen once, search over)."""
+    every = 1.5
+
+
+def test_a_far_bottle_rejected_once_is_found_by_the_second_look():
+    r = VeryFlakyRobot(_at(-60, dist=1.9))
+    found, t, res = _search_time(r, "look")
+    names = [n for n, _ in res.log]
+    assert found and "REJECT" in names and "SECOND_LOOK" in names, res.log
+    assert any(n == "FOUND" and "second look" in s for n, s in res.log)
+
+
+class OneOffRobot(RealisticRobot):
+    """No bottle anywhere; the detector fires once on something at one spot and never again."""
+
+    def __init__(self, **kw):
+        super().__init__(_at(0, dist=9.0), visible=False, **kw)
+
+    def bottle(self):
+        from water_bottle_robot.manipulation.robot_api import BottleView
+        if not getattr(self, "_fired", False) and abs(self.j["head_pan"] + 1.0) < 0.2:
+            self._fired = True
+            self._fake_until = self.t + 0.1
+        if self.t < getattr(self, "_fake_until", -1.0):
+            p = self.to_base(np.array([0.8, -1.2, 0.9]))
+            return BottleView(p, np.eye(3) * 0.03 ** 2, 0.0, {"head": 0.0}, 1, self.gen)
+        return None
+
+
+def test_a_one_off_false_sighting_isnt_accepted_on_the_second_look():
+    r = OneOffRobot()
+    found, t, res = _search_time(r, "look")
+    names = [n for n, _ in res.log]
+    assert not found and "REJECT" in names and "SECOND_LOOK" in names, res.log

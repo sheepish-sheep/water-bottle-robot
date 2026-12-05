@@ -645,3 +645,57 @@ def test_handover_keeps_the_bottle_if_nobody_takes_it():
     assert r.gripper_holding()                            # never dropped it
     assert r.joint("arm") < 0.02
     assert "RELEASE" not in [n for n, _ in res.log]
+
+
+class OccludedRobot(FakeRobot):
+    """Robot 3061: within ~0.95 m the stowed gripper is between the head and the bottle, so the
+    head stops seeing it exactly when the base reaches the grasp pose. The gripper camera sees it
+    once the arm is out (FakeRobot's rule)."""
+
+    def _update_seen(self):
+        pb = self.to_base(self.bottle_w)
+        self.head_blind = bool(np.hypot(pb[0], pb[1]) < 0.95)
+        super()._update_seen()
+
+
+class HeadBiasRobot(FakeRobot):
+    """Robot 3061: close up, the gripper hides part of the band from the head, and the head's
+    estimate slides (8 cm to the side, 9 cm low) unless the gripper camera sees the bottle."""
+
+    def bottle(self):
+        v = super().bottle()
+        if v is None:
+            return v
+        if np.hypot(v.position[0], v.position[1]) < 0.95 and not v.seen_by("gripper"):
+            v.position = v.position + np.array([0.08, 0.0, -0.09])
+        return v
+
+
+@pytest.mark.parametrize("xy", [(1.0, -0.9), (0.3, -1.1), (-0.6, -0.9)])
+def test_the_head_losing_the_bottle_at_the_grasp_pose_doesnt_stop_the_pickup(xy):
+    r = OccludedRobot((xy[0], xy[1], 0.88))
+    res = run(r)
+    assert res.ok and r.holding, res.log
+    assert "REMEMBERED" in [n for n, _ in res.log]
+
+
+def test_a_head_estimate_that_slides_close_up_doesnt_derail_the_reach():
+    r = HeadBiasRobot((1.0, -0.9, 0.88))
+    res = run(r)
+    assert res.ok and r.holding, res.log
+    assert not any("off the arm's line" in s for _, s in res.log), res.log
+
+
+def test_never_grasps_blind_at_a_remembered_spot():
+    # remembered, and the gripper camera never sees it there (it was taken away): no blind grasp
+    r = OccludedRobot((1.0, -0.9, 0.88))
+    gen = pickup(r, PickupConfig(bottle_height=0.27), Result())
+    res = Result()
+    gen = pickup(r, PickupConfig(bottle_height=0.27), res)
+    for i, _ in enumerate(gen):
+        r._step()
+        if any(n == "REMEMBERED" for n, _ in res.log):
+            r.visible = False                 # gone: neither camera will see it
+            r.j["wrist_yaw"] = 1.0            # (FakeRobot's gripper camera needs the wrist straight)
+        assert i < 30000
+    assert not res.ok and r.grasps == 0, res.log
