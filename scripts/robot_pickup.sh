@@ -38,8 +38,10 @@ check() {
     if [[ -n "$r" ]]; then printf "  %-42s %6s Hz\n" "$t" "$r"; else printf "  %-42s MISSING\n" "$t"; ok=0; fi
   done
   echo "== odom (needs broadcast_odom_tf:=True)"
-  # tf2_echo takes 2-5 s to start on the robot with the cameras running: give it 15
-  if timeout 15 ros2 run tf2_ros tf2_echo odom base_link 2>/dev/null | grep -q -m1 Translation; then echo "  ok"
+  # collect, then search: piping into grep -q kills tf2_echo early (SIGPIPE), and with pipefail
+  # that made the check fail with odom right there. tf2_echo takes 2-5 s to start on the robot.
+  local tf; tf=$(timeout 8 ros2 run tf2_ros tf2_echo odom base_link 2>/dev/null)
+  if grep -q Translation <<<"$tf"; then echo "  ok"
   else echo "  MISSING: start the driver with broadcast_odom_tf:=True (pickup_robot.launch.py does)"; ok=0; fi
   echo "== homed / run-stop"
   echo "  homed:      $(timeout 4 ros2 topic echo --once /is_homed 2>/dev/null | grep data | awk '{print $2}')"
