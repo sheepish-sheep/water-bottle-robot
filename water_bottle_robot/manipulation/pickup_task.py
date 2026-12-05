@@ -317,6 +317,71 @@ def _body_turn_stabilized(ctx, total, tilt, rejected, seen):
     return False
 
 
+def _turn_blockers(grid, x, y, margin=0.04):
+    """Obstacle cells (odom) close enough to the base to be hit by some turn in place."""
+    from water_bottle_robot.perception.occupancy import ARM_BOX, FOOTPRINT
+    out = []
+    for occ, box in ((grid.occupied(), FOOTPRINT), (grid.occupied_high(), ARM_BOX)):
+        ij = np.argwhere(occ)
+        if len(ij):
+            pts = grid.origin + (ij + 0.5) * grid.res
+            d = np.hypot(pts[:, 0] - x, pts[:, 1] - y)
+            out += [tuple(p) for p in pts[d <= _box_radius(box) + margin + grid.res]]
+    return out
+
+
+def _box_radius(box):
+    x0, x1, y0, y1 = box
+    return max(math.hypot(a, b) for a in (x0, x1) for b in (y0, y1))
+
+
+def _clear_angle(grid, x, y, yaw, angle, step=math.radians(5)):
+    """How far (rad, same sign as angle) the robot can turn in place from yaw before its footprint
+    (base, and the stowed gripper against high obstacles) would hit the map."""
+    n = int(abs(angle) / step)
+    sgn = 1.0 if angle > 0 else -1.0
+    for k in range(1, n + 1):
+        if not grid.free_footprint(x, y, yaw + sgn * k * step, margin=0.04):
+            return sgn * (k - 1) * step
+    return angle
+
+
+def _clear_turn(ctx, turn, tilt):
+    """The search turn, checked on the obstacle map along the arc it sweeps (not the full circle).
+    If it's blocked, look at what blocks it first (something that has left -- a person who walked
+    by -- is cleared by seeing the floor there), then take the clearer direction, as far as it's
+    clear. Returns the turn to make (rad) or None."""
+    r, c = ctx.robot, ctx.cfg
+    grid = r.obstacle_map()
+    if grid is None:
+        return turn
+    x, y, yaw = r.base_pose()
+    if abs(_clear_angle(grid, x, y, yaw, turn)) >= abs(turn) - 1e-6:
+        return turn
+    blk = _turn_blockers(grid, x, y)
+    if blk:
+        p = min(blk, key=lambda q: math.hypot(q[0] - x, q[1] - y))
+        cs, sn = math.cos(yaw), math.sin(yaw)
+        pb = (cs * (p[0] - x) + sn * (p[1] - y), -sn * (p[0] - x) + cs * (p[1] - y), 0.3)
+        ctx.note("TURN_CHECK", f"something at {pb[0]:+.2f}, {pb[1]:+.2f} m (base) may be in the way: looking at it")
+        r.look_at(pb, c.saccade_speed)
+        r.send()
+        yield from ctx.pause(1.5)                    # a look, and a fresh map (published at 1 Hz)
+        grid = r.obstacle_map() or grid
+    best = max((_clear_angle(grid, x, y, yaw, a) for a in (turn, -turn)), key=abs)
+    if abs(best) >= abs(turn) - 1e-6:
+        return best
+    blk = _turn_blockers(grid, x, y)
+    cs, sn = math.cos(yaw), math.sin(yaw)
+    where = "; ".join(f"{cs * (q[0] - x) + sn * (q[1] - y):+.2f}, {-sn * (q[0] - x) + cs * (q[1] - y):+.2f}"
+                      for q in sorted(blk, key=lambda q: math.hypot(q[0] - x, q[1] - y))[:3])
+    if abs(best) >= 0.5:
+        ctx.note("PARTIAL_TURN", f"only {math.degrees(best):+.0f} deg is clear (obstacles at {where} m, base frame)")
+        return best
+    ctx.note("NO_TURN", f"turning either way would hit something at {where} m (base frame): head only")
+    return None
+
+
 def search_look(ctx: Ctx):
     """Find the bottle the way a person looks around:
       1. look where the head points (it may be in view already)
@@ -348,13 +413,10 @@ def search_look(ctx: Ctx):
             lo, hi = c.look_window
             unseen = 2 * math.pi - (hi - lo) - c.look_step
             sgn = -1.0 if r.joint("head_pan") < (lo + hi) / 2 else 1.0
-            grid = r.obstacle_map()
-            if grid is not None:
-                x, y, _ = r.base_pose()
-                if not grid.free_turn(x, y):
-                    ctx.note("NO_TURN", "the obstacle map says turning here could hit something: head only")
-                    continue
             turn = sgn * (unseen if stabilized else math.pi)    # a still turn: face the back square-on
+            turn = yield from _clear_turn(ctx, turn, tilt)
+            if turn is None:
+                continue
             ctx.note("SEARCH_TURN", f"turning {math.degrees(turn):+.0f} deg "
                                     f"({'gaze held while turning' if stabilized else 'then a glance'})")
             rejected.clear()                    # spots rejected from here may look different from there

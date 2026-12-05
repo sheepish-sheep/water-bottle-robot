@@ -153,3 +153,59 @@ def test_the_head_agreeing_with_a_gripper_camera_sighting_confirms_it():
     found, t, res = _search_time(r, "look")
     assert found and not any(n == "REJECT" for n, _ in res.log), res.log
     assert t < 3.0
+
+
+def _person_map(*spots):
+    """An obstacle map with a person-sized column (0.3 m square, up to 1.7 m) at each spot (odom)."""
+    from water_bottle_robot.perception.occupancy import LocalMap
+    g = LocalMap(center=(0.0, 0.0))
+    for x, y in spots:
+        xs, ys, zs = np.meshgrid(np.arange(x - 0.15, x + 0.15, 0.02), np.arange(y - 0.15, y + 0.15, 0.02),
+                                 np.arange(0.1, 1.7, 0.05))
+        for _ in range(3):
+            g.add_points(np.stack([xs.ravel(), ys.ravel(), zs.ravel()], 1))
+    return g
+
+
+class MappedRobot(RealisticRobot):
+    """obstacle_map() is `grid`; once the head has looked at a spot in `leaves`, that obstacle is
+    gone from later maps (a person who stepped away, cleared by seeing the floor)."""
+
+    def __init__(self, bottle, stays=(), leaves=(), **kw):
+        super().__init__(bottle, **kw)
+        self.stays, self.leaves, self.looked = list(stays), list(leaves), set()
+
+    def look_at(self, point_base, speed=1.0):
+        super().look_at(point_base, speed)
+        pw = self._R() @ np.asarray(point_base, float) + np.array([self.pose[0], self.pose[1], 0.0])
+        for k, (x, y) in enumerate(self.leaves):
+            if math.hypot(pw[0] - x, pw[1] - y) < 0.3:
+                self.looked.add(k)
+
+    def obstacle_map(self):
+        return _person_map(*(self.stays + [p for k, p in enumerate(self.leaves) if k not in self.looked]))
+
+
+def test_someone_who_has_left_doesnt_stop_the_turn():
+    # the robot saw someone 0.5 m behind-left earlier (on the robot: every turn skipped). It looks
+    # there, the spot is clear now, and it turns and finds the bottle behind it.
+    r = MappedRobot(_at(180), leaves=[(-0.3, 0.45)])
+    found, t, res = _search_time(r, "look")
+    names = [n for n, _ in res.log]
+    assert found and "TURN_CHECK" in names and "NO_TURN" not in names, res.log
+
+
+def test_an_obstacle_on_one_side_turns_the_other_way():
+    # behind-right: turning clockwise would swing the gripper into it, anticlockwise is clear
+    r = MappedRobot(_at(180), stays=[(-0.5, -0.45)])
+    found, t, res = _search_time(r, "look")
+    assert found and "NO_TURN" not in [n for n, _ in res.log], res.log
+    turns = [m[1] for m in r.base_moves if m[0] == "turn"]
+    assert r.velocity_drives >= 1 or (turns and turns[0] > 0)
+
+
+def test_boxed_in_it_says_where_and_keeps_the_head_search():
+    r = MappedRobot(_at(180), stays=[(-0.3, 0.45), (-0.3, -0.5), (0.35, 0.0)])
+    found, t, res = _search_time(r, "look")
+    no = [s for n, s in res.log if n == "NO_TURN"]
+    assert not found and no and "base frame" in no[0] and r.vel == (0.0, 0.0)

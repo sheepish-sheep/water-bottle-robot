@@ -47,6 +47,7 @@ Parameters (per camera: head.* and gripper.*)
   q                        m/sqrt(s), how fast the bottle may wander (person-held ~0.05, table ~0.01)
 """
 import json
+import math
 import threading
 import time
 
@@ -261,14 +262,27 @@ def main(argv=None):
             try:
                 b = self.tf_buffer.lookup_transform(self.fixed_frame, "base_link", rclpy.time.Time()).transform.translation
                 g = self.tf_buffer.lookup_transform(self.fixed_frame, "link_grasp_center", rclpy.time.Time()).transform.translation
+                lf = self.tf_buffer.lookup_transform(self.fixed_frame, "link_lift", rclpy.time.Time()).transform.translation
+                a0 = self.tf_buffer.lookup_transform(self.fixed_frame, "link_arm_l0", rclpy.time.Time()).transform.translation
             except Exception:
                 return
+            # the arm's line (from its front, through the lift carriage) and how far its pulled-in
+            # sections stick out past the carriage on the other side (~0.22 m on an SE3)
+            ax, ay = lf.x - a0.x, lf.y - a0.y
+            n = max(math.hypot(ax, ay), 1e-6)
+            back = (lf.x + ax / n * 0.24, lf.y + ay / n * 0.24)
             s = 4
             Ks = Intrinsics(K.fx / s, K.fy / s, K.cx / s, K.cy / s, K.width // s, K.height // s)
             with self.lock:
                 self.map.add_depth(depth[::s, ::s], Ks, R, t, ignore=ignore, stride=2)
                 self.map.clear_disk(b.x, b.y, 0.36)
-                self.map.clear_capsule((b.x, b.y), (g.x, g.y), 0.16)
+                # the arm and the gripper: with the wrist straight out (travel pose) the curved
+                # fingers reach ~0.18 m to either side of the arm's line (seen on the robot: they
+                # were mapped as an obstacle next to it and blocked every turn)
+                self.map.clear_capsule((b.x, b.y), (g.x, g.y), 0.22)
+                # the arm's back end: pulled in, the telescoping sections stick out of the lift's
+                # other side (seen by the head on the robot as a box ~0.35 m to its left)
+                self.map.clear_capsule((a0.x, a0.y), back, 0.12)
 
         def publish_map(self):
             from water_bottle_robot.perception.occupancy import map_to_msg
