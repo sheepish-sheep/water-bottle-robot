@@ -351,3 +351,42 @@ def test_the_localizer_erases_the_whole_base_corners_included():
     cell = lambda x, y: occ[g.cell(x, y)]
     assert not cell(-0.30, -0.26) and not cell(0.0, -0.28)       # the corner and the side: gone
     assert cell(0.8, 0.0)                                        # a real obstacle 0.8 m ahead: kept
+
+
+class DriftingTrackRobot(RealisticRobot):
+    """The fused estimate is 0.25 m off at the instant the confirm takes its reference (the one
+    sample with the head just stopped), right before and after; the head camera's own
+    measurements are right throughout. Robot 3061: a sighting seen 18 more times in 1.4 s was
+    rejected -- never within 12 cm of the reference."""
+
+    def bottle(self):
+        import inspect
+        v = super().bottle()
+        if v is None:
+            return v
+        caller = inspect.stack()[1]
+        if caller.function == "_confirm":
+            self._confirm_calls = getattr(self, "_confirm_calls", 0) + 1
+            if self._confirm_calls == 2:          # 1: the first sighting, 2: the reference
+                v.position = v.position + np.array([0.25, 0.0, 0.0])
+        return v
+
+
+def test_a_bottle_seen_every_frame_is_confirmed_though_the_reference_was_an_outlier():
+    r = DriftingTrackRobot(_at(-60, dist=1.4))
+    found, t, res = _search_time(r, "look")
+    assert found and not any(n == "REJECT" for n, _ in res.log), res.log
+
+
+def test_the_head_stays_locked_on_the_bottle_through_a_turn_it_cant_see_it_in():
+    # robot 3061: the head followed the bottle only while it was reported; a turn slid it out of
+    # view, the head stayed put, and the bottle was "lost while driving"
+    from water_bottle_robot.manipulation.handoff_controller import Result
+    from water_bottle_robot.manipulation.pickup_task import Ctx, PickupConfig
+    r = RealisticRobot(_at(-90, dist=1.0))
+    ctx = Ctx(r, PickupConfig(), Result())
+    ctx.lock = np.array([0.0, -1.0, 0.85])          # where it was seen (odom)
+    r.visible = False                                 # out of view / not reported from here on
+    r.pose[2] = math.radians(-40)                     # the base turned 40 deg toward it
+    ctx.aim()
+    assert r.targets["head_pan"] == pytest.approx(math.radians(-50), abs=0.02)   # still on it

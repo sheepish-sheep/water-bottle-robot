@@ -113,9 +113,17 @@ class RosPickupRobot(RosRobot, PickupRobot):
 
     def sample(self, t):
         if self.log:
+            with self._lock:
+                s = self.state or {}
+            seen = bool(s.get("seen"))
+            pos = s.get("position") if seen else None
             self.log.writerow([f"{t:.2f}", self.phase, f"{self.joint('lift'):.4f}", f"{self.joint('arm'):.4f}",
                                f"{self.joint('wrist_yaw'):.3f}", f"{self.finger():.3f}",
-                               f"{self._js('wrist_extension')[2]:.2f}", f"{self._js(self.GRIPPER)[2]:.2f}"])
+                               f"{self._js('wrist_extension')[2]:.2f}", f"{self._js(self.GRIPPER)[2]:.2f}",
+                               f"{self.joint('head_pan'):.3f}", f"{self.joint('head_tilt'):.3f}",
+                               int(seen), "+".join(sorted((s.get("sources") or {}).keys())) if seen else "",
+                               *(f"{c:.3f}" for c in (pos or (float("nan"),) * 3)),
+                               s.get("n", ""), s.get("generation", "")])
 
     def on_map_high(self, msg):
         with self._lock:
@@ -570,7 +578,8 @@ def main(argv=None):
     print("connecting to the driver ...")
     node, Bool = make_node()
     log_path, log_file, log = new_log(["t", "phase", "lift", "arm", "wrist_yaw", "finger_rad", "arm_effort_pct",
-                                         "gripper_effort"])
+                                         "gripper_effort", "head_pan", "head_tilt", "bottle_seen", "bottle_by",
+                                         "bottle_x_odom", "bottle_y_odom", "bottle_z", "bottle_n", "bottle_gen"])
     robot = RosPickupRobot(node, args.close_pct, args.holding_pct, log, tug_sign=args.tug_sign)
     if not args.release:
         robot.enable_localizer()

@@ -154,7 +154,8 @@ class PickupConfig:
 class Ctx:
     def __init__(self, robot, cfg, res):
         self.robot, self.cfg, self.res = robot, cfg, res
-        self.track = True          # keep the head on the bottle while waiting
+        self.track = True          # keep the head locked on the bottle while waiting (off: search, mapping)
+        self.lock = None           # odom (x, y, z) the head is locked on: the bottle's last known spot
         self.holding = False       # the bottle is in the gripper (travel pose goes higher, stays open)
         self.confirmed = None      # the last view the search confirmed (a fallback if it drops out)
         self.grip_empty_effort = None   # gripper effort closed on nothing, this run (grasp check)
@@ -166,8 +167,24 @@ class Ctx:
     def note(self, name, note=""):
         self.res.log.append((name, note))
 
-    # waiting that keeps the head on the bottle
-    def wait(self, gen, look_every=0.3):
+    def aim(self):
+        """Point the head at the bottle: where the localizer sees it, else its last known spot in
+        odom. Held there through turns and drives (it used to follow only while the bottle was
+        reported: on the robot a turn slid it out of view, the head stayed put, and it was lost)."""
+        r = self.robot
+        v = r.bottle()
+        if v is not None:
+            self.lock = _odom3(r, v)
+        if self.lock is None:
+            return v
+        x, y, yaw = r.base_pose()
+        c, s = math.cos(yaw), math.sin(yaw)
+        dx, dy = self.lock[0] - x, self.lock[1] - y
+        r.look_at((c * dx + s * dy, -s * dx + c * dy, self.lock[2]))
+        return v
+
+    # waiting with the head locked on the bottle
+    def wait(self, gen, look_every=0.2):
         r = self.robot
         k, n = 0, max(1, int(look_every / r.dt))
         try:
@@ -175,9 +192,7 @@ class Ctx:
                 next(gen)
                 k += 1
                 if self.track and k % n == 0:
-                    v = r.bottle()
-                    if v is not None:
-                        r.look_at(v.position)
+                    self.aim()
                 yield
         except StopIteration as e:
             return e.value
@@ -547,7 +562,17 @@ def _found(ctx, how):
         ctx.note("FOUND", f"(no estimate this instant) {how}")
     else:
         ctx.note("FOUND", f"at {np.round(v.position, 2).tolist()} (base frame) by {list(v.sources)} {how}")
+        ctx.lock = _odom3(ctx.robot, v)          # the head stays locked on it from here
     return True
+
+
+def _agreeing(pts, dist):
+    """The most measurements within `dist` of their median (0 if none)."""
+    if not len(pts):
+        return 0
+    a = np.asarray(pts, float)
+    med = np.median(a, axis=0)
+    return int((np.linalg.norm(a - med, axis=1) < dist).sum())
 
 
 def _no_lower_than(p, c):
@@ -574,16 +599,19 @@ def _confirm(ctx):
     if v0 is None:
         return None
     p0, g0 = _odom3(r, v0), v0.generation
+    since = r.now() - 0.3                # the head's own measurements from about the first sighting on
     # center it (it may be at the edge of the view, or a gripper-camera sighting) and only start
     # counting once the head has stopped there: frames taken on the way are blurred
     r.look_at(_no_lower_than(v0.position, c), c.saccade_speed)
     r.send()
-    prev, still, t = r.joint("head_pan"), 0, 0.0
+    # still = pan AND tilt (the tilt is often the one still moving: a reference taken mid-tilt was
+    # an outlier on the robot, and every later estimate looked "too far" from it)
+    prev, still, t = (r.joint("head_pan"), r.joint("head_tilt")), 0, 0.0
     while still < 3 and t < 2.0:
         yield
         t += r.dt
-        cur = r.joint("head_pan")
-        still = still + 1 if abs(cur - prev) < 0.004 else 0
+        cur = (r.joint("head_pan"), r.joint("head_tilt"))
+        still = still + 1 if max(abs(cur[0] - prev[0]), abs(cur[1] - prev[1])) < 0.004 else 0
         prev = cur
     v = r.bottle()
     if v is None or v.generation != g0:
@@ -599,9 +627,20 @@ def _confirm(ctx):
     # the window starts at confirm_time and stretches while sightings keep coming (each one gives
     # confirm_time more, up to confirm_max): a one-frame false positive is dropped in confirm_time,
     # while a real bottle seen on only some frames (far away, or a slow detector) still confirms
-    t, deadline, last_n = 0.0, c.confirm_time, n0
+    t, deadline, last_n, last_raw = 0.0, c.confirm_time, n0, 0
     while t < deadline:
         v = r.bottle()
+        # the head camera's OWN measurements agreeing with each other (the base is still): the fused
+        # estimate can drift though the bottle is seen every frame (on robot 3061 a sighting seen 18
+        # more times in 1.4 s was rejected: the track was still converging / mixing in the gripper
+        # camera's view)
+        raw = _agreeing(r.camera_points("head", since), c.confirm_dist)
+        if raw > c.confirm_hits and v is not None:
+            ctx.confirmed = v
+            return None
+        if raw > last_raw:
+            last_raw = raw
+            deadline = min(max(deadline, t + c.confirm_time), c.confirm_max)
         if v is not None and v.generation == g0:
             near = np.linalg.norm(_odom3(r, v) - p0) < c.confirm_dist
             if v.n - n0 >= c.confirm_hits and near:
@@ -619,7 +658,7 @@ def _confirm(ctx):
         t += r.dt
     more = 0 if v is None or v.generation != g0 else v.n - n0
     ctx.note("REJECT", f"a sighting at {np.round(p0, 2).tolist()} (odom) was seen {more} more time(s) "
-                       f"in {t:.1f} s: not the bottle")
+                       f"in {t:.1f} s, {last_raw} head measurements agreeing: not the bottle")
     r.forget_bottle()
     return p0
 
@@ -758,13 +797,14 @@ def localize(ctx: Ctx, sigma=None, timeout=None, need=None):
     r, c = ctx.robot, ctx.cfg
     sigma = c.localize_sigma if sigma is None else sigma
     timeout = c.localize_timeout if timeout is None else timeout
-    t = 0.0
+    t, k = 0.0, 0
     while t < timeout:
         v = r.bottle()
-        if v is not None:
-            r.look_at(v.position)
-            if v.ok(max_sigma=sigma, max_age=0.8) and (need is None or v.seen_by(need)):
-                return v
+        if k % max(1, int(0.2 / r.dt)) == 0:
+            ctx.aim()                            # on it, or on its last known spot until it's seen again
+        k += 1
+        if v is not None and v.ok(max_sigma=sigma, max_age=0.8) and (need is None or v.seen_by(need)):
+            return v
         yield
         t += r.dt
     return None
@@ -1342,7 +1382,10 @@ def pickup(robot, cfg: PickupConfig = PickupConfig(), res: Result = None):
         except BottleLost as e:
             ctx.note("REPLAN", f"attempt {attempt}: {e}")
             robot.move("arm", 0.0, lim.arm_speed)
+            ctx.track = True
             yield from ctx.settle()
+            if robot.bottle() is None and ctx.lock is not None:
+                yield from ctx.pause(2.0)            # the head on its last known spot: see it again there
             if robot.bottle() is None:
                 found = yield from search(ctx)
                 if not found:
