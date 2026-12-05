@@ -61,13 +61,16 @@ class PickupConfig:
     saccade_speed: float = 2.0                   # rad/s, head pan/tilt between views
     look_dwell: float = 0.35                     # s holding still at each view (~5 frames at 15 Hz)
     look_step: float = 0.6                       # rad between views (the head camera is ~0.73 rad wide)
-    look_window: tuple = (-3.6, 1.6)             # rad of head pan the glance covers without turning the body:
-                                                 # ~300 deg (the head pans -4.04..1.73 and can't wrap; Hello's
-                                                 # funmap scan uses -3.6..1.45). The base turns only for the rest
+    look_window: tuple = (-1.75, 1.6)            # rad of head pan the glance covers without turning the body:
+                                                 # the front ~190 deg. Further round, the lift's rail blocks the
+                                                 # head's view (on the robot it hid the bottle): the base turns
+                                                 # ~180 deg for the back instead
     look_tilts: tuple = (-0.45, -0.85)           # rad: table tops 0.3 m .. the horizon first; near/low only then
-    body_turn: str = "auto"                      # stabilized: the base turns steadily while the head holds its
-                                                 # gaze between jumps (needs drive_velocity); discrete: turn,
-                                                 # then glance; auto: stabilized if the robot can
+    body_turn: str = "discrete"                  # discrete: turn ~180 deg, then glance (simple; the default).
+                                                 # stabilized: the base turns steadily while the head holds its
+                                                 # gaze between jumps (needs drive_velocity; with position goals at
+                                                 # 10 Hz the head steps and most frames blur); auto: stabilized if
+                                                 # the robot can
     body_turn_speed: float = 0.7                 # rad/s
     sweep_speed: float = 0.3                     # rad/s: at 15 Hz a frame every 0.02 rad; the view is
                                                  # ~0.7 rad wide, so a bottle stays in it ~2 s (~35 frames)
@@ -210,18 +213,20 @@ def _pan_for(world_yaw, base_yaw, near, max_jump=None):
 
 
 class _Seen:
-    """World yaws the head has looked along (at the current tilt row), in look_step bins."""
+    """World yaws the head has looked along (at the current tilt row). A view is covered if one
+    was taken within half a step of it (fixed bins rounded an edge view up to a bin the camera
+    never saw: a bottle there was skipped after the turn)."""
     def __init__(self, step):
-        self.step, self.bins = step, set()
+        self.step, self.yaws = step, []
 
     def add(self, yaw):
-        self.bins.add(int(round(_wrap(yaw) / self.step)))
+        self.yaws.append(_wrap(yaw))
 
     def covered(self, yaw):
-        return int(round(_wrap(yaw) / self.step)) in self.bins
+        return any(abs(_wrap(yaw - y)) <= self.step / 2 for y in self.yaws)
 
     def full(self):
-        return len(self.bins) >= int(round(2 * math.pi / self.step))
+        return all(self.covered(k * self.step) for k in range(int(math.ceil(2 * math.pi / self.step))))
 
 
 def _stop_and_confirm(ctx, rejected):
@@ -290,12 +295,16 @@ def _body_turn_stabilized(ctx, total, tilt, rejected, seen):
     r, c = ctx.robot, ctx.cfg
     sgn = 1.0 if total > 0 else -1.0
     yaw0 = r.base_pose()[2]
+    turned, yaw_prev = 0.0, yaw0             # summed step by step: a wrapped yaw0 -> yaw difference
+    #                                          flips sign at 180 deg, and a half turn never ended
     gaze = yaw0 + r.joint("head_pan") + sgn * c.look_step
     held, t_cmd, t = 0.0, 1e9, 0.0
     try:
         while True:
             yaw = r.base_pose()[2]
-            if sgn * _wrap(yaw - yaw0) >= abs(total) - 0.02 or t > abs(total) / c.body_turn_speed + 10.0:
+            turned += _wrap(yaw - yaw_prev)
+            yaw_prev = yaw
+            if sgn * turned >= abs(total) - 0.02 or t > abs(total) / c.body_turn_speed + 10.0:
                 break
             r.drive_velocity(0.0, sgn * c.body_turn_speed)
             jump = 2 * c.look_step                              # holding, or one jump ahead: never a swing
@@ -397,11 +406,11 @@ def _clear_turn(ctx, turn, tilt):
 def search_look(ctx: Ctx):
     """Find the bottle the way a person looks around:
       1. look where the head points (it may be in view already)
-      2. glance all around with the head (~300 deg, nearer side first): quick jumps between
-         still looks (_glance), the base still
-      3. turn the body by the ~60 deg the head can't reach (its pan limits, behind-left); with
-         velocity control the head holds its gaze while the base turns and jumps ahead between
-         looks, else turn first and glance at the new views only
+      2. glance across the front ~190 deg with the head (nearer side first): quick jumps between
+         still looks (_glance), the base still. Not further round: the lift's rail is in the way
+      3. turn the body ~180 deg (toward the side the head ended on) for the back; with velocity
+         control the head holds its gaze while the base turns and jumps ahead between looks;
+         then glance again at the views not covered yet
       4. only then the lower tilt row (near / floor)
     Every sighting is debounced (_confirm) before it counts."""
     r, c = ctx.robot, ctx.cfg
@@ -423,12 +432,10 @@ def search_look(ctx: Ctx):
             seen = _Seen(c.look_step)
             if (yield from _glance(ctx, tilt, rejected, seen)):
                 return _found(ctx, f"(glance, tilt {tilt:.2f})")
-            # the gap the head can't reach: turn toward the side the head ended on, by the gap (the
-            # views at its edges overlap it by half a view each: a margin)
+            # the back: turn ~180 deg toward the side the head ended on, so the front window covers it
             lo, hi = c.look_window
-            gap = 2 * math.pi - (hi - lo)
             sgn = -1.0 if r.joint("head_pan") < (lo + hi) / 2 else 1.0
-            turn = sgn * gap
+            turn = sgn * math.pi
             turn = yield from _clear_turn(ctx, turn, tilt)
             if turn is None:
                 continue
@@ -441,8 +448,9 @@ def search_look(ctx: Ctx):
             else:
                 r.turn_base(turn, c.body_turn_speed)
                 yield from ctx.settle()
-                if (yield from _glance(ctx, tilt, rejected, seen)):
-                    return _found(ctx, f"(after turning, tilt {tilt:.2f})")
+            # the front window again, from the new heading: only the views not covered yet
+            if (yield from _glance(ctx, tilt, rejected, seen)):
+                return _found(ctx, f"(after turning, tilt {tilt:.2f})")
     finally:
         ctx.track = True
     return False

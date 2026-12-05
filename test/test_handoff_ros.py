@@ -213,3 +213,24 @@ def test_preflight():
     assert handoff_ros.preflight([True], True, 1) is None
     assert "isn't homed" in handoff_ros.preflight([False], False, 0)
     assert "gripper_bottle_detector" in handoff_ros.preflight([True], True, 0)
+
+
+def test_a_half_turn_that_overshoots_still_counts_as_done():
+    # rotate_mobile_base by -180 deg ends at +179.5 deg (wrapped): the odom check used to compare
+    # unwrapped and waited for its timeout
+    import math
+    import time as _t
+    from water_bottle_robot.manipulation import handoff_ros as hr
+    cls = next(c for c in vars(hr).values() if isinstance(c, type) and hasattr(c, "base_done") and hasattr(c, "BASE_TOL"))
+    r = cls.__new__(cls)
+    poses = iter([(0.0, 0.0, 0.0)] + [(0.0, 0.0, math.radians(179.5))] * 10)
+    r.odom_pose = lambda: next(poses)
+    r._start_base_goal("turn", -math.pi, 0.7)
+    r._base_last = None
+    done = False
+    for _ in range(4):
+        done = r.base_done()
+        if done:
+            break
+        r._base_last = (_t.time() - 0.3, r._base_last[1]) if r._base_last else None
+    assert done

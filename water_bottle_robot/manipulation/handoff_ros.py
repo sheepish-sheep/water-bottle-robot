@@ -153,7 +153,10 @@ class RosRobot(RobotInterface):
                 self._base_last = (now, pose)
             elif self._base_last is None:
                 self._base_last = (now, pose)
-            done = still and (abs(moved - amount) < self.BASE_TOL[kind] or now - t0 > expected * 2)
+            err = moved - amount
+            if kind == "turn":       # compare wrapped: a 180 deg turn that overshoots reads as -179
+                err = (err + math.pi) % (2 * math.pi) - math.pi
+            done = still and (abs(err) < self.BASE_TOL[kind] or now - t0 > expected * 2)
         if done:
             self.base_goal = None
         return done

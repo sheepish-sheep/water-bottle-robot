@@ -107,16 +107,17 @@ def test_look_is_much_faster_than_yesterdays_sweep():
 
 
 def test_the_body_turns_with_the_gaze_held_for_the_back():
-    # in the head's gap: found while the base turns, the head holding still between jumps
+    # the optional gaze-held turn: found, turned by velocity, stopped -- and a half turn ENDS (it
+    # used to spin 540 deg: the wrapped yaw difference flipped sign at 180 deg)
     r = RealisticRobot(_at(GAP))
-    found, t, res = _search_time(r, "look")
+    found, t, res = _search_time(r, "look", body_turn="stabilized")
     assert found and any(n == "SEARCH_TURN" and "gaze held" in s for n, s in res.log)
     assert r.velocity_drives >= 1 and r.vel == (0.0, 0.0)       # turned by velocity, and stopped
+    assert abs(r.pose[2]) <= math.pi + 0.1, r.pose[2]
 
 
-def test_without_velocity_control_it_turns_then_glances():
+def test_by_default_it_turns_then_glances():
     r = RealisticRobot(_at(GAP))
-    r.drives_velocity = False
     found, t, res = _search_time(r, "look")
     assert found and [m for m in r.base_moves if m[0] == "turn"]
     assert any(n == "SEARCH_TURN" and "then a glance" in s for n, s in res.log)

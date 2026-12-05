@@ -63,21 +63,21 @@ The fixed-spot handoff only reached to a spot you measured. Now:
 
 1. **Search (`search_look`):** how a person looks around. A quick look where the head
    points; then fast head jumps (2 rad/s) between still looks 0.35 s long, nearer side first
-   (the camera blurs above ~0.2 rad/s, so a slow sweep was the bottleneck), across the head's
-   whole usable range: pan −3.6 to +1.6 rad, about 300° (it pans −4.04 to +1.73 and can't
-   wrap; Hello Robot's funmap scan uses −3.6 to +1.45). Only then does the base turn, by the
-   ~60° behind-left the head can't reach. With velocity control the head holds its gaze in
-   the world while the base turns and flicks ahead between looks (and holds still, rather
-   than parking at its limit, when the next view is out of reach); without it (the MuJoCo
-   robot) the base turns and the head looks at the new views only. The turn is checked on the
-   obstacle map along the arc it sweeps; if blocked, the head looks at the blocker first (a
-   person who left is cleared), then it turns the clearer way as far as is clear. One tilt
-   row (−0.45 rad) covers tables of every common height; a lower row comes only after that.
-   A sighting must keep being seen (3 more measurements at the same spot within 1.2 s, stretched up to 3.6 s
-   while it keeps showing, or both cameras agreeing) before it counts. On the timed fake robot
-   (one camera frame per step, nothing detected above 0.2 rad/s): 0.4–11 s to find a bottle
-   anywhere around, mean 5.6 s (the 190° window with a 134° body turn: 6.7 s; the old sweep:
-   ~27 s) (`test/test_search.py`).
+   (the camera blurs above ~0.2 rad/s, so a slow sweep was the bottleneck), across the front
+   ~190° only (pan −1.75 to +1.6 rad): further round, the lift's rail blocks the head's view
+   (on the robot it hid the bottle). Then the base turns ~180° (toward the side the head ended
+   on) with the head still, and the head glances again at the views it hasn't covered. The turn
+   is checked on the obstacle map along the arc it sweeps; if blocked, the head looks at the
+   blocker first (a person who left is cleared), then it turns the clearer way as far as is
+   clear. One tilt row (−0.45 rad) covers tables of every common height; a lower row comes
+   only after that. A sighting must keep being seen (3 more measurements at the same spot,
+   measured with the head still on it, within 1.2 s, stretched up to 3.6 s while it keeps
+   showing, or both cameras agreeing) before it counts. On the timed fake robot (one camera
+   frame per step, nothing detected above 0.2 rad/s): 0.3–13 s to find a bottle anywhere
+   around, mean 7.3 s (the old continuous sweep: ~27 s) (`test/test_search.py`). A
+   gaze-held turn (`body_turn="stabilized"`: the base turns steadily while the head
+   counter-rotates) is available but off: with position goals at 10 Hz the head steps and
+   most frames blur.
 2. **Localize and place the base:** it waits for an estimate good to ~5 cm. If the
    bottle is already within comfortable reach (arm 0.22–0.38 m), it only turns. Otherwise
    it turns to face the bottle, drives, and turns to put the bottle on the arm's line.

@@ -318,9 +318,9 @@ def test_no_clear_way_fails_cleanly():
     assert r.base_moves == [] and r.j["arm"] == 0.0
 
 
-def _search_time(r, mode):
+def _search_time(r, mode, **cfg_kw):
     import dataclasses
-    cfg = dataclasses.replace(PickupConfig(), search_mode=mode)
+    cfg = dataclasses.replace(PickupConfig(), search_mode=mode, **cfg_kw)
     res = Result()
     ctx = Ctx(r, cfg, res)
     gen = search(ctx)
