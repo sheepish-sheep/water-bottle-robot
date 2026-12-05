@@ -309,3 +309,65 @@ def test_map_forgets_people_who_walk_away_but_keeps_tables():
     assert g.occupied()[ti, tj], "the table (floor seen under it, but its top too) must stay"
     g.clear()
     assert not g.occupied().any()
+
+
+def test_stowed_gripper_passes_over_a_table_but_not_into_a_person():
+    """The travel pose holds the gripper out on the arm side above HIGH_Z: a table top under it
+    is fine (only the base must stay clear of the table), a person standing there is not."""
+    from water_bottle_robot.perception.occupancy import LocalMap, ARM_BOX
+    pose = (0.0, 0.0, 0.0)                     # arm side (-y) toward the table / person
+    arm_y = (ARM_BOX[2] + ARM_BOX[3]) / 2
+    table = LocalMap()
+    table.add_points(_table_points(0.0, -0.75, 0.8, 0.6, 0.74))     # top at 0.74, edge at y -0.45: under the gripper
+    assert table.free_footprint(*pose, margin=0.0)
+    assert not table.occupied_high().any()
+    person = LocalMap()
+    pts = np.array([[x, y, z] for x in (-0.03, 0.0, 0.03) for y in (arm_y - 0.02, arm_y, arm_y + 0.02)
+                    for z in np.arange(0.1, 1.6, 0.05)])
+    person.add_points(pts)
+    assert person.occupied_high().any() and not person.free_footprint(*pose, margin=0.0)
+    # turning in place sweeps the gripper's circle: blocked by the person, not by the table top
+    assert table.free_turn(0.0, 0.0) and not person.free_turn(0.0, 0.0)
+    # the high layer survives the trip through the two ROS topics
+    pytest.importorskip("nav_msgs")
+    from water_bottle_robot.perception.occupancy import map_from_msg, map_to_msg
+    g = map_from_msg(map_to_msg(person, "odom"), map_to_msg(person, "odom", high=True))
+    assert not g.free_footprint(*pose, margin=0.0)
+    g2 = map_from_msg(map_to_msg(table, "odom"), map_to_msg(table, "odom", high=True))
+    assert g2.free_footprint(*pose, margin=0.0)
+
+
+def _scene_with_band_and_blob():
+    """A level camera: the bottle's 4.7 x 6 cm green band 1 m ahead, and a much bigger green
+    patch (a chair, a poster) 1.5 m away. Returns image, depth and the band's center column."""
+    img = np.zeros((K.height, K.width, 3), np.uint8)
+    depth = np.full((K.height, K.width), 3.0, np.float32)
+    bw, bh = int(round(K.fx * 0.047 / 1.0)), int(round(K.fy * 0.06 / 1.0))
+    u0, v0 = 300, 100
+    img[v0:v0 + bh, u0:u0 + bw] = (0, 200, 0)
+    depth[v0:v0 + bh, u0:u0 + bw] = 1.0 - 0.0235
+    img[60:180, 40:160] = (0, 200, 0)                    # the big green thing, tried first (bigger)
+    depth[60:180, 40:160] = 1.5
+    return img, depth, u0 + bw / 2
+
+
+def test_a_bigger_green_thing_in_view_doesnt_hide_the_bottle():
+    # robot 3061: the pipeline took one detection per frame (the biggest, or the one it was
+    # tracking); when that one failed, the bottle in the same frame was never measured
+    img, depth, uc = _scene_with_band_and_blob()
+    m = CameraPipeline("head", ColorDetector(), diameter=0.047).process(img, K, (0, -1, 0), depth=depth)
+    assert m is not None and m.point[2] == pytest.approx(1.0, rel=0.05)
+    assert m.point[0] == pytest.approx((uc - K.cx) / K.fx * m.point[2], abs=0.02)
+
+
+def test_the_next_candidate_is_tried_when_the_caller_rejects_one():
+    img, depth, uc = _scene_with_band_and_blob()
+    pipe = CameraPipeline("head", ColorDetector(), diameter=0.047)
+    tried = []
+
+    def accept(meas):                                    # e.g. the localizer: "that's on the robot"
+        tried.append(meas.point[2])
+        return len(tried) > 1
+    m = pipe.process(img, K, (0, -1, 0), accept=accept)  # no depth: the blob makes a measurement
+    # width only (a 14 px band): ~7% from rounding
+    assert len(tried) == 2 and m is not None and m.point[2] == pytest.approx(1.0, rel=0.1)

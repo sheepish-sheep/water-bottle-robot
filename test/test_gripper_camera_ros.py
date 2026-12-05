@@ -40,7 +40,7 @@ def ros():
 
 
 def test_detector_node_publishes_the_bottle(ros):
-    from cv_bridge import CvBridge
+    from water_bottle_robot.perception.ros_image import ImageBridge as CvBridge
     from rclpy.executors import SingleThreadedExecutor
     from sensor_msgs.msg import CameraInfo, Image
     from water_bottle_robot.perception import gripper_bottle_detector as gbd

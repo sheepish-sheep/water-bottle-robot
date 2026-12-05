@@ -116,7 +116,7 @@ def main(argv=None):
     ap.add_argument("--rate", type=float, default=2.0, help="frames saved per second")
     args = ap.parse_args(argv)
     import rclpy
-    from cv_bridge import CvBridge
+    from water_bottle_robot.perception.ros_image import ImageBridge as CvBridge
     from rclpy.qos import QoSProfile, ReliabilityPolicy
     from sensor_msgs.msg import CameraInfo, Image
     from water_bottle_robot.perception.bottle_geometry import Intrinsics

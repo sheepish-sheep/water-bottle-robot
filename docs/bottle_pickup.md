@@ -61,8 +61,23 @@ yolo11n at 320.
 
 The fixed-spot handoff only reached to a spot you measured. Now:
 
-1. **Search:** the head scans rows of tilt angles, sweeping pan nearest-first. If
-   nothing turns up, the base turns and the head scans again.
+1. **Search (`search_look`):** how a person looks around. The head first faces straight ahead at the search tilt (wherever a previous run left it), one still look there; then
+   fast head jumps (2 rad/s) between still looks 0.35 s long, nearer side first
+   (the camera blurs above ~0.2 rad/s, so a slow sweep was the bottleneck), across the front
+   ~190° only (pan −1.75 to +1.6 rad): further round, the lift's rail blocks the head's view
+   (on the robot it hid the bottle). Then the base turns ~180° (toward the side the head ended
+   on) with the head still, and the head glances again at the views it hasn't covered. The turn
+   is checked on the obstacle map along the arc it sweeps; if blocked, the head looks at the
+   blocker first (a person who left is cleared), then it turns the clearer way as far as is
+   clear. One tilt row (−0.45 rad) covers tables of every common height; a lower row comes
+   only after that. A sighting must keep being seen (3 more measurements at the same spot,
+   measured with the head still on it, within 1.2 s, stretched up to 3.6 s while it keeps
+   showing, or both cameras agreeing) before it counts. On the timed fake robot (one camera
+   frame per step, nothing detected above 0.2 rad/s): 0.3–13 s to find a bottle anywhere
+   around, mean 7.3 s (the old continuous sweep: ~27 s) (`test/test_search.py`). A
+   gaze-held turn (`body_turn="stabilized"`: the base turns steadily while the head
+   counter-rotates) is available but off: with position goals at 10 Hz the head steps and
+   most frames blur.
 2. **Localize and place the base:** it waits for an estimate good to ~5 cm. If the
    bottle is already within comfortable reach (arm 0.22–0.38 m), it only turns. Otherwise
    it turns to face the bottle, drives, and turns to put the bottle on the arm's line.
@@ -87,9 +102,12 @@ The fixed-spot handoff only reached to a spot you measured. Now:
    control (the MuJoCo sim robot) always use that route. A bottle on the far side of a table is reached from the far side. If
    nothing is clear, it stops and says so instead of pushing into the table. Long trips
    across a room still belong to Nav2.
-   Before any base move the gripper is folded in at a carrying height (0.5 m): unfolded it
-   sticks out ~0.5 m to the right, outside the footprint the planner checks, and catches
-   table legs.
+   **Travel pose:** wrist straight out along the arm, arm in, lift high: the fingertips (or
+   the held bottle's bottom) at 0.85 m, above table and counter tops. The wrist never folds
+   in, so it never swings near the lift's rail. The straight gripper sticks out to the right
+   at that height; the obstacle map keeps a second layer of things above 0.80 m
+   (`/bottle/obstacles_high`) and checks the gripper's box only against those, so the base may
+   pass with the gripper over a table but not into a person or a shelf.
 3. **Closed-loop reach, one smooth motion:** with the arm still in, the base fixes the side
    error and the lift goes to the grasp height. Then the arm extends **in one continuous
    move** to 8 cm short of the bottle; every 0.25 s the target is updated from the fused
@@ -98,10 +116,23 @@ The fixed-spot handoff only reached to a spot you measured. Now:
    smaller); a correction happens there only if the bottle is over 1.5 cm off, then one slow
    final approach. (`<video>_motion.png` next to each sim video plots the arm and base
    speeds.)
-4. **Grasp and verify:** it closes, then lifts 3 cm and checks the bottle came along,
-   both by the gripper (if it can sense holding) and by vision (the bottle must be where
-   the gripper is, and must have risen). Your robot's bendy fingers can't sense holding,
-   so there it's vision.
+4. **Grasp and verify:** it closes, then lifts 4 cm with the head held still on the bottle,
+   and compares evidence measured in this run only:
+   - vision: the head camera's own measurements just after closing vs just after lifting.
+     Held: they rose by at least half the lift and shifted < 5 cm sideways. Missed: they rose
+     less than a quarter of it. (The old check compared the head after the lift with the
+     fused estimate before it, which the gripper camera dominates. The fingers hide part of
+     the bottle from the head, so that comparison was 5–7 cm off and 4–5 cm low on every real
+     grasp: all three were reported as misses although they were fine.)
+   - effort: the gripper's effort closed on the bottle vs closed on nothing (measured when it
+     closes for the travel pose). The bendy fingers' *position* can't tell (−0.26 on the bottle
+     vs −0.28 empty), but squeezing should take more effort. Effort can only *confirm* a grasp
+     for now: closing to −80% on nothing also stalls (the fingertips press together around
+     0%), so a small difference doesn't prove a miss. The 8-unit margin is a guess until the
+     real numbers come in (`gripper_effort` in the run CSV); set `grip_effort_rejects` once
+     they show a clear gap.
+   Vision decides when it's clear; else effort; else the gripper's own holding sense; else
+   it carries on as held and logs `UNVERIFIED`.
 5. **Retry and re-plan:** a missed grasp backs off and starts again from base
    placement. If the bottle is lost or moves, the tracker re-locks, and the robot
    re-plans or searches again. It gives up cleanly after 3 tries.

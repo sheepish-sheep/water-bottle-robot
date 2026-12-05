@@ -17,6 +17,8 @@ Publishes
                            cameras see it, detector fps/ms per camera. What pickup_ros reads.
   /bottle/estimate         geometry_msgs/PoseWithCovarianceStamped (for RViz)
   /bottle/debug/head       sensor_msgs/Image, annotated (and /bottle/debug/gripper), if debug_images
+  /bottle/obstacles_high   the same, only obstacles reaching above occupancy.HIGH_Z (0.8 m: what the stowed
+                           gripper, out to the side above table height, could hit)
   /bottle/obstacles        nav_msgs/OccupancyGrid: what the head depth sees around (tables, people), minus
                            the robot itself and the bottle. pickup_ros plans the base route on it.
 Service
@@ -40,11 +42,12 @@ Parameters (per camera: head.* and gripper.*)
                            most 1280x720 frames on the robot (15 Hz published, ~4 Hz received).
   diameter                 m, the bottle's (width-based distance depends on it)
   fixed_frame              odom (falls back to base_link if odom isn't in TF)
-  height_range             [-0.10, 1.80] m above the floor (odom/base_link z): detections outside are
+  height_range             [0.05, 1.80] m above the floor (odom/base_link z): detections outside are
                            dropped (a sliver of something green far off can project below the floor)
   q                        m/sqrt(s), how fast the bottle may wander (person-held ~0.05, table ~0.01)
 """
 import json
+import math
 import threading
 import time
 
@@ -93,7 +96,7 @@ def main(argv=None):
     import rclpy.duration
     import rclpy.time
     import tf2_ros
-    from cv_bridge import CvBridge
+    from water_bottle_robot.perception.ros_image import ImageBridge as CvBridge
     from geometry_msgs.msg import PoseWithCovarianceStamped
     from rclpy.node import Node
     from rclpy.qos import QoSProfile, ReliabilityPolicy
@@ -105,6 +108,7 @@ def main(argv=None):
 
     class CameraWorker:
         def __init__(self, node, name, cfg):
+            self.skips, self.cands = {}, 0      # diagnostics in /bottle/state
             self.node, self.name, self.cfg = node, name, cfg
             shift = 0.0 if cfg["feature_height"] < 0 else node.bottle_height / 2 - cfg["feature_height"]
             self.pipeline = CameraPipeline(name, make_detector(cfg["detector"], node.diameter / 2), node.diameter,
@@ -179,20 +183,40 @@ def main(argv=None):
                 depth = d.astype(np.float32) / (1000.0 if d.dtype == np.uint16 else 1.0)
                 if depth.shape[:2] != bgr.shape[:2]:
                     depth = None                             # not aligned to color: skip
-            m = self.pipeline.process(bgr, self.K, tuple(up), depth=depth, stamp=time.time())
-            if depth is not None and n.map is not None:
-                n.add_to_map(depth, self.K, R, (tr.x, tr.y, tr.z))
-            self.ms = self.pipeline.last_ms
-            if m is not None:
-                z, C = camera_to_fixed(m.point, m.sigma, R, (tr.x, tr.y, tr.z))
-                if n.height_range[0] <= z[2] <= n.height_range[1]:
-                    with n.lock:
-                        n.tracker.update(z, C, time.time(), self.name)
-                else:                   # under the floor / over a person's head: a false detection
-                    n.get_logger().info(f"{self.name}: ignored a detection {z[2]:+.2f} m above the floor",
+            tr3 = (tr.x, tr.y, tr.z)
+
+            def accept(meas):
+                # the pipeline tries the next candidate in the frame if this one can't be the bottle
+                zf, _ = camera_to_fixed(meas.point, meas.sigma, R, tr3)
+                if n.on_robot(zf):       # the head looking down sees its own base, mast, status light
+                    self.skips["robot"] = self.skips.get("robot", 0) + 1
+                    n.get_logger().info(f"{self.name}: skipped a detection on the robot itself",
                                         throttle_duration_sec=2.0)
+                    return False
+                if not n.height_range[0] <= zf[2] <= n.height_range[1]:   # under the floor / too high
+                    self.skips["height"] = self.skips.get("height", 0) + 1
+                    n.get_logger().info(f"{self.name}: skipped a detection {zf[2]:+.2f} m above the floor",
+                                        throttle_duration_sec=2.0)
+                    return False
+                return True
+            m = self.pipeline.process(bgr, self.K, tuple(up), depth=depth, stamp=time.time(), accept=accept)
+            if depth is not None and n.map is not None:
+                n.add_to_map(depth, self.K, R, tr3)
+            self.ms = self.pipeline.last_ms
+            self.cands = getattr(self.pipeline, "last_count", 0)
+            if m is not None:
+                z, C = camera_to_fixed(m.point, m.sigma, R, tr3)
+                with n.lock:
+                    n.tracker.update(z, C, time.time(), self.name)
+                    # this camera's own latest measurement (not fused): the grasp check compares the
+                    # head's before/after-lift views, which share any bias (e.g. fingers over the band)
+                    self.last_meas = (time.time(), [float(v) for v in z])
             if self.debug is not None and self.debug.get_subscription_count() > 0:
-                img = n.bridge.cv2_to_imgmsg(draw(bgr, m, self.fps, self.name, getattr(self.pipeline, "last_view", None)), "bgr8")
+                vis = draw(bgr, m, self.fps, self.name, getattr(self.pipeline, "last_view", None))
+                if vis.shape[1] > 800:          # half size is plenty to look at, and cheaper to send
+                    import cv2
+                    vis = cv2.resize(vis, (vis.shape[1] // 2, vis.shape[0] // 2), interpolation=cv2.INTER_AREA)
+                img = n.bridge.cv2_to_imgmsg(vis, "bgr8")
                 img.header = msg.header
                 self.debug.publish(img)
 
@@ -216,7 +240,7 @@ def main(argv=None):
             self.diameter = p("diameter", prof.get("diameter", 0.047)).value
             self.bottle_height = p("bottle_height", prof.get("bottle_height", 0.27)).value
             self.fixed_frame = p("fixed_frame", "odom").value
-            self.height_range = tuple(p("height_range", [-0.10, 1.80]).value)
+            self.height_range = tuple(p("height_range", [0.05, 1.80]).value)
             self.debug_images = p("debug_images", True).value
             self.tracker = BottleTracker(TrackerConfig(q=p("q", 0.03).value))
             self.lock = threading.Lock()
@@ -238,6 +262,7 @@ def main(argv=None):
             from water_bottle_robot.perception.occupancy import LocalMap
             self.map = LocalMap(size=p("map.size", 8.0).value) if p("map.enabled", True).value else None
             self.pub_map = self.create_publisher(OccupancyGrid, "/bottle/obstacles", 1)
+            self.pub_map_high = self.create_publisher(OccupancyGrid, "/bottle/obstacles_high", 1)
             self.create_timer(1.0, self.publish_map)
             self.pub_state = self.create_publisher(String, "/bottle/state", 10)
             self.pub_est = self.create_publisher(PoseWithCovarianceStamped, "/bottle/estimate", 10)
@@ -247,6 +272,26 @@ def main(argv=None):
             self._checked_frame = False
             self._t_start = time.time()
 
+        def on_robot(self, z):
+            """Is the point (fixed frame) inside the robot's own base footprint (any height: the
+            base, mast and lift carriage)? The bottle can't be there; the gripper (holding it)
+            is outside. On robot 3061 the color detector found green-ish bits of the robot."""
+            from water_bottle_robot.perception.occupancy import FOOTPRINT
+            if self.fixed_frame == "base_link":
+                x, y = z[0], z[1]
+            else:
+                try:
+                    tf = self.tf_buffer.lookup_transform(self.fixed_frame, "base_link", rclpy.time.Time()).transform
+                except Exception:
+                    return False
+                q = tf.rotation
+                yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+                dx, dy = z[0] - tf.translation.x, z[1] - tf.translation.y
+                x, y = math.cos(yaw) * dx + math.sin(yaw) * dy, -math.sin(yaw) * dx + math.cos(yaw) * dy
+            x0, x1, y0, y1 = FOOTPRINT
+            m = 0.05
+            return x0 - m <= x <= x1 + m and y0 - m <= y <= y1 + m
+
         def add_to_map(self, depth, K, R, t):
             """Head depth -> obstacles, minus the bottle and the robot (its base and arm, from TF)."""
             with self.lock:
@@ -255,21 +300,37 @@ def main(argv=None):
             try:
                 b = self.tf_buffer.lookup_transform(self.fixed_frame, "base_link", rclpy.time.Time()).transform.translation
                 g = self.tf_buffer.lookup_transform(self.fixed_frame, "link_grasp_center", rclpy.time.Time()).transform.translation
+                lf = self.tf_buffer.lookup_transform(self.fixed_frame, "link_lift", rclpy.time.Time()).transform.translation
+                a0 = self.tf_buffer.lookup_transform(self.fixed_frame, "link_arm_l0", rclpy.time.Time()).transform.translation
             except Exception:
                 return
+            # the arm's line (from its front, through the lift carriage) and how far its pulled-in
+            # sections stick out past the carriage on the other side (~0.22 m on an SE3)
+            ax, ay = lf.x - a0.x, lf.y - a0.y
+            n = max(math.hypot(ax, ay), 1e-6)
+            back = (lf.x + ax / n * 0.24, lf.y + ay / n * 0.24)
             s = 4
             Ks = Intrinsics(K.fx / s, K.fy / s, K.cx / s, K.cy / s, K.width // s, K.height // s)
             with self.lock:
                 self.map.add_depth(depth[::s, ::s], Ks, R, t, ignore=ignore, stride=2)
                 self.map.clear_disk(b.x, b.y, 0.36)
-                self.map.clear_capsule((b.x, b.y), (g.x, g.y), 0.16)
+                # the arm and the gripper: with the wrist straight out (travel pose) the curved
+                # fingers reach ~0.18 m to either side of the arm's line (seen on the robot: they
+                # were mapped as an obstacle next to it and blocked every turn)
+                self.map.clear_capsule((b.x, b.y), (g.x, g.y), 0.22)
+                # the arm's back end: pulled in, the telescoping sections stick out of the lift's
+                # other side (seen by the head on the robot as a box ~0.35 m to its left)
+                self.map.clear_capsule((a0.x, a0.y), back, 0.12)
 
         def publish_map(self):
             from water_bottle_robot.perception.occupancy import map_to_msg
             if self.map is None or not self._checked_frame:
                 return
+            stamp = self.get_clock().now().to_msg()
             with self.lock:
-                msg = map_to_msg(self.map, self.fixed_frame, self.get_clock().now().to_msg())
+                msg = map_to_msg(self.map, self.fixed_frame, stamp)
+                high = map_to_msg(self.map, self.fixed_frame, stamp, high=True)
+            self.pub_map_high.publish(high)      # first: pickup_ros pairs it with the next /bottle/obstacles
             self.pub_map.publish(msg)
 
         def on_clear_map(self, req, resp):
@@ -300,8 +361,15 @@ def main(argv=None):
                 self._checked_frame = True
             with self.lock:
                 e = self.tracker.estimate(time.time())
+            # cands: detections in the last frame; skips: candidates dropped so far, by reason
             cams = {w.name: {"fps": round(w.fps, 1), "detect_ms": round(w.ms, 1),
-                             "method": (w.pipeline.last_box is not None)} for w in self.workers}
+                             "method": (w.pipeline.last_box is not None),
+                             "cands": getattr(w, "cands", 0), "skips": dict(getattr(w, "skips", {}))}
+                    for w in self.workers}
+            for w in self.workers:
+                lm = getattr(w, "last_meas", None)
+                if lm is not None:
+                    cams[w.name]["meas"] = {"t": round(lm[0], 3), "position": lm[1]}
             state = {"frame": self.fixed_frame, "seen": e is not None, "cameras": cams}
             if e is not None:
                 state.update(position=e.position.tolist(), cov=e.cov.tolist(), age=round(e.age, 3),

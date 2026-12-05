@@ -7,12 +7,16 @@
 #   scripts/robot_pickup.sh place     # MOVES: + drives the base next to the bottle, then stops
 #   scripts/robot_pickup.sh reach     # MOVES: + reaches with the gripper open, pulls back, no grasp
 #   scripts/robot_pickup.sh full      # MOVES: the whole pickup
+#   scripts/robot_pickup.sh release   # MOVES: opens the gripper (hold the bottle), then stows the arm
+#                                     # (also: --release; the localizer needn't be running)
 # Env: BOTTLE (default: the bottle_file the running bottle_localizer was started with; if you
-# set it and it differs, the script refuses), SPEED=0.3 (fraction of the default speeds; start slow). Extra arguments go to pickup_ros. Every moving stage asks you to type 'go'.
+# set it and it differs, the script refuses), SPEED=1.0 (fraction of the default speeds; the final approach to the bottle is always slow),
+# CLOSE_PCT (gripper close target, default pickup_ros's -20; lower squeezes harder, 0 = fingertips touch). Extra arguments go to pickup_ros. Every moving stage asks you to type 'go'.
 # Logs: ~/ament_ws/artifacts/pickup_real/ (run_*.csv from pickup_ros, stage_*.log from here).
 set -o pipefail
 STAGE=${1:-check}; shift || true
-SPEED=${SPEED:-0.3}
+SPEED=${SPEED:-1.0}
+GRIP=(); [[ -n "$CLOSE_PCT" ]] && GRIP=(--close-pct "$CLOSE_PCT")
 source /opt/ros/humble/setup.bash
 source ~/ament_ws/install/setup.bash
 # the task must use the SAME bottle file as the localizer (heights, size): take the localizer's
@@ -38,7 +42,10 @@ check() {
     if [[ -n "$r" ]]; then printf "  %-42s %6s Hz\n" "$t" "$r"; else printf "  %-42s MISSING\n" "$t"; ok=0; fi
   done
   echo "== odom (needs broadcast_odom_tf:=True)"
-  if timeout 5 ros2 run tf2_ros tf2_echo odom base_link 2>/dev/null | grep -q Translation; then echo "  ok"
+  # collect, then search: piping into grep -q kills tf2_echo early (SIGPIPE), and with pipefail
+  # that made the check fail with odom right there. tf2_echo takes 2-5 s to start on the robot.
+  local tf; tf=$(timeout 8 ros2 run tf2_ros tf2_echo odom base_link 2>/dev/null)
+  if grep -q Translation <<<"$tf"; then echo "  ok"
   else echo "  MISSING: start the driver with broadcast_odom_tf:=True (pickup_robot.launch.py does)"; ok=0; fi
   echo "== homed / run-stop"
   echo "  homed:      $(timeout 4 ros2 topic echo --once /is_homed 2>/dev/null | grep data | awk '{print $2}')"
@@ -50,7 +57,7 @@ import json, sys, ast
 raw = sys.stdin.read().strip()
 if not raw: print('  no /bottle/state'); sys.exit()
 s = json.loads(ast.literal_eval(raw) if raw[0] in '\'\"' else raw)
-print('  frame    ', s.get('frame'), '| seen:', s.get('seen'))
+print('  frame    ', s.get('frame'), '| seen:', s.get('seen'), '' if s.get('seen') else '(fine if no bottle is in view; not part of the check)')
 if s.get('seen'):
     print('  position ', [round(v, 3) for v in s['position']], 'm (odom)')
     print('  sigma    ', [round(s['cov'][i][i] ** 0.5 * 100, 1) for i in range(3)], 'cm')
@@ -64,8 +71,10 @@ for cam, c in (s.get('cameras') or {}).items():
 case "$STAGE" in
   check) check 2>&1 | tee "$LOG" ;;
   search|place|reach)
-    ros2 run water_bottle_robot pickup_ros --bottle "$BOTTLE" --speed "$SPEED" --stop-after "$STAGE" "$@" 2>&1 | tee "$LOG" ;;
+    ros2 run water_bottle_robot pickup_ros --bottle "$BOTTLE" --speed "$SPEED" "${GRIP[@]}" --stop-after "$STAGE" "$@" 2>&1 | tee "$LOG" ;;
   full)
-    ros2 run water_bottle_robot pickup_ros --bottle "$BOTTLE" --speed "$SPEED" "$@" 2>&1 | tee "$LOG" ;;
-  *) sed -n 2,13p "$0"; exit 2 ;;
+    ros2 run water_bottle_robot pickup_ros --bottle "$BOTTLE" --speed "$SPEED" "${GRIP[@]}" "$@" 2>&1 | tee "$LOG" ;;
+  release|--release)
+    ros2 run water_bottle_robot pickup_ros --bottle "$BOTTLE" --speed "$SPEED" "${GRIP[@]}" --release "$@" 2>&1 | tee "$LOG" ;;
+  *) sed -n 2,16p "$0"; exit 2 ;;
 esac
