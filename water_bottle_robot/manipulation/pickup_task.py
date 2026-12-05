@@ -405,7 +405,8 @@ def _clear_turn(ctx, turn, tilt):
 
 def search_look(ctx: Ctx):
     """Find the bottle the way a person looks around:
-      1. look where the head points (it may be in view already)
+      1. head straight ahead at the search tilt (wherever it was left: a previous run left it
+         looking at the floor or the robot itself), then one still look there
       2. glance across the front ~190 deg with the head (nearer side first): quick jumps between
          still looks (_glance), the base still. Not further round: the lift's rail is in the way
       3. turn the body ~180 deg (toward the side the head ended on) for the back; with velocity
@@ -415,21 +416,28 @@ def search_look(ctx: Ctx):
     Every sighting is debounced (_confirm) before it counts."""
     r, c = ctx.robot, ctx.cfg
     rejected = []
-    t = 0.0
-    while t < c.search_first_look:
-        if _sighting(ctx, rejected):
-            bad = yield from _confirm(ctx)
-            if bad is None:
-                return True
-            rejected.append(bad)
-        yield
-        t += r.dt
     ctx.phase("SEARCH")
     stabilized = c.body_turn == "stabilized" or (c.body_turn == "auto" and getattr(r, "drives_velocity", False))
     ctx.track = False
     try:
+        # a known start: head straight ahead at the first row's tilt, still, then a first look
+        r.move("head_pan", 0.0, c.saccade_speed)
+        r.move("head_tilt", float(c.look_tilts[0]), c.saccade_speed)
+        r.send()
+        yield from ctx.settle(5.0)
+        first = _Seen(c.look_step)
+        t = 0.0
+        while t < c.search_first_look:
+            if _sighting(ctx, rejected):
+                bad = yield from _confirm(ctx)
+                if bad is None:
+                    return _found(ctx, "(straight ahead)")
+                rejected.append(bad)
+            yield
+            t += r.dt
+        first.add(r.base_pose()[2] + r.joint("head_pan"))
         for row, tilt in enumerate(c.look_tilts):
-            seen = _Seen(c.look_step)
+            seen = first if row == 0 else _Seen(c.look_step)
             if (yield from _glance(ctx, tilt, rejected, seen)):
                 return _found(ctx, f"(glance, tilt {tilt:.2f})")
             # the back: turn ~180 deg toward the side the head ended on, so the front window covers it

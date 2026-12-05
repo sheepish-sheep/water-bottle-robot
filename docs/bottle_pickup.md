@@ -61,8 +61,8 @@ yolo11n at 320.
 
 The fixed-spot handoff only reached to a spot you measured. Now:
 
-1. **Search (`search_look`):** how a person looks around. A quick look where the head
-   points; then fast head jumps (2 rad/s) between still looks 0.35 s long, nearer side first
+1. **Search (`search_look`):** how a person looks around. The head first faces straight ahead at the search tilt (wherever a previous run left it), one still look there; then
+   fast head jumps (2 rad/s) between still looks 0.35 s long, nearer side first
    (the camera blurs above ~0.2 rad/s, so a slow sweep was the bottleneck), across the front
    ~190° only (pan −1.75 to +1.6 rad): further round, the lift's rail blocks the head's view
    (on the robot it hid the bottle). Then the base turns ~180° (toward the side the head ended

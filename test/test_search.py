@@ -273,3 +273,14 @@ def test_a_dropout_right_after_confirming_doesnt_crash():
     r = DropoutRobot(_at(40))
     found, t, res = _search_time(r, "look")
     assert found and any(n == "FOUND" and "base frame" in s for n, s in res.log)
+
+
+def test_the_search_starts_with_the_head_straight_ahead():
+    # robot 3061: a run left the head at pan -2.89, tilt -1.19 (looking down at the robot); the
+    # next search began by "looking where the head points". Now it faces forward first.
+    r = RealisticRobot(_at(0))
+    r.j["head_pan"], r.j["head_tilt"] = -2.89, -1.19
+    found, t, res = _search_time(r, "look")
+    assert found and t < 4.0, (t, res.log)
+    assert any(n == "FOUND" and "straight ahead" in s for n, s in res.log)
+    assert r.j["head_tilt"] == pytest.approx(-0.45, abs=0.06)
