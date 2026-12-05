@@ -67,7 +67,7 @@ ros2 launch water_bottle_robot pickup_robot.launch.py            # bottle_file:=
 ```
 
 Terminal 2 runs the stages with `scripts/robot_pickup.sh` (in the repo; `BOTTLE=` and `SPEED=`
-env vars, default `bottle.yaml` and 0.3). Every stage that moves asks you to type `go` first:
+env vars, default `bottle.yaml` and 1.0; `SPEED=0.5` for a cautious first run). Every stage that moves asks you to type `go` first:
 
 | Stage | Command | Moves |
 |---|---|---|
@@ -84,7 +84,7 @@ ros2 launch stretch_core stretch_driver.launch.py mode:=position broadcast_odom_
 ros2 launch stretch_core d435i_high_resolution.launch.py                                 # B: head camera, 1280x720
 ros2 launch stretch_core d405_basic.launch.py                                            # C: gripper camera
 ros2 run water_bottle_robot bottle_localizer --ros-args -p bottle_file:=bottle.yaml      # D: cameras -> bottle in odom
-ros2 run water_bottle_robot pickup_ros --bottle bottle.yaml --speed 0.3 [--stop-after search|place|reach]
+ros2 run water_bottle_robot pickup_ros --bottle bottle.yaml [--speed 0.5] [--stop-after search|place|reach] [--no-self-collision]
 ```
 
 `broadcast_odom_tf:=True` is required: without it there's no `odom` frame, and `pickup_ros`
@@ -101,9 +101,16 @@ Put the bottle on the table and check `/bottle/state`'s position against a tape 
 (within ~3 cm from the head, ~1 cm from the gripper camera). `cameras.*.fps` shows each
 detector's speed: the band and the markers both run well above 10 fps.
 
-**4.2 Search** (the first stage that moves). It first folds into the travel pose (lift to 0.40 m, wrist folded in). Then the head scans
-until it finds the bottle and prints where it is. If the head can't see it, the base turns
-in place 120° and scans again (twice at most).
+**4.2 Search** (the first stage that moves). At start it turns on stretch_body's
+self-collision protection (`/self_collision_avoidance`; `--no-self-collision` to skip). Then
+the travel pose: wrist **straight out along the arm** (never folded in), arm in, gripper
+closed, lift so the fingertips are 0.85 m up (above table height). If the wrist starts folded
+in (Hello Robot's stow), it is swung out once, with the arm out 10 cm first; after that the
+wrist never swings again. Then the head searches like a person looks around: a quick look
+where it points, then fast head jumps between still looks across the front (frames taken
+while the head moves are blurred, so it only looks when still), then the base turns toward
+the unseen back while the head keeps looking. A sighting is held for 1.2 s (longer while it
+keeps being seen) before it counts. Expect 1–8 s to find a bottle anywhere around the robot.
 
 **4.3 Place the base** (the base drives). It maps around the bottle, picks a grasp pose,
 and drives there in one smooth curve (`PATH` in the log: its length, and any turn in place
@@ -115,7 +122,7 @@ slips 15 cm off the curve. If no curve is clear it falls back to turn, drive, tu
 **4.4 Reach without grasping.** The lift goes to the grasp height,
 the arm extends to the bottle with the gripper open, then pulls back without closing.
 
-**4.5 The full pickup.** Raise `SPEED` (up to 1.0) once the slow runs work.
+**4.5 The full pickup.** `SPEED=1.0` (the default) is Hello Robot's normal speeds; the old 0.3 made STOW take 30 s.
 
 Each run logs to `~/ament_ws/artifacts/pickup_real/` (`run_*.csv` from pickup_ros, `stage_*.log` from the script) (joints, efforts, phase over time).
 Record a bag of the cameras for offline tuning:
@@ -123,12 +130,14 @@ Record a bag of the cameras for offline tuning:
 
 ## What it does, and what to expect
 
-`STOW` (travel pose: lift 0.40 m, wrist folded in) → `SEARCH` (head scan, then a base turn) →
-`SURVEY` (maps the table) → `PATH` (one curve beside the table; else `ROUTE`: turn, drive,
+`STOW` (travel pose: wrist straight, arm in, fingertips 0.85 m up) → `SEARCH` (still looks, then a body turn) →
+`SURVEY` (six still looks around the bottle to map the table) → `PATH` (one curve beside the table; else `ROUTE`: turn, drive,
 turn, with at most one waypoint around it) →
-`PREPARE` (lift to the grasp height; the arm goes out 10 cm before the wrist unfolds, as before every fold, so the gripper clears the lift rail) → `REACH` (one smooth extension, re-aimed by the cameras) →
-`FINAL` (gripper camera confirms) → `GRASP` → `VERIFY` (lift 3 cm; the head checks that the
-band rose with the gripper) → `LIFT` → `RETRACT`. A miss backs off and retries, up to 3 times.
+`PREPARE` (gripper opens, lift goes to the grasp height; the wrist is already straight) → `REACH` (one smooth extension, re-aimed by the cameras) →
+`FINAL` (gripper camera confirms) → `GRASP` → `VERIFY` (lift 4 cm with the head held still on
+the bottle; held if the head's own measurements rose with the gripper and the gripper's
+effort is above its effort closed on nothing) → `LIFT` → `RETRACT` → `CARRY` (travel pose
+with the bottle's bottom 0.85 m up). A miss backs off and retries, up to 3 times.
 In the sim, a pickup takes about 80 s.
 
 ## Safety and if something goes wrong
