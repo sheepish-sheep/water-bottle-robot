@@ -122,3 +122,23 @@ def test_look_gives_up_cleanly_and_stops_the_base():
     r = RealisticRobot(_at(90), visible=False)
     found, t, res = _search_time(r, "look")
     assert not found and r.vel == (0.0, 0.0) and t < 40
+
+
+class FlakyRobot(RealisticRobot):
+    """A far bottle the detector catches on only some frames: one every ~0.6 s (the sim's 5 Hz
+    head detector with the collar detector at 1.6 m did this, and the sighting was rejected)."""
+    every = 0.6
+
+    def _update_seen(self):
+        if self.t - getattr(self, "_last_hit", -9.0) < self.every:
+            return
+        before = getattr(self, "hits", 0)
+        super()._update_seen()
+        if getattr(self, "hits", 0) != before:
+            self._last_hit = self.t
+
+
+def test_a_bottle_seen_on_few_frames_is_still_confirmed():
+    r = FlakyRobot(_at(50, dist=1.6))
+    found, t, res = _search_time(r, "look")
+    assert found and not any(n == "REJECT" for n, _ in res.log), res.log

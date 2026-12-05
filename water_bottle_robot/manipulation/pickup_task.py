@@ -70,6 +70,7 @@ class PickupConfig:
     confirm_time: float = 1.2                    # s: a sighting is held still this long to be confirmed...
     confirm_hits: int = 5                        # ...by this many more head measurements...
     confirm_dist: float = 0.10                   # m: ...that stay this close to where it was first seen
+    confirm_max: float = 3.6                     # s: the window stretches up to this while it keeps being seen
     search_first_look: float = 1.0               # s: look where the head points before sweeping
     sweep_tilts: tuple = (-0.45, -0.8)           # rad: -0.45 covers table tops 0.4 m .. the horizon from
                                                  # the 1.3 m camera (69 deg tall view); -0.8 for near/low
@@ -345,14 +346,15 @@ def search_look(ctx: Ctx):
                 if not grid.free_turn(x, y):
                     ctx.note("NO_TURN", "the obstacle map says turning here could hit something: head only")
                     continue
-            ctx.note("SEARCH_TURN", f"turning {math.degrees(sgn * unseen):+.0f} deg "
+            turn = sgn * (unseen if stabilized else math.pi)    # a still turn: face the back square-on
+            ctx.note("SEARCH_TURN", f"turning {math.degrees(turn):+.0f} deg "
                                     f"({'gaze held while turning' if stabilized else 'then a glance'})")
             rejected.clear()                    # spots rejected from here may look different from there
             if stabilized:
-                if (yield from _body_turn_stabilized(ctx, sgn * unseen, tilt, rejected, seen)):
+                if (yield from _body_turn_stabilized(ctx, turn, tilt, rejected, seen)):
                     return _found(ctx, f"(turning, tilt {tilt:.2f})")
             else:
-                r.turn_base(sgn * math.pi, c.body_turn_speed)
+                r.turn_base(turn, c.body_turn_speed)
                 yield from ctx.settle()
                 if (yield from _glance(ctx, tilt, rejected, seen)):
                     return _found(ctx, f"(after turning, tilt {tilt:.2f})")
@@ -374,8 +376,8 @@ def _odom3(r, v):
 
 def _confirm(ctx):
     """Debounce a sighting: with the head still, the localizer must keep seeing the bottle
-    (confirm_hits more head measurements in confirm_time s, in the same track, staying within
-    confirm_dist). A one-frame false positive fails this. Returns the position (odom) of a
+    (confirm_hits more head measurements in the same track, staying within confirm_dist; the
+    window is confirm_time, stretched while sightings keep coming, up to confirm_max). A one-frame false positive fails this. Returns the position (odom) of a
     rejected sighting, or None if it's confirmed."""
     r, c = ctx.robot, ctx.cfg
     v0 = r.bottle()
@@ -397,17 +399,24 @@ def _confirm(ctx):
     if v is None or v.generation != g0:
         v = v0
     n0 = v.n
-    t = 0.0
-    while t < c.confirm_time:
+    # the window starts at confirm_time and stretches while sightings keep coming (each one gives
+    # confirm_time more, up to confirm_max): a one-frame false positive is dropped in confirm_time,
+    # while a real bottle seen on only some frames (far away, or a slow detector) still confirms
+    t, deadline, last_n = 0.0, c.confirm_time, n0
+    while t < deadline:
         v = r.bottle()
-        if v is not None and v.generation == g0 and v.n - n0 >= c.confirm_hits \
-                and np.linalg.norm(_odom3(r, v) - p0) < c.confirm_dist:
-            return None
+        if v is not None and v.generation == g0:
+            near = np.linalg.norm(_odom3(r, v) - p0) < c.confirm_dist
+            if v.n - n0 >= c.confirm_hits and near:
+                return None
+            if v.n > last_n and near:
+                last_n = v.n
+                deadline = min(max(deadline, t + c.confirm_time), c.confirm_max)
         yield
         t += r.dt
     more = 0 if v is None or v.generation != g0 else v.n - n0
     ctx.note("REJECT", f"a sighting at {np.round(p0, 2).tolist()} (odom) was seen {more} more time(s) "
-                       f"in {c.confirm_time:.1f} s: not the bottle")
+                       f"in {t:.1f} s: not the bottle")
     r.forget_bottle()
     return p0
 
