@@ -58,15 +58,21 @@ class PickupConfig:
                                                  # grid: the old stop-and-look scan
     # look: speeds by stage. Jumps between views are fast (frames during them are blurred anyway);
     # the camera holds still while it looks (motion blur at 15 Hz ruins detection above ~0.15 rad/s)
-    saccade_speed: float = 2.0                   # rad/s, head pan/tilt between views
-    look_dwell: float = 0.35                     # s holding still at each view (~5 frames at 15 Hz)
+    saccade_speed: float = 0.8                   # rad/s, head pan/tilt between views. Slow and smooth: at 2.0
+                                                 # the real robot's frames after each jump were still shaky
+    look_dwell: float = 0.6                      # s holding still at each view (~9 frames at 15 Hz)
     look_step: float = 0.6                       # rad between views (the head camera is ~0.73 rad wide)
     look_window: tuple = (-3.2, 0.1)             # rad of head pan the glance covers without turning the body:
                                                  # ~190 deg on the arm's side (-pi/2 = along the arm), where a
                                                  # bottle can be reached without turning. The base turns ~180 deg
                                                  # for the other side. The head starts straight ahead (pan 0, one
                                                  # end of this), so it sweeps once across
-    look_tilts: tuple = (-0.45, -0.85)           # rad: table tops 0.3 m .. the horizon first; near/low only then
+    look_tilts: tuple = (-0.45,)                 # rad: one row, table tops 0.3 m .. the horizon. Never lower:
+                                                 # down there it saw only the robot and the floor next to it
+                                                 # (false sightings, all rejected, on robot 3061)
+    search_min_tilt: float = -0.6                # rad: the head never tilts below this while searching (a low
+                                                 # sighting is centred as far as this allows: it stays in view)
+    head_z: float = 1.25                         # m: the head camera's height (for that limit)
     body_turn: str = "discrete"                  # discrete: turn ~180 deg, then glance (simple; the default).
                                                  # stabilized: the base turns steadily while the head holds its
                                                  # gaze between jumps (needs drive_velocity; with position goals at
@@ -345,17 +351,30 @@ def _body_turn_stabilized(ctx, total, tilt, rejected, seen):
     return False
 
 
-def _turn_blockers(grid, x, y, margin=0.04):
-    """Obstacle cells (odom) close enough to the base to be hit by some turn in place."""
-    from water_bottle_robot.perception.occupancy import ARM_BOX, FOOTPRINT
-    out = []
-    for occ, box in ((grid.occupied(), FOOTPRINT), (grid.occupied_high(), ARM_BOX)):
-        ij = np.argwhere(occ)
-        if len(ij):
-            pts = grid.origin + (ij + 0.5) * grid.res
-            d = np.hypot(pts[:, 0] - x, pts[:, 1] - y)
-            out += [tuple(p) for p in pts[d <= _box_radius(box) + margin + grid.res]]
-    return out
+class _TurnObstacles:
+    """What a turn in place can hit, in odom: `low` points against the base footprint, `high`
+    points (above HIGH_Z) against the stowed gripper too, each with its own padding (a map cell's
+    half width). `source` says where they came from (for the log)."""
+
+    def __init__(self, low, low_pad, high, high_pad, source):
+        self.low, self.low_pad = np.asarray(low, float).reshape(-1, 2), low_pad
+        self.high, self.high_pad = np.asarray(high, float).reshape(-1, 2), high_pad
+        self.source = source
+
+
+def _cells(grid, occ):
+    ij = np.argwhere(occ)
+    return grid.origin + (ij + 0.5) * grid.res if len(ij) else np.zeros((0, 2))
+
+
+def _turn_obstacles(r, grid):
+    """The obstacles a turn in place is checked against: the head's map (low layer against the
+    base, high layer against the stowed gripper). None without a map. (A lidar scan could replace
+    the low layer later: the head is blind right behind the base, where the mast hides it.)"""
+    if grid is None:
+        return None
+    return _TurnObstacles(_cells(grid, grid.occupied()), grid.res / 2,
+                          _cells(grid, grid.occupied_high()), grid.res / 2, "head map")
 
 
 def _box_radius(box):
@@ -363,18 +382,16 @@ def _box_radius(box):
     return max(math.hypot(a, b) for a in (x0, x1) for b in (y0, y1))
 
 
-def _hit_cells(grid, x, y, yaw, margin=0.04):
-    """Obstacle cells (odom x, y, high?) the robot would overlap at pose (x, y, yaw), nearest first:
-    the base footprint against every obstacle, the stowed gripper (ARM_BOX) against high ones."""
+def _hits(obs, x, y, yaw, margin=0.04):
+    """Obstacle points (odom x, y, high?) the robot would overlap at pose (x, y, yaw), nearest
+    first: the base footprint against the low ones, the stowed gripper (ARM_BOX) against high ones."""
     from water_bottle_robot.perception.occupancy import ARM_BOX, FOOTPRINT
     out = []
     c, s = math.cos(yaw), math.sin(yaw)
-    pad = grid.res / 2 + margin
-    for occ, box, high in ((grid.occupied(), FOOTPRINT, False), (grid.occupied_high(), ARM_BOX, True)):
-        ij = np.argwhere(occ)
-        if not len(ij):
+    for pts, pad, box, high in ((obs.low, obs.low_pad, FOOTPRINT, False), (obs.high, obs.high_pad, ARM_BOX, True)):
+        if not len(pts):
             continue
-        pts = grid.origin + (ij + 0.5) * grid.res
+        pad = pad + margin
         dx, dy = pts[:, 0] - x, pts[:, 1] - y
         bx, by = c * dx + s * dy, -s * dx + c * dy           # in the frame of the robot at that pose
         inside = (bx >= box[0] - pad) & (bx <= box[1] + pad) & (by >= box[2] - pad) & (by <= box[3] + pad)
@@ -383,60 +400,70 @@ def _hit_cells(grid, x, y, yaw, margin=0.04):
     return out
 
 
-def _clear_angle(grid, x, y, yaw, angle, step=math.radians(5)):
+def _turn_blockers(obs, x, y, margin=0.04):
+    """Obstacle points (odom) close enough to the base to be hit by some turn in place."""
+    from water_bottle_robot.perception.occupancy import ARM_BOX, FOOTPRINT
+    out = []
+    for pts, pad, box in ((obs.low, obs.low_pad, FOOTPRINT), (obs.high, obs.high_pad, ARM_BOX)):
+        if len(pts):
+            d = np.hypot(pts[:, 0] - x, pts[:, 1] - y)
+            out += [tuple(p) for p in pts[d <= _box_radius(box) + margin + pad]]
+    return out
+
+
+def _clear_angle(obs, x, y, yaw, angle, step=math.radians(5)):
     """How far (rad, same sign as angle) the robot can turn in place from yaw before its footprint
-    (base, and the stowed gripper against high obstacles) would hit the map."""
+    (base, and the stowed gripper against high obstacles) would hit something. Points it already
+    overlaps where it stands don't count: nothing real can be there (it's the robot itself; on
+    robot 3061 specks at the base's corners refused every turn)."""
+    here = {(round(p[0], 3), round(p[1], 3)) for p in _hits(obs, x, y, yaw)}
     n = int(abs(angle) / step)
     sgn = 1.0 if angle > 0 else -1.0
     for k in range(1, n + 1):
-        if not grid.free_footprint(x, y, yaw + sgn * k * step, margin=0.04):
+        if any((round(p[0], 3), round(p[1], 3)) not in here for p in _hits(obs, x, y, yaw + sgn * k * step)):
             return sgn * (k - 1) * step
     return angle
 
 
 def _clear_turn(ctx, turn, tilt):
     """The search turn, checked on the obstacle map along the arc it sweeps (not the full circle).
-    If it's blocked, look at what blocks it first (something that has left -- a person who walked
-    by -- is cleared by seeing the floor there), then take the clearer direction, as far as it's
-    clear. Returns the turn to make (rad) or None."""
-    r, c = ctx.robot, ctx.cfg
-    grid = r.obstacle_map()
-    if grid is None:
+    If it's blocked, give the map a moment to refresh (a person who walked by), then take the
+    clearer direction, as far as it's clear. Returns the turn (rad) or None."""
+    r = ctx.robot
+    obs = _turn_obstacles(r, r.obstacle_map())
+    if obs is None:
         return turn
     x, y, yaw = r.base_pose()
-    if abs(_clear_angle(grid, x, y, yaw, turn)) >= abs(turn) - 1e-6:
+    if abs(_clear_angle(obs, x, y, yaw, turn)) >= abs(turn) - 1e-6:
         return turn
-    blk = _turn_blockers(grid, x, y)
-    if blk:
-        p = min(blk, key=lambda q: math.hypot(q[0] - x, q[1] - y))
-        cs, sn = math.cos(yaw), math.sin(yaw)
-        pb = (cs * (p[0] - x) + sn * (p[1] - y), -sn * (p[0] - x) + cs * (p[1] - y), 0.3)
-        ctx.note("TURN_CHECK", f"something at {pb[0]:+.2f}, {pb[1]:+.2f} m (base) may be in the way: looking at it")
-        r.look_at(pb, c.saccade_speed)
-        r.send()
-        yield from ctx.pause(1.5)                    # a look, and a fresh map (published at 1 Hz)
-        grid = r.obstacle_map() or grid
-    ways = [_clear_angle(grid, x, y, yaw, a) for a in (turn, -turn)]
+    cs, sn = math.cos(yaw), math.sin(yaw)
+
+    def base_xy(q):
+        return cs * (q[0] - x) + sn * (q[1] - y), -sn * (q[0] - x) + cs * (q[1] - y)
+    blk = _turn_blockers(obs, x, y)
+    # no look at the blocker: it's next to the base, so the head would look down (never during the
+    # search). Just a moment for a fresh map (published at 1 Hz), in case someone walked past
+    ctx.note("TURN_CHECK", "the turn may be blocked: checking a fresh map")
+    yield from ctx.pause(1.5)
+    obs = _turn_obstacles(r, r.obstacle_map()) or obs
+    ways = [_clear_angle(obs, x, y, yaw, a) for a in (turn, -turn)]
     best = max(ways, key=abs)
     if abs(best) >= abs(turn) - 1e-6:
         return best
-    # what stops each direction, in the base frame (the 3 nearest cells only hid the real blocker)
+    # what stops each direction, in the base frame (the 3 nearest points only hid the real blocker)
     why = []
-    cs, sn = math.cos(yaw), math.sin(yaw)
+    here = {(round(p[0], 3), round(p[1], 3)) for p in _hits(obs, x, y, yaw)}
     for a, got in zip((turn, -turn), ways):
         step = math.radians(5) * (1 if a > 0 else -1)
-        hits = _hit_cells(grid, x, y, yaw + got + step)
+        hits = [p for p in _hits(obs, x, y, yaw + got + step) if (round(p[0], 3), round(p[1], 3)) not in here]
         side = "left" if a > 0 else "right"
         how = f"can't turn {side} at all" if abs(got) < math.radians(1) else f"{side} only {math.degrees(got):+.0f} deg"
-        why.append(f"{how}, stopped by "
-                   + (", ".join(f"{cs * (hx - x) + sn * (hy - y):+.2f},{-sn * (hx - x) + cs * (hy - y):+.2f}"
-                                f"{' (high)' if hi else ''}" for hx, hy, hi in hits[:3]) or "nothing found"))
-    ctx.note("TURN_BLOCKED", "; ".join(why) + " (m, base frame now)")
+        why.append(f"{how}, stopped by " + (", ".join(
+            "{:+.2f},{:+.2f}{}".format(*base_xy(p), " (high)" if p[2] else "") for p in hits[:3]) or "nothing found"))
+    ctx.note("TURN_BLOCKED", "; ".join(why) + f" (m, base frame now; base checked against the {obs.source})")
     if hasattr(r, "save_map"):
         r.save_map("turn_blocked")
-    blk = _turn_blockers(grid, x, y)
-    cs, sn = math.cos(yaw), math.sin(yaw)
-    where = "; ".join(f"{cs * (q[0] - x) + sn * (q[1] - y):+.2f}, {-sn * (q[0] - x) + cs * (q[1] - y):+.2f}"
+    where = "; ".join("{:+.2f}, {:+.2f}".format(*base_xy(q))
                       for q in sorted(blk, key=lambda q: math.hypot(q[0] - x, q[1] - y))[:3])
     if abs(best) >= 0.5:
         ctx.note("PARTIAL_TURN", f"only {math.degrees(best):+.0f} deg is clear (obstacles at {where} m, base frame)")
@@ -523,6 +550,14 @@ def _found(ctx, how):
     return True
 
 
+def _no_lower_than(p, c):
+    """The point to aim the head at to look toward p (base frame) without tilting below
+    search_min_tilt: p itself, or a point above it."""
+    d = math.hypot(p[0], p[1])
+    z = max(p[2], c.head_z + d * math.tan(c.search_min_tilt))
+    return np.array([p[0], p[1], z])
+
+
 def _odom3(r, v):
     x, y = to_odom(r.base_pose(), v.position)
     return np.array([x, y, v.position[2]])
@@ -541,7 +576,7 @@ def _confirm(ctx):
     p0, g0 = _odom3(r, v0), v0.generation
     # center it (it may be at the edge of the view, or a gripper-camera sighting) and only start
     # counting once the head has stopped there: frames taken on the way are blurred
-    r.look_at(v0.position, c.saccade_speed)
+    r.look_at(_no_lower_than(v0.position, c), c.saccade_speed)
     r.send()
     prev, still, t = r.joint("head_pan"), 0, 0.0
     while still < 3 and t < 2.0:
@@ -558,7 +593,9 @@ def _confirm(ctx):
         # a frame taken mid-jump with the bottle at the edge of the view (on the robot 18 cm off,
         # so a bottle seen 10 more times was rejected as "moving")
         p0 = _odom3(r, v)
-    n0 = v.n
+    # hits count from the first sighting (same track): with the head centring it slowly, a far
+    # bottle the detector only catches in a short burst would otherwise be half over by now
+    n0 = v0.n
     # the window starts at confirm_time and stretches while sightings keep coming (each one gives
     # confirm_time more, up to confirm_max): a one-frame false positive is dropped in confirm_time,
     # while a real bottle seen on only some frames (far away, or a slow detector) still confirms

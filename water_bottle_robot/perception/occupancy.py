@@ -110,6 +110,27 @@ class LocalMap:
         self.high[ii[ok], jj[ok]] = 0
         self._ver += 1
 
+    def clear_box(self, x, y, yaw, box, margin=0.0):
+        """Forget obstacles inside box (x_min, x_max, y_min, y_max, in the frame of a robot at
+        x, y, yaw) grown by margin: the robot's own base, corners included (a disk that fits
+        inside the corners left the robot's back corners mapped, and every turn was refused)."""
+        x0, x1, y0, y1 = box
+        r = math.hypot(max(-x0, x1), max(-y0, y1)) + margin
+        i0, j0 = self.cell(x - r, y - r)
+        i1, j1 = self.cell(x + r, y + r)
+        i0, j0, i1, j1 = max(i0, 0), max(j0, 0), min(i1 + 1, self.n), min(j1 + 1, self.n)
+        if i0 >= i1 or j0 >= j1:
+            return
+        ii, jj = np.mgrid[i0:i1, j0:j1]
+        dx = self.origin[0] + (ii + 0.5) * self.res - x
+        dy = self.origin[1] + (jj + 0.5) * self.res - y
+        c, s = math.cos(yaw), math.sin(yaw)
+        bx, by = c * dx + s * dy, -s * dx + c * dy
+        m = (bx >= x0 - margin) & (bx <= x1 + margin) & (by >= y0 - margin) & (by <= y1 + margin)
+        self.hits[ii[m], jj[m]] = 0
+        self.high[ii[m], jj[m]] = 0
+        self._ver += 1
+
     def clear_capsule(self, a, b, r):
         """Forget obstacles within r of the segment a-b (the robot's own arm, seen by its head)."""
         a, b = np.asarray(a[:2], float), np.asarray(b[:2], float)

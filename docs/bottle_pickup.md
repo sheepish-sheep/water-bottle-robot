@@ -62,8 +62,8 @@ yolo11n at 320.
 The fixed-spot handoff only reached to a spot you measured. Now:
 
 1. **Search (`search_look`):** how a person looks around. The head first faces straight ahead at the search tilt (wherever a previous run left it), one still look there; then
-   fast head jumps (2 rad/s) between still looks 0.35 s long, nearer side first
-   (the camera blurs above ~0.2 rad/s, so a slow sweep was the bottleneck), across the ~190°
+   smooth head moves (0.8 rad/s) between still looks 0.6 s long, nearer side first
+   (the camera blurs above ~0.2 rad/s, and faster jumps left the real robot's frames shaky), across the ~190°
    on the arm's side (pan −3.2 to +0.1 rad, centred on the arm), where a bottle can be reached
    without turning. Then the base turns ~180° (toward the side the head ended on) with the head
    still, and the head glances again at the views it hasn't covered. The turn is checked on the
@@ -71,12 +71,13 @@ The fixed-spot handoff only reached to a spot you measured. Now:
    person who left is cleared), then it turns the clearer way as far as is clear. If neither
    way is clear, the log says what stops each direction (`TURN_BLOCKED`), the map is saved
    (`map_*_turn_blocked.npz` in the log directory) and the head covers the rest of its own
-   range instead (all but ~30° behind-left). One tilt row (−0.45 rad) covers tables of every common height; a lower row comes
-   only after that. A sighting must keep being seen (3 more measurements at the same spot,
+   range instead (all but ~30° behind-left). One tilt row (−0.45 rad) covers tables of every common height, and the head never tilts
+   below −0.6 rad while searching: lower, it only saw the robot and the floor beside it (false
+   sightings). A low sighting is centred only as far as that allows. A sighting must keep being seen (3 more measurements at the same spot,
    measured with the head still on it, within 1.2 s, stretched up to 3.6 s while it keeps
    showing, or both cameras agreeing) before it counts. On the timed fake robot (one camera
-   frame per step, nothing detected above 0.2 rad/s): 0.3–5 s on the arm's side, 11–12 s on the
-   other side, mean 6.7 s (the old continuous sweep: ~27 s) (`test/test_search.py`). A
+   frame per step, nothing detected above 0.2 rad/s): 0.3–6 s on the arm's side, 15–18 s on the
+   other side, mean 10 s (the old continuous sweep: ~27 s) (`test/test_search.py`). A
    gaze-held turn (`body_turn="stabilized"`: the base turns steadily while the head
    counter-rotates) is available but off: with position goals at 10 Hz the head steps and
    most frames blur.

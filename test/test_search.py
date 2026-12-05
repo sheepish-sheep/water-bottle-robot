@@ -92,7 +92,7 @@ def test_look_finds_the_bottle_all_around(deg):
     r = RealisticRobot(_at(deg))
     found, t, res = _search_time(r, "look")
     assert found, res.log[-4:]
-    assert t < 15.0, (deg, t)
+    assert t < 20.0, (deg, t)          # the slow, smooth head (0.8 rad/s, 0.6 s looks): ~18 s worst
     pans = np.array(r.pans)
     assert pans.min() >= -4.04 and pans.max() <= 1.73          # never past the head's cable limits
     assert r.max_cam_rate_at_detection <= BLUR
@@ -160,12 +160,12 @@ def test_the_head_agreeing_with_a_gripper_camera_sighting_confirms_it():
     assert t < 3.0
 
 
-def _person_map(*spots):
-    """An obstacle map with a person-sized column (0.3 m square, up to 1.7 m) at each spot (odom)."""
+def _person_map(*spots, r=0.15):
+    """An obstacle map with a column (default person-sized: 0.3 m square, up to 1.7 m) at each spot (odom)."""
     from water_bottle_robot.perception.occupancy import LocalMap
     g = LocalMap(center=(0.0, 0.0))
     for x, y in spots:
-        xs, ys, zs = np.meshgrid(np.arange(x - 0.15, x + 0.15, 0.02), np.arange(y - 0.15, y + 0.15, 0.02),
+        xs, ys, zs = np.meshgrid(np.arange(x - r, x + r, 0.02), np.arange(y - r, y + r, 0.02),
                                  np.arange(0.1, 1.7, 0.05))
         for _ in range(3):
             g.add_points(np.stack([xs.ravel(), ys.ravel(), zs.ravel()], 1))
@@ -308,3 +308,46 @@ def test_boxed_in_the_head_covers_the_rest_of_its_range_and_says_what_blocks():
     blocked = [s for n, s in res.log if n == "TURN_BLOCKED"]
     assert blocked and "left" in blocked[0] and "right" in blocked[0] and blocked[0].count("stopped by") == 2
     assert "nothing found" not in blocked[0], blocked[0]
+
+
+class TiltLog(MappedRobot):
+    def move(self, joint, target, speed):
+        super().move(joint, target, speed)
+        if joint == "head_tilt":
+            self.tilt_cmds = getattr(self, "tilt_cmds", []) + [float(target)]
+
+    def look_at(self, point_base, speed=1.0):
+        super().look_at(point_base, speed)
+        p = np.asarray(point_base, float)
+        self.tilt_cmds = getattr(self, "tilt_cmds", []) + [math.atan2(p[2] - 1.25, math.hypot(p[0], p[1]))]
+
+
+@pytest.mark.parametrize("deg", [0, -90, 90, 180])
+def test_the_search_never_looks_down(deg):
+    # robot 3061: looking down only found the robot and the floor next to it (false sightings).
+    # A boxed-in run too (it used to look down at whatever blocked the turn)
+    for stays in ((), [(-0.3, 0.45), (-0.3, -0.5), (0.35, 0.0)]):
+        r = TiltLog(_at(deg, dist=0.9), stays=stays)
+        r.j["head_tilt"] = -1.2                       # left looking down by an earlier run
+        _search_time(r, "look")
+        assert min(r.tilt_cmds) >= -0.6 - 1e-6, (deg, min(r.tilt_cmds))
+
+
+def test_specks_at_the_robots_own_corner_dont_block_the_turn():
+    # robot 3061: cells at the base's back-right corner (-0.30, -0.21) -- the robot itself, just
+    # outside the self-erase disk -- refused every turn both ways
+    r = MappedRobot(_at(90), stays=[(-0.30, -0.21)])
+    r.obstacle_map = lambda: _person_map((-0.30, -0.21), r=0.03)
+    found, t, res = _search_time(r, "look")
+    names = [n for n, _ in res.log]
+    assert found and "NO_TURN" not in names, res.log
+
+
+def test_the_localizer_erases_the_whole_base_corners_included():
+    from water_bottle_robot.perception.occupancy import FOOTPRINT
+    g = _person_map((-0.30, -0.26), (0.0, -0.28), (0.8, 0.0), r=0.02)
+    g.clear_box(0.0, 0.0, 0.0, FOOTPRINT, 0.06)
+    occ = g.occupied()
+    cell = lambda x, y: occ[g.cell(x, y)]
+    assert not cell(-0.30, -0.26) and not cell(0.0, -0.28)       # the corner and the side: gone
+    assert cell(0.8, 0.0)                                        # a real obstacle 0.8 m ahead: kept

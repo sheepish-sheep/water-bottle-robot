@@ -56,6 +56,7 @@ import numpy as np
 from water_bottle_robot.perception.bottle_geometry import Intrinsics
 from water_bottle_robot.perception.localizer import BottleTracker, TrackerConfig, camera_to_fixed
 from water_bottle_robot.perception.measure import CameraPipeline
+from water_bottle_robot.perception.occupancy import FOOTPRINT
 
 DEFAULTS = {
     "head": dict(image_topic="/camera/color/image_raw", info_topic="/camera/color/camera_info",
@@ -276,7 +277,6 @@ def main(argv=None):
             """Is the point (fixed frame) inside the robot's own base footprint (any height: the
             base, mast and lift carriage)? The bottle can't be there; the gripper (holding it)
             is outside. On robot 3061 the color detector found green-ish bits of the robot."""
-            from water_bottle_robot.perception.occupancy import FOOTPRINT
             if self.fixed_frame == "base_link":
                 x, y = z[0], z[1]
             else:
@@ -298,7 +298,8 @@ def main(argv=None):
                 e = self.tracker.estimate(time.time())
             ignore = [tuple(e.position[:2])] if e is not None else []
             try:
-                b = self.tf_buffer.lookup_transform(self.fixed_frame, "base_link", rclpy.time.Time()).transform.translation
+                bt = self.tf_buffer.lookup_transform(self.fixed_frame, "base_link", rclpy.time.Time()).transform
+                b, q = bt.translation, bt.rotation
                 g = self.tf_buffer.lookup_transform(self.fixed_frame, "link_grasp_center", rclpy.time.Time()).transform.translation
                 lf = self.tf_buffer.lookup_transform(self.fixed_frame, "link_lift", rclpy.time.Time()).transform.translation
                 a0 = self.tf_buffer.lookup_transform(self.fixed_frame, "link_arm_l0", rclpy.time.Time()).transform.translation
@@ -314,6 +315,10 @@ def main(argv=None):
             with self.lock:
                 self.map.add_depth(depth[::s, ::s], Ks, R, t, ignore=ignore, stride=2)
                 self.map.clear_disk(b.x, b.y, 0.36)
+                # ...and the whole base, corners included (0.375 m out: the disk left the back
+                # corners mapped on robot 3061, and every search turn was refused)
+                yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+                self.map.clear_box(b.x, b.y, yaw, FOOTPRINT, 0.06)
                 # the arm and the gripper: with the wrist straight out (travel pose) the curved
                 # fingers reach ~0.18 m to either side of the arm's line (seen on the robot: they
                 # were mapped as an obstacle next to it and blocked every turn)
