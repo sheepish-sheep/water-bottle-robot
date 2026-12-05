@@ -510,11 +510,24 @@ def _confirm(ctx):
     return p0
 
 
+def on_robot(p):
+    """Is a base-frame point inside the robot's own footprint (+5 cm, any height)? The bottle
+    can't be there (holding it, it's in the gripper, outside)."""
+    from water_bottle_robot.perception.occupancy import FOOTPRINT
+    x0, x1, y0, y1 = FOOTPRINT
+    return x0 - 0.05 <= p[0] <= x1 + 0.05 and y0 - 0.05 <= p[1] <= y1 + 0.05
+
+
 def _sighting(ctx, rejected):
-    """True if the localizer reports something that isn't at a rejected spot (those it forgets)."""
+    """True if the localizer reports something that isn't at a rejected spot (those it forgets)
+    and isn't on the robot itself."""
     r, c = ctx.robot, ctx.cfg
     v = r.bottle()
     if v is None:
+        return False
+    if on_robot(v.position):
+        ctx.note("REJECT", f"a sighting at {np.round(v.position, 2).tolist()} (base frame) is on the robot itself")
+        r.forget_bottle()
         return False
     if any(np.linalg.norm(_odom3(r, v) - q) < 2 * c.confirm_dist for q in rejected):
         r.forget_bottle()
@@ -1125,6 +1138,9 @@ def pickup(robot, cfg: PickupConfig = PickupConfig(), res: Result = None):
     ctx = Ctx(robot, cfg, res)
     lim = cfg.lim
     ctx.phase("START")
+    # a bottle the localizer remembers from an earlier run doesn't count: it must be seen now
+    # (on the robot a stale false sighting made a full run skip the search altogether)
+    robot.forget_bottle()
     yield from stow_for_driving(ctx)          # travel pose first: not searching with the gripper at the floor
     if ctx.grip_empty_effort is None and robot.joint("arm") < 0.05:
         yield from close_empty(ctx)           # already stowed: still measure the empty close once

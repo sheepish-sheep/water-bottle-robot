@@ -555,3 +555,28 @@ def test_without_navigation_the_old_route_still_runs():
     res = run(r)
     names = [n for n, _ in res.log]
     assert "NAVIGATE" not in names and "NO_PATH" in names
+
+
+def test_a_bottle_remembered_from_an_earlier_run_doesnt_skip_the_search():
+    # robot 3061: the localizer still held a false sighting from the previous run, so the full run
+    # went straight to placing the base. Now the run forgets it and must see the bottle itself.
+    r = FakeRobot((1.0, 0.2, 0.88))
+    r.seen_t["head"], r.hits = 0.0, 10                 # "seen" before this run started
+    forgot = []
+    orig = r.forget_bottle
+    r.forget_bottle = lambda: (forgot.append(r.t), orig())
+    res = run(r)
+    assert res.ok and forgot and forgot[0] == 0.0
+
+
+def test_a_sighting_on_the_robot_itself_is_never_the_bottle():
+    r = FakeRobot((-0.08, 0.0, 0.90))                  # where the real robot "found" it: its own mast
+    res = Result()
+    gen = pickup(r, PickupConfig(), res)
+    for i, _ in enumerate(gen):
+        r._step()
+        if i > 3000:
+            break
+    assert not res.ok
+    assert any(n == "REJECT" and "on the robot itself" in s for n, s in res.log)
+    assert not any(n in ("PLACE_BASE", "PATH") for n, _ in res.log)
