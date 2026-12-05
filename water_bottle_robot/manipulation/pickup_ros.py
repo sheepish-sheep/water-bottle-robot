@@ -30,7 +30,7 @@ import numpy as np
 from water_bottle_robot.manipulation.handoff_controller import Result
 from water_bottle_robot.manipulation.handoff_real import Abort, new_log
 from water_bottle_robot.manipulation.handoff_ros import RosRobot, make_node, preflight, shutdown_ros
-from water_bottle_robot.manipulation.pickup_task import PickupConfig, pickup
+from water_bottle_robot.manipulation.pickup_task import PickupConfig, pickup, release_open, release_stow
 from water_bottle_robot.manipulation.robot_api import BottleView, PickupRobot
 
 
@@ -462,6 +462,43 @@ def enable_self_collision(node, on=True, wait=3.0):
     return ok
 
 
+def run_task(robot, gen, res, start=None):
+    """Step a task generator at the robot's rate, printing its log and checking safety each step."""
+    start, shown = start or time.time(), 0
+    for _ in gen:
+        robot.check_safety()
+        while shown < len(res.log):
+            name, note = res.log[shown]
+            print(f"[{time.time() - start:6.1f}s] {name} {note}", flush=True)
+            shown += 1
+        robot.phase = res.phase
+        robot.sample(time.time() - start)
+        time.sleep(robot.dt)
+    for name, note in res.log[shown:]:
+        print(f"[{time.time() - start:6.1f}s] {name} {note}")
+    return res
+
+
+def release(robot, cfg, yes=False):
+    """--release: open the gripper where it is; then, once the bottle is taken, stow the arm."""
+    if not yes:
+        print("\nThe gripper will OPEN where it is. Hold the bottle so it doesn't drop.")
+        if input("Type 'go' to open: ").strip().lower() != "go":
+            print("cancelled; nothing moved.")
+            return 0
+    res = Result()
+    run_task(robot, release_open(robot, cfg, res), res)
+    if not yes:
+        print("\nTake the bottle. Next the arm STOWS: wrist straight, arm in, lift up, gripper closes.")
+        if input("Type 'go' to stow (anything else leaves the arm where it is): ").strip().lower() != "go":
+            print("gripper open, arm left where it is.")
+            return 0
+    res = Result()
+    run_task(robot, release_stow(robot, cfg, res), res)
+    print("\nRESULT:", "OK (released and stowed)" if res.ok else f"FAILED in {res.phase}: {res.reason}")
+    return 0 if res.ok else 3
+
+
 def main(argv=None):
     from rclpy.utilities import remove_ros_args
     argv = remove_ros_args(sys.argv if argv is None else ["pickup_ros"] + list(argv))[1:]
@@ -486,8 +523,13 @@ def main(argv=None):
     ap.add_argument("--no-nav", action="store_true", help="never use Nav2 for the navigation stage")
     ap.add_argument("--stop-after", choices=["search", "place", "reach"],
                     help="first tests: stop after finding the bottle / placing the base / reaching (no grasp)")
+    ap.add_argument("--release", action="store_true",
+                    help="let go of the bottle: open the gripper (hold the bottle), then, once you've taken it, "
+                         "stow the arm (travel pose). No search, no base motion")
     ap.add_argument("--yes", action="store_true")
     args = ap.parse_args(argv)
+    if args.release:
+        args.no_nav = True
 
     import dataclasses
     cfg = PickupConfig(scenario=args.scenario, hand_top_above_bottom=args.hand_top, stop_after=args.stop_after)
@@ -514,7 +556,8 @@ def main(argv=None):
     log_path, log_file, log = new_log(["t", "phase", "lift", "arm", "wrist_yaw", "finger_rad", "arm_effort_pct",
                                          "gripper_effort"])
     robot = RosPickupRobot(node, args.close_pct, args.holding_pct, log)
-    robot.enable_localizer()
+    if not args.release:
+        robot.enable_localizer()
     if not args.no_drive and not args.no_nav:
         up = robot.enable_navigation(args.nav_action)
         print(f"navigation stage: Nav2 at {args.nav_action}" if up else
@@ -524,11 +567,22 @@ def main(argv=None):
     node.create_subscription(Bool, "/is_homed", lambda m: homed.append(bool(m.data)), 1)
     try:
         t0 = time.time()
-        while (not node.joint_state.name or not robot.localizer_alive()) and time.time() - t0 < 10.0:
+        while (not node.joint_state.name or not (args.release or robot.localizer_alive())) \
+                and time.time() - t0 < 10.0:
             time.sleep(0.1)
         if not node.joint_state.name:
             print("no /stretch/joint_states from the driver after 10 s")
             return 1
+        if args.release:
+            problem = preflight(homed, False, 1)
+            if problem or robot.runstopped:
+                print(problem or "run-stop is pressed: release it and try again")
+                return 1
+            node.switch_to_position_mode()
+            set_driver_goal_timeout(node, DRIVER_GOAL_TIMEOUT)
+            if not args.no_self_collision:
+                enable_self_collision(node)
+            return release(robot, cfg, args.yes)
         if not robot.localizer_alive():
             print("no /bottle/state: start bottle_localizer first")
             return 1
@@ -558,19 +612,7 @@ def main(argv=None):
                 print("cancelled; nothing moved.")
                 return 0
         res = Result()
-        gen = pickup(robot, cfg, res)
-        start, shown = time.time(), 0
-        for _ in gen:
-            robot.check_safety()
-            while shown < len(res.log):
-                name, note = res.log[shown]
-                print(f"[{time.time() - start:6.1f}s] {name} {note}", flush=True)
-                shown += 1
-            robot.phase = res.phase
-            robot.sample(time.time() - start)
-            time.sleep(robot.dt)
-        for name, note in res.log[shown:]:
-            print(f"[{time.time() - start:6.1f}s] {name} {note}")
+        run_task(robot, pickup(robot, cfg, res), res)
         print("\nRESULT:", "OK" if res.ok else f"FAILED in {res.phase}: {res.reason}")
         return 0 if res.ok else 3
     except Abort as e:

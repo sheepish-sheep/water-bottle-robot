@@ -7,6 +7,8 @@
 #   scripts/robot_pickup.sh place     # MOVES: + drives the base next to the bottle, then stops
 #   scripts/robot_pickup.sh reach     # MOVES: + reaches with the gripper open, pulls back, no grasp
 #   scripts/robot_pickup.sh full      # MOVES: the whole pickup
+#   scripts/robot_pickup.sh release   # MOVES: opens the gripper (hold the bottle), then stows the arm
+#                                     # (also: --release; the localizer needn't be running)
 # Env: BOTTLE (default: the bottle_file the running bottle_localizer was started with; if you
 # set it and it differs, the script refuses), SPEED=1.0 (fraction of the default speeds; the final approach to the bottle is always slow). Extra arguments go to pickup_ros. Every moving stage asks you to type 'go'.
 # Logs: ~/ament_ws/artifacts/pickup_real/ (run_*.csv from pickup_ros, stage_*.log from here).
@@ -70,5 +72,7 @@ case "$STAGE" in
     ros2 run water_bottle_robot pickup_ros --bottle "$BOTTLE" --speed "$SPEED" --stop-after "$STAGE" "$@" 2>&1 | tee "$LOG" ;;
   full)
     ros2 run water_bottle_robot pickup_ros --bottle "$BOTTLE" --speed "$SPEED" "$@" 2>&1 | tee "$LOG" ;;
-  *) sed -n 2,13p "$0"; exit 2 ;;
+  release|--release)
+    ros2 run water_bottle_robot pickup_ros --bottle "$BOTTLE" --speed "$SPEED" --release "$@" 2>&1 | tee "$LOG" ;;
+  *) sed -n 2,15p "$0"; exit 2 ;;
 esac

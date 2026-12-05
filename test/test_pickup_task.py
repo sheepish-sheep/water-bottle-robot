@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from water_bottle_robot.manipulation.handoff_controller import Kinematics, Limits, Result
-from water_bottle_robot.manipulation.pickup_task import Ctx, PickupConfig, pickup, search
+from water_bottle_robot.manipulation.pickup_task import Ctx, PickupConfig, pickup, release_open, release_stow, search
 from water_bottle_robot.manipulation.robot_api import BottleView, PickupRobot
 
 KIN, LIM = Kinematics(), Limits()
@@ -580,3 +580,32 @@ def test_a_sighting_on_the_robot_itself_is_never_the_bottle():
     assert not res.ok
     assert any(n == "REJECT" and "on the robot itself" in s for n, s in res.log)
     assert not any(n in ("PLACE_BASE", "PATH") for n, _ in res.log)
+
+
+def _drive(robot, gen, res):
+    for i, _ in enumerate(gen):
+        robot._step()
+        assert i < 5000, res.log[-10:]
+    return res
+
+
+def test_release_opens_in_place_then_stows():
+    r = FakeRobot((1.0, 0.2, 0.88))
+    res = run(r)
+    assert res.ok and r.holding
+    cfg = PickupConfig(bottle_height=0.27)
+    joints = {j: r.joint(j) for j in ("lift", "arm", "wrist_yaw")}
+    base = r.base_pose()
+    res = Result()
+    _drive(r, release_open(r, cfg, res), res)
+    assert res.ok and r.grip == "open"
+    assert not r.gripper_holding()
+    # opening moves nothing else: the person holds the bottle where it is
+    assert all(abs(r.joint(j) - v) < 1e-6 for j, v in joints.items())
+    assert np.allclose(r.base_pose(), base)
+    res = Result()
+    _drive(r, release_stow(r, cfg, res), res)
+    assert res.ok
+    assert r.joint("arm") < 0.02 and abs(r.joint("wrist_yaw")) < 0.05
+    assert r.grip == "closed"
+    assert np.allclose(r.base_pose(), base)

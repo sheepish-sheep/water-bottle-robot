@@ -749,6 +749,32 @@ def stow_for_driving(ctx: Ctx):
         yield from close_empty(ctx)
 
 
+def release_open(robot, cfg: PickupConfig = PickupConfig(), res: Result = None):
+    """Let go of the bottle: open the gripper where it is. Nothing else moves (hold the bottle)."""
+    res = res if res is not None else Result()
+    ctx = Ctx(robot, cfg, res)
+    ctx.track = False
+    ctx.phase("RELEASE", "opening the gripper")
+    robot.set_gripper("open")
+    yield from ctx.wait(robot.wait_gripper())
+    res.ok, res.reason = True, "gripper open"
+    return res
+
+
+def release_stow(robot, cfg: PickupConfig = PickupConfig(), res: Result = None):
+    """After release_open, once the bottle is taken: the travel pose (wrist straight, arm in, lift
+    high, gripper closed with the arm in), as at the start of a pickup."""
+    res = res if res is not None else Result()
+    ctx = Ctx(robot, cfg, res)
+    ctx.track = False
+    ctx.phase("STOW")
+    yield from stow_for_driving(ctx)
+    if robot.joint("arm") < 0.05 and getattr(robot, "grip_cmd", None) != "closed":
+        yield from close_empty(ctx)           # already in the travel pose: still close the open gripper
+    res.ok, res.reason = True, "stowed"
+    return res
+
+
 def close_empty(ctx: Ctx):
     """Close the gripper on nothing and remember its effort: the grasp check's reference."""
     r = ctx.robot
