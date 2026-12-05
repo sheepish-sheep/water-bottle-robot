@@ -245,3 +245,176 @@ def test_velocity_drive_uses_navigation_mode_and_always_switches_back(ros, monke
     rr.halt()
     assert calls[-1] == "position" and sent[-1][1:] == (0.0, 0.0) and node.stopped == 1
     real.destroy_node()
+
+
+class StubNav:
+    """Stands in for Nav2Client: finishes with `result` after `ticks` status polls."""
+    def __init__(self, result="succeeded", ticks=3):
+        self.result, self.ticks, self.started, self.cancels = result, ticks, [], 0
+        self.client = types.SimpleNamespace(server_is_ready=lambda: True)
+
+    def start(self, x, y, yaw):
+        self.started.append((x, y, yaw))
+        self.n = 0
+
+    def status(self):
+        self.n += 1
+        return self.result if self.n > self.ticks else "active"
+
+    def reason(self):
+        return "" if self.result == "succeeded" else f"Nav2 {self.result} the goal"
+
+    def cancel(self):
+        self.cancels += 1
+
+
+def test_navigate_to_uses_navigation_mode_and_always_cancels_and_switches_back(ros, monkeypatch):
+    pytest.importorskip("hello_helpers.gripper_conversion")
+    import sys
+    sys.path.insert(0, __file__.rsplit("/", 1)[0])
+    from test_handoff_ros import FakeNode
+    from water_bottle_robot.manipulation import pickup_ros
+
+    node = FakeNode()
+    real = rclpy.create_node("nav_test")
+    node.get_clock = real.get_clock
+    calls = []
+
+    def service(mode):
+        def call_async(req):
+            calls.append(mode)
+            return types.SimpleNamespace(done=lambda: True, result=lambda: types.SimpleNamespace(success=True))
+        return types.SimpleNamespace(call_async=call_async)
+    node.switch_to_navigation_mode_service = service("navigation")
+    node.switch_to_position_mode_service = service("position")
+    twists = []
+    node.create_publisher = lambda typ, topic, depth: types.SimpleNamespace(
+        publish=lambda m: twists.append((topic, m.linear.x, m.angular.z)))
+
+    def odom(x=0.0, y=0.0, yaw=0.0):
+        t = tf_msg("odom", "base_link", (x, y, 0.0), (0, 0, math.sin(yaw / 2), math.cos(yaw / 2)))
+        now = real.get_clock().now().nanoseconds * 1e-9
+        t.header.stamp.sec, t.header.stamp.nanosec = int(now), int((now % 1) * 1e9)
+        node.tf2_buffer = tf2_ros.Buffer()
+        node.tf2_buffer.set_transform(t, "test")
+
+    def drain(gen):
+        try:
+            while True:
+                next(gen)
+                odom(1.0, 0.5)
+        except StopIteration as e:
+            return e.value
+
+    rr = pickup_ros.RosPickupRobot(node)
+    assert not rr.navigates                                # no Nav2 client yet
+    rr.nav = StubNav()
+    assert rr.navigates
+    odom()
+    ok, why = drain(rr.navigate_to(1.0, 0.5, 0.0))
+    assert ok, why
+    assert rr.nav.started == [(1.0, 0.5, 0.0)] and calls == ["navigation", "position"] and rr.nav.cancels == 1
+
+    rr.nav = StubNav("aborted")
+    ok, why = drain(rr.navigate_to(1.0, 0.5, 0.0))
+    assert not ok and "aborted" in why and calls[-1] == "position"
+
+    # closed early (the task loop was stopped: Abort / Ctrl-C): goal cancelled, back to position mode
+    rr.nav = StubNav(ticks=100)
+    g = rr.navigate_to(1.0, 0.5, 0.0)
+    next(g)
+    assert calls[-1] == "navigation"
+    g.close()
+    assert rr.nav.cancels == 1 and calls[-1] == "position"
+
+    # arrived per Nav2 but far from the goal: not ok
+    rr.nav = StubNav()
+    odom()
+    ok, why = drain(rr.navigate_to(3.0, 0.5, 0.0))
+    assert not ok and "off" in why
+
+    # Nav2 arrives at some heading (local_nav doesn't enforce it): navigate_to turns in place by velocity
+    rr.nav = StubNav()
+    odom(1.0, 0.5)
+    g, yaw = rr.navigate_to(1.0, 0.5, 1.0), [0.0]
+    try:
+        while True:
+            next(g)
+            if twists and twists[-1][2] > 0:
+                yaw[0] = min(1.0, yaw[0] + 0.05)      # the base turns while told to
+            odom(1.0, 0.5, yaw[0])
+    except StopIteration as e:
+        ok, why = e.value
+    assert ok, why
+    assert any(t[0] == "/stretch/cmd_vel" and t[1] == 0.0 and t[2] > 0 for t in twists)
+    assert calls[-1] == "position" and twists[-1][1:] == (0.0, 0.0)
+
+    rr.halt()
+    assert rr.nav.cancels >= 2
+    real.destroy_node()
+
+
+def test_nav2_client_sends_cancels_and_times_out(ros):
+    """Nav2Client against a real NavigateToPose action server (in-process)."""
+    import threading
+    from nav2_msgs.action import NavigateToPose
+    from rclpy.action import ActionServer, CancelResponse, GoalResponse
+    from rclpy.callback_groups import ReentrantCallbackGroup
+    from rclpy.executors import MultiThreadedExecutor
+    from water_bottle_robot.navigation.nav2_client import Nav2Client
+
+    srv_node, cli_node = rclpy.create_node("fake_nav2"), rclpy.create_node("nav_client")
+    seen = {"goals": [], "canceled": 0}
+    mode = {"finish": True}
+
+    def execute(handle):
+        seen["goals"].append(handle.request.pose)
+        t0 = time.time()
+        while time.time() - t0 < (0.3 if mode["finish"] else 30.0):
+            if handle.is_cancel_requested:
+                seen["canceled"] += 1
+                handle.canceled()
+                return NavigateToPose.Result()
+            time.sleep(0.02)
+        handle.succeed()
+        return NavigateToPose.Result()
+
+    ActionServer(srv_node, NavigateToPose, "/local_nav/navigate_to_pose", execute_callback=execute,
+                 goal_callback=lambda g: GoalResponse.ACCEPT, cancel_callback=lambda g: CancelResponse.ACCEPT,
+                 callback_group=ReentrantCallbackGroup())
+    ex = MultiThreadedExecutor()
+    ex.add_node(srv_node)
+    ex.add_node(cli_node)
+    th = threading.Thread(target=ex.spin, daemon=True)
+    th.start()
+    try:
+        nav = Nav2Client(cli_node)
+        assert nav.wait_ready(5.0)
+        ok, why = nav.go(1.0, 2.0, math.pi / 2, timeout=10.0)
+        assert ok, why
+        p = seen["goals"][-1]
+        assert p.header.frame_id == "odom" and (p.pose.position.x, p.pose.position.y) == (1.0, 2.0)
+        assert p.pose.orientation.z == pytest.approx(math.sqrt(0.5))
+
+        mode["finish"] = False
+        ok, why = nav.go(1.0, 2.0, 0.0, timeout=0.5)        # never arrives: cancelled on the timeout
+        assert not ok and "didn't arrive" in why
+        t0 = time.time()
+        while seen["canceled"] < 1 and time.time() - t0 < 5.0:
+            time.sleep(0.05)
+        assert seen["canceled"] == 1
+
+        nav.start(0.0, 0.0, 0.0)                              # cancel right after sending
+        nav.cancel()
+        t0 = time.time()
+        while seen["canceled"] < 2 and time.time() - t0 < 5.0:
+            time.sleep(0.05)
+        assert seen["canceled"] == 2 and nav.status() == "canceled"
+
+        bad = Nav2Client(cli_node, "/nobody/navigate_to_pose")
+        bad.start(0.0, 0.0, 0.0)
+        assert bad.status() == "failed" and "no Nav2" in bad.reason()
+    finally:
+        ex.shutdown()
+        srv_node.destroy_node()
+        cli_node.destroy_node()

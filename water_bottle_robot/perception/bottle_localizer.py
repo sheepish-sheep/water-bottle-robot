@@ -17,6 +17,8 @@ Publishes
                            cameras see it, detector fps/ms per camera. What pickup_ros reads.
   /bottle/estimate         geometry_msgs/PoseWithCovarianceStamped (for RViz)
   /bottle/debug/head       sensor_msgs/Image, annotated (and /bottle/debug/gripper), if debug_images
+  /bottle/obstacles_high   the same, only obstacles reaching above occupancy.HIGH_Z (0.8 m: what the stowed
+                           gripper, out to the side above table height, could hit)
   /bottle/obstacles        nav_msgs/OccupancyGrid: what the head depth sees around (tables, people), minus
                            the robot itself and the bottle. pickup_ros plans the base route on it.
 Service
@@ -188,6 +190,9 @@ def main(argv=None):
                 if n.height_range[0] <= z[2] <= n.height_range[1]:
                     with n.lock:
                         n.tracker.update(z, C, time.time(), self.name)
+                        # this camera's own latest measurement (not fused): the grasp check compares the
+                        # head's before/after-lift views, which share any bias (e.g. fingers over the band)
+                        self.last_meas = (time.time(), [float(v) for v in z])
                 else:                   # under the floor / over a person's head: a false detection
                     n.get_logger().info(f"{self.name}: ignored a detection {z[2]:+.2f} m above the floor",
                                         throttle_duration_sec=2.0)
@@ -238,6 +243,7 @@ def main(argv=None):
             from water_bottle_robot.perception.occupancy import LocalMap
             self.map = LocalMap(size=p("map.size", 8.0).value) if p("map.enabled", True).value else None
             self.pub_map = self.create_publisher(OccupancyGrid, "/bottle/obstacles", 1)
+            self.pub_map_high = self.create_publisher(OccupancyGrid, "/bottle/obstacles_high", 1)
             self.create_timer(1.0, self.publish_map)
             self.pub_state = self.create_publisher(String, "/bottle/state", 10)
             self.pub_est = self.create_publisher(PoseWithCovarianceStamped, "/bottle/estimate", 10)
@@ -268,8 +274,11 @@ def main(argv=None):
             from water_bottle_robot.perception.occupancy import map_to_msg
             if self.map is None or not self._checked_frame:
                 return
+            stamp = self.get_clock().now().to_msg()
             with self.lock:
-                msg = map_to_msg(self.map, self.fixed_frame, self.get_clock().now().to_msg())
+                msg = map_to_msg(self.map, self.fixed_frame, stamp)
+                high = map_to_msg(self.map, self.fixed_frame, stamp, high=True)
+            self.pub_map_high.publish(high)      # first: pickup_ros pairs it with the next /bottle/obstacles
             self.pub_map.publish(msg)
 
         def on_clear_map(self, req, resp):
@@ -302,6 +311,10 @@ def main(argv=None):
                 e = self.tracker.estimate(time.time())
             cams = {w.name: {"fps": round(w.fps, 1), "detect_ms": round(w.ms, 1),
                              "method": (w.pipeline.last_box is not None)} for w in self.workers}
+            for w in self.workers:
+                lm = getattr(w, "last_meas", None)
+                if lm is not None:
+                    cams[w.name]["meas"] = {"t": round(lm[0], 3), "position": lm[1]}
             state = {"frame": self.fixed_frame, "seen": e is not None, "cameras": cams}
             if e is not None:
                 state.update(position=e.position.tolist(), cov=e.cov.tolist(), age=round(e.age, 3),

@@ -74,6 +74,16 @@ class PickupRobot(RobotInterface):
         any time, more than once."""
         return None
 
+    navigates = False         # has navigate_to (a planner that drives AROUND obstacles, e.g. Nav2)
+
+    def navigate_to(self, x, y, yaw, xy_tol=0.15, yaw_tol=0.30, timeout=120.0):
+        """Optional, a GENERATOR (one yield = one tick, like the wait_* ones): drive the base to the
+        odom pose (x, y, yaw) with a navigation stack that plans around obstacles (Nav2 from
+        launch/local_nav.launch.py on the ROS robot). For getting NEAR a goal (navigation/approach.py);
+        a precise controller does the rest. Returns (ok, reason). Always stops the base (cancels
+        the goal) on the way out, also when the generator is closed early."""
+        raise NotImplementedError
+
     def look_at(self, point_base, speed=1.0):
         """Point the head camera at a point in the base frame."""
         raise NotImplementedError
@@ -98,5 +108,19 @@ class PickupRobot(RobotInterface):
     def lift_effort(self):
         """Lift motor effort (for feeling contact when placing). Units are the robot's own."""
         return 0.0
+
+    def now(self):
+        """The robot's clock (s): the same clock as camera_points' times."""
+        raise NotImplementedError
+
+    def camera_points(self, camera, since):
+        """This camera's OWN bottle measurements (not fused with the others) taken after time
+        `since` (now()), as base-frame positions. [] if the robot can't tell."""
+        return []
+
+    def gripper_effort(self):
+        """Gripper motor effort (the robot's own units), or None if unknown. Only compared with
+        the same robot's empty-close effort, measured in the same run."""
+        return None
 
     senses_holding = True   # gripper_holding() is meaningful (False on our real robot: bendy fingers)

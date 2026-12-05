@@ -1,0 +1,155 @@
+"""
+Search strategies on a fake robot with realistic timing: the head and the base move at their
+real speeds, the head camera is ~0.73 rad wide, and it can't detect while the camera turns
+faster than 0.2 rad/s in the world (motion blur at 15 Hz: what the research and the robot showed).
+"""
+import math
+
+import numpy as np
+import pytest
+
+from test_pickup_task import FakeRobot, _search_time
+
+HEAD_MAX = 2.5        # rad/s, the head's fastest move here
+BLUR = 0.2            # rad/s of camera turn above which nothing is detected
+
+
+class RealisticRobot(FakeRobot):
+    def __init__(self, bottle_world, **kw):
+        super().__init__(bottle_world, head_fov=0.36, **kw)
+        self.turn_left = 0.0                 # rad of a position-mode base turn still to go
+        self.turn_rate = 0.0
+        self.max_cam_rate_at_detection = 0.0
+        self.pans = []
+
+    def turn_base(self, angle, speed):
+        self.base_moves.append(("turn", angle))
+        self.turn_left, self.turn_rate = float(angle), min(abs(speed), 1.0)
+
+    def look_at(self, point_base, speed=1.0):
+        pan = math.atan2(point_base[1], point_base[0])
+        for cand in (pan, pan - 2 * math.pi, pan + 2 * math.pi):     # like the real one: in range, else clamped
+            if -4.04 <= cand <= 1.73:
+                pan = cand
+                break
+        else:
+            pan = min(max(pan, -4.04), 1.73)
+        self.targets["head_pan"] = pan
+        self.pan_speed = min(speed, HEAD_MAX)
+
+    def move(self, joint, target, speed):
+        super().move(joint, target, speed)
+        if joint == "head_pan":
+            self.pan_speed = min(float(speed), HEAD_MAX)
+
+    def wait_motion(self, timeout=15.0):
+        t = 0.0
+        while t < timeout:
+            moving = abs(self.turn_left) > 1e-6 or abs(self.targets.get("head_pan", self.j["head_pan"])
+                                                         - self.j["head_pan"]) > 1e-3
+            if not moving:
+                return True
+            self._step()
+            yield
+            t += self.dt
+        return True
+
+    def _step(self):
+        if abs(self.turn_left) > 1e-6:
+            d = math.copysign(min(abs(self.turn_left), self.turn_rate * self.dt), self.turn_left)
+            self.pose[2] += d
+            self.turn_left -= d
+        self._blurred = False
+        FakeRobot._step(self)               # moves the joints, integrates velocity, then _update_seen
+        self.pans.append(self.j["head_pan"])
+
+    def _update_seen(self):
+        rate = abs((self.j["head_pan"] - getattr(self, "_pan_prev", self.j["head_pan"]))
+                   + (self.pose[2] - getattr(self, "_yaw_prev", self.pose[2]))) / self.dt
+        self._pan_prev, self._yaw_prev = self.j["head_pan"], self.pose[2]
+        if rate > BLUR:
+            return                          # blurred frame: no detection
+        before = self.seen_t.get("head")
+        super()._update_seen()
+        if self.seen_t.get("head") != before:
+            self.max_cam_rate_at_detection = max(self.max_cam_rate_at_detection, rate)
+
+
+AROUND = [0, 50, 100, 140, 180, -140, -100, -50]        # deg, bottle direction from the robot's front
+
+
+def _at(deg, dist=1.2):
+    a = math.radians(deg)
+    return (dist * math.cos(a), dist * math.sin(a), 0.88)
+
+
+@pytest.mark.parametrize("deg", AROUND)
+def test_look_finds_the_bottle_all_around(deg):
+    r = RealisticRobot(_at(deg))
+    found, t, res = _search_time(r, "look")
+    assert found, res.log[-4:]
+    assert t < 15.0, (deg, t)
+    pans = np.array(r.pans)
+    assert pans.min() >= -4.04 and pans.max() <= 1.73          # never past the head's cable limits
+    assert r.max_cam_rate_at_detection <= BLUR
+
+
+def test_look_is_much_faster_than_yesterdays_sweep():
+    look = [_search_time(RealisticRobot(_at(d)), "look")[1] for d in AROUND]
+    sweep = [_search_time(RealisticRobot(_at(d)), "sweep")[1] for d in AROUND]
+    print("look", np.round(look, 1), "sweep", np.round(sweep, 1))
+    assert np.mean(look) < 0.6 * np.mean(sweep), (np.mean(look), np.mean(sweep))
+    assert max(look) < max(sweep)
+
+
+def test_the_body_turns_with_the_gaze_held_for_the_back():
+    # behind the robot: found while the base turns, the head holding still between jumps
+    r = RealisticRobot(_at(180))
+    found, t, res = _search_time(r, "look")
+    assert found and any(n == "SEARCH_TURN" and "gaze held" in s for n, s in res.log)
+    assert r.velocity_drives >= 1 and r.vel == (0.0, 0.0)       # turned by velocity, and stopped
+
+
+def test_without_velocity_control_it_turns_then_glances():
+    r = RealisticRobot(_at(180))
+    r.drives_velocity = False
+    found, t, res = _search_time(r, "look")
+    assert found and [m for m in r.base_moves if m[0] == "turn"]
+    assert any(n == "SEARCH_TURN" and "then a glance" in s for n, s in res.log)
+
+
+def test_look_gives_up_cleanly_and_stops_the_base():
+    r = RealisticRobot(_at(90), visible=False)
+    found, t, res = _search_time(r, "look")
+    assert not found and r.vel == (0.0, 0.0) and t < 40
+
+
+class FlakyRobot(RealisticRobot):
+    """A far bottle the detector catches on only some frames: one every ~0.6 s (the sim's 5 Hz
+    head detector with the collar detector at 1.6 m did this, and the sighting was rejected)."""
+    every = 0.6
+
+    def _update_seen(self):
+        if self.t - getattr(self, "_last_hit", -9.0) < self.every:
+            return
+        before = getattr(self, "hits", 0)
+        super()._update_seen()
+        if getattr(self, "hits", 0) != before:
+            self._last_hit = self.t
+
+
+def test_a_bottle_seen_on_few_frames_is_still_confirmed():
+    r = FlakyRobot(_at(50, dist=1.6))
+    found, t, res = _search_time(r, "look")
+    assert found and not any(n == "REJECT" for n, _ in res.log), res.log
+
+
+def test_the_head_agreeing_with_a_gripper_camera_sighting_confirms_it():
+    # the gripper camera (looking sideways with the wrist straight) just saw it; the head catches
+    # it only once a second: too few for the head alone, but two cameras at one spot is enough
+    r = FlakyRobot(_at(30, dist=1.8))
+    r.every = 1.0
+    r.seen_t["gripper"], r.hits = 0.0, 1
+    found, t, res = _search_time(r, "look")
+    assert found and not any(n == "REJECT" for n, _ in res.log), res.log
+    assert t < 3.0

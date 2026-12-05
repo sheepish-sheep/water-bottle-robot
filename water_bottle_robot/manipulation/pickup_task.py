@@ -12,7 +12,9 @@ Skills (each a generator; they compose):
   localize     keep the head on it until the estimate is good enough to plan with
   place_base   put the bottle on the arm's line at a comfortable reach: turn in place
                if that's enough, else one smooth curve to a clear grasp pose on the
-               obstacle map (base_path.py), else turn-drive-turn. The head keeps tracking it.
+               obstacle map (base_path.py); if no curve is clear (around a table), navigate
+               (Nav2) to a staging pose first (navigation/approach.py); else turn-drive-turn.
+               The head keeps tracking it.
   reach        raise + unfold, then extend the arm in steps, re-planning from the fused
                estimate every step (the gripper camera takes over close up): small base
                moves fix the side error, the arm target follows the distance. Last few
@@ -47,15 +49,30 @@ class PickupConfig:
     scenario: str = "table"            # table | handoff
     bottle_height: float = 0.27        # m, total (the grasp height is planned from it)
     kin: Kinematics = field(default_factory=Kinematics)
-    lim: Limits = field(default_factory=Limits)
+    # free-space moves near Hello Robot's own default speeds (the old 0.10 m/s lift at --speed 0.3 made
+    # a 0.35 m lift move take 12 s); the last few cm to the bottle stay slow (arm_approach_speed)
+    lim: Limits = field(default_factory=lambda: Limits(lift_speed=0.13, arm_speed=0.16, wrist_speed=1.2))
     # search
-    search_mode: str = "sweep"                   # sweep: pan continuously, stop on the first sighting
+    search_mode: str = "look"                    # look: glance (quick head jumps, still looks), then turn the
+                                                 # body for the back half (search_look). sweep: pan continuously.
                                                  # grid: the old stop-and-look scan
+    # look: speeds by stage. Jumps between views are fast (frames during them are blurred anyway);
+    # the camera holds still while it looks (motion blur at 15 Hz ruins detection above ~0.15 rad/s)
+    saccade_speed: float = 2.0                   # rad/s, head pan/tilt between views
+    look_dwell: float = 0.35                     # s holding still at each view (~5 frames at 15 Hz)
+    look_step: float = 0.6                       # rad between views (the head camera is ~0.73 rad wide)
+    look_window: tuple = (-1.75, 1.6)            # rad of head pan the glance covers without turning the body
+    look_tilts: tuple = (-0.45, -0.85)           # rad: table tops 0.3 m .. the horizon first; near/low only then
+    body_turn: str = "auto"                      # stabilized: the base turns steadily while the head holds its
+                                                 # gaze between jumps (needs drive_velocity); discrete: turn,
+                                                 # then glance; auto: stabilized if the robot can
+    body_turn_speed: float = 0.7                 # rad/s
     sweep_speed: float = 0.3                     # rad/s: at 15 Hz a frame every 0.02 rad; the view is
                                                  # ~0.7 rad wide, so a bottle stays in it ~2 s (~35 frames)
     confirm_time: float = 1.2                    # s: a sighting is held still this long to be confirmed...
     confirm_hits: int = 5                        # ...by this many more head measurements...
     confirm_dist: float = 0.10                   # m: ...that stay this close to where it was first seen
+    confirm_max: float = 3.6                     # s: the window stretches up to this while it keeps being seen
     search_first_look: float = 1.0               # s: look where the head points before sweeping
     sweep_tilts: tuple = (-0.45, -0.8)           # rad: -0.45 covers table tops 0.4 m .. the horizon from
                                                  # the 1.3 m camera (69 deg tall view); -0.8 for near/low
@@ -72,30 +89,43 @@ class PickupConfig:
                                                  # the head camera's distance can be a few cm off)
     place_arms: tuple = (0.30, 0.34, 0.37)       # m: arm extensions the base may be placed for, preferred
                                                  # first (longer stands back: bottle further onto a table)
-    turn_speed: float = 0.4                      # rad/s
+    turn_speed: float = 0.6                      # rad/s
     use_map: bool = True                         # plan the base route on the robot's obstacle map, if it has one
     smooth_place: bool = True                    # one curve to the grasp pose, followed on odom (base_path.py),
                                                  # on robots that drive by velocity; else turn-drive-turn
-    survey_dwell: float = 0.45                   # s per head pose when mapping around the bottle
-    drive_speed: float = 0.12                    # m/s
+    nav_stage: bool = True                       # no clear curve: navigate (Nav2) to a staging pose it can start
+                                                 # from first, on robots that can (navigation/approach.py)
+    survey_dwell: float = 0.35                   # s per head pose when mapping around the bottle
+    drive_speed: float = 0.16                    # m/s
     # reach (closed loop)
     side_tol: float = 0.01                       # m off the arm's line that we accept (before extending)
     final_side_tol: float = 0.015                # m: at the pre-grasp, only fix bigger errors than this
-    carry_lift: float = 0.40                     # m: lift while traveling: gripper ~0.5 m up, below most tables
-                                                 # but off the floor and in people's view
-    travel_wrist_yaw: float = 4.0                # rad: folded in. The MuJoCo model allows 4.42 but Hello Robot's
-                                                 # driver stops at ~4.10, so stay under it. Measured on the model:
-                                                 # ~3 cm past the base on the arm side (4.2: 2.5 cm, 3.14: ~6 cm)
-    travel_wrist_pitch: float = -0.5
-    swing_arm: float = 0.10                      # m: the arm is out at least this far whenever the wrist folds
-                                                 # or unfolds: at arm 0 the gripper's swing hits the lift's rail
+    # Travel pose: the wrist stays STRAIGHT (yaw 0, out along the arm) the whole time, arm in, lift high,
+    # so the lowest point of the gripper (or of a held bottle) clears table tops. The wrist never swings
+    # next to the mast (that swing hit the lift's rail on the robot), and nothing needs unfolding at
+    # the bottle: only the lift comes down to the grasp height. The gripper sticks out ~0.25 m on the
+    # arm side above HIGH_Z; the planner checks it against the map's high layer (occupancy.ARM_BOX).
+    travel_clear_z: float = 0.85                 # m: lowest point of the gripper / held bottle while traveling
+    swing_arm: float = 0.10                      # m: the ONE fold-out (a run that starts with the wrist folded,
+                                                 # e.g. Hello Robot's stow) happens with the arm out this far:
+                                                 # at arm 0 the gripper's swing hits the lift's rail
     side_fix_max: float = 0.06                   # m: bigger side errors -> re-place the base
     final_sigma: float = 0.015                   # m: needed before the blind final approach
     final_wait: float = 2.0                      # s to wait for the gripper camera at the pre-grasp
     lift_tol: float = 0.015                      # m: re-aim the lift during the reach if the height estimate moves more
     # grasp
     grasp_frac: float = 0.40                     # table: grasp at this fraction of the bottle's height
-    verify_lift: float = 0.03                    # m: lift this much to check the bottle comes along
+    verify_lift: float = 0.04                    # m: lift this much to check the bottle comes along
+    verify_look: float = 0.6                     # s of head measurements before and after that lift
+    verify_min_views: int = 3                    # ...at least this many each, or vision can't tell
+    verify_rise_frac: float = 0.5                # held: the head saw it rise >= this x verify_lift
+    verify_max_shift: float = 0.05               # m: ...and not jump sideways more than this
+    grip_effort_margin: float = 8.0              # gripper effort (robot units; % on Stretch) above the
+    # closing to -80% with nothing in it also stalls (the fingertips press together at ~0%), so a
+    # small effort difference doesn't prove a miss until real runs show the gap: effort can only
+    # confirm a grasp unless this is set (after checking gripper_effort in the run CSVs)
+    grip_effort_rejects: bool = False
+                                                 # empty close that means it's squeezing the bottle
     attempts: int = 3
     lift_clear: float = 0.06                     # m: table: lift this much before pulling in
     hand_clearance: float = 0.07                 # handoff: grasp this far above the hand
@@ -107,6 +137,8 @@ class Ctx:
     def __init__(self, robot, cfg, res):
         self.robot, self.cfg, self.res = robot, cfg, res
         self.track = True          # keep the head on the bottle while waiting
+        self.holding = False       # the bottle is in the gripper (travel pose goes higher, stays open)
+        self.grip_empty_effort = None   # gripper effort closed on nothing, this run (grasp check)
 
     def phase(self, name, note=""):
         self.res.phase = name
@@ -148,7 +180,195 @@ def search(ctx: Ctx):
     """Find the bottle with the head camera. Returns True if found."""
     if ctx.cfg.search_mode == "grid":
         return (yield from search_grid(ctx))
-    return (yield from search_sweep(ctx))
+    if ctx.cfg.search_mode == "sweep":
+        return (yield from search_sweep(ctx))
+    return (yield from search_look(ctx))
+
+
+# ---- search by looking around, the way a person does: glance, then turn around ----
+
+HEAD_PAN = (-4.04, 1.73)      # rad: the head's range. It can't wrap around (its cables)
+
+
+def _wrap(a):
+    return (a + math.pi) % (2 * math.pi) - math.pi
+
+
+def _pan_for(world_yaw, base_yaw, near):
+    """Head pan that looks along world_yaw, inside HEAD_PAN, the solution nearest `near` (or None)."""
+    a = _wrap(world_yaw - base_yaw)
+    cands = [a + k * 2 * math.pi for k in (-1, 0, 1) if HEAD_PAN[0] + 0.05 <= a + k * 2 * math.pi <= HEAD_PAN[1] - 0.05]
+    return min(cands, key=lambda p: abs(p - near)) if cands else None
+
+
+class _Seen:
+    """World yaws the head has looked along (at the current tilt row), in look_step bins."""
+    def __init__(self, step):
+        self.step, self.bins = step, set()
+
+    def add(self, yaw):
+        self.bins.add(int(round(_wrap(yaw) / self.step)))
+
+    def covered(self, yaw):
+        return int(round(_wrap(yaw) / self.step)) in self.bins
+
+    def full(self):
+        return len(self.bins) >= int(round(2 * math.pi / self.step))
+
+
+def _stop_and_confirm(ctx, rejected):
+    """There's a sighting: stop the head (and the base) and debounce it. True if confirmed."""
+    r = ctx.robot
+    if getattr(r, "drives_velocity", False):
+        r.stop_base()
+    r.move("head_pan", r.joint("head_pan"), ctx.cfg.saccade_speed)
+    r.send()
+    bad = yield from _confirm(ctx)
+    if bad is None:
+        return True
+    rejected.append(bad)
+    return False
+
+
+def _look(ctx, pan, tilt, rejected, seen):
+    """Jump the head to (pan, tilt), then hold still look_dwell s. True if the bottle is confirmed
+    (a sighting during the jump stops the head right there)."""
+    r, c = ctx.robot, ctx.cfg
+    r.move("head_tilt", float(tilt), c.saccade_speed)
+    r.move("head_pan", float(pan), c.saccade_speed)
+    r.send()
+    t = 0.0
+    while abs(r.joint("head_pan") - pan) > 0.04 or abs(r.joint("head_tilt") - tilt) > 0.05:
+        if _sighting(ctx, rejected) and (yield from _stop_and_confirm(ctx, rejected)):
+            return True
+        yield
+        t += r.dt
+        if t > 4.0:
+            break
+    t = 0.0
+    while t < c.look_dwell:
+        if _sighting(ctx, rejected) and (yield from _stop_and_confirm(ctx, rejected)):
+            return True
+        yield
+        t += r.dt
+    seen.add(r.base_pose()[2] + r.joint("head_pan"))
+    return False
+
+
+def _glance(ctx, tilt, rejected, seen):
+    """Look across the head's window without moving the base: from where the head points to the
+    nearer end, then the other side; views already covered (in the world) are skipped."""
+    r, c = ctx.robot, ctx.cfg
+    lo, hi = c.look_window
+    n = max(1, int(math.ceil((hi - lo) / c.look_step)))
+    pans = list(np.linspace(lo, hi, n + 1))
+    here = r.joint("head_pan")
+    left = [p for p in pans if p > here]
+    right = [p for p in reversed(pans) if p <= here]
+    order = right + left if here - lo < hi - here else left + right
+    yaw = r.base_pose()[2]
+    for pan in order:
+        if seen.covered(yaw + pan):
+            continue
+        if (yield from _look(ctx, pan, tilt, rejected, seen)):
+            return True
+    return False
+
+
+def _body_turn_stabilized(ctx, total, tilt, rejected, seen):
+    """Turn the base by `total` rad at body_turn_speed while the head keeps its gaze still in the
+    world, jumping ahead by look_step after each look (how a person turns around: the eyes hold,
+    then flick ahead). Every look is still though the base never stops."""
+    r, c = ctx.robot, ctx.cfg
+    sgn = 1.0 if total > 0 else -1.0
+    yaw0 = r.base_pose()[2]
+    gaze = yaw0 + r.joint("head_pan") + sgn * c.look_step
+    held, t_cmd, t = 0.0, 1e9, 0.0
+    try:
+        while True:
+            yaw = r.base_pose()[2]
+            if sgn * _wrap(yaw - yaw0) >= abs(total) - 0.02 or t > abs(total) / c.body_turn_speed + 10.0:
+                break
+            r.drive_velocity(0.0, sgn * c.body_turn_speed)
+            pan = _pan_for(gaze, yaw, r.joint("head_pan"))
+            if pan is None or held >= c.look_dwell:
+                if pan is not None:
+                    seen.add(gaze)
+                gaze += sgn * c.look_step                       # jump ahead
+                held = 0.0
+                pan = _pan_for(gaze, yaw, r.joint("head_pan"))
+                if pan is None:                                 # past the end of the head's range: let
+                    pan = HEAD_PAN[0] + 0.1 if sgn < 0 else HEAD_PAN[1] - 0.1   # the base bring it round
+            on_target = abs(r.joint("head_pan") - pan) < 0.05
+            if t_cmd >= 0.1 or not on_target:                   # head goals at ~10 Hz while it tracks
+                r.move("head_pan", float(pan), c.saccade_speed)
+                r.move("head_tilt", float(tilt), c.saccade_speed)
+                r.send()
+                t_cmd = 0.0
+            if on_target:
+                held += r.dt
+                if _sighting(ctx, rejected) and (yield from _stop_and_confirm(ctx, rejected)):
+                    return True
+            yield
+            t += r.dt
+            t_cmd += r.dt
+    finally:
+        r.stop_base()
+    return False
+
+
+def search_look(ctx: Ctx):
+    """Find the bottle the way a person looks around:
+      1. look where the head points (it may be in view already)
+      2. glance across the front: quick head jumps between still looks (_glance)
+      3. turn the body toward the unseen back half; with velocity control the head holds its gaze
+         while the base turns and jumps ahead between looks, else turn first and glance again
+      4. only then the lower tilt row (near / floor)
+    Every sighting is debounced (_confirm) before it counts."""
+    r, c = ctx.robot, ctx.cfg
+    rejected = []
+    t = 0.0
+    while t < c.search_first_look:
+        if _sighting(ctx, rejected):
+            bad = yield from _confirm(ctx)
+            if bad is None:
+                return True
+            rejected.append(bad)
+        yield
+        t += r.dt
+    ctx.phase("SEARCH")
+    stabilized = c.body_turn == "stabilized" or (c.body_turn == "auto" and getattr(r, "drives_velocity", False))
+    ctx.track = False
+    try:
+        for row, tilt in enumerate(c.look_tilts):
+            seen = _Seen(c.look_step)
+            if (yield from _glance(ctx, tilt, rejected, seen)):
+                return _found(ctx, f"(glance, tilt {tilt:.2f})")
+            # the back: turn toward the side the head ended on, by the unseen arc
+            lo, hi = c.look_window
+            unseen = 2 * math.pi - (hi - lo) - c.look_step
+            sgn = -1.0 if r.joint("head_pan") < (lo + hi) / 2 else 1.0
+            grid = r.obstacle_map()
+            if grid is not None:
+                x, y, _ = r.base_pose()
+                if not grid.free_turn(x, y):
+                    ctx.note("NO_TURN", "the obstacle map says turning here could hit something: head only")
+                    continue
+            turn = sgn * (unseen if stabilized else math.pi)    # a still turn: face the back square-on
+            ctx.note("SEARCH_TURN", f"turning {math.degrees(turn):+.0f} deg "
+                                    f"({'gaze held while turning' if stabilized else 'then a glance'})")
+            rejected.clear()                    # spots rejected from here may look different from there
+            if stabilized:
+                if (yield from _body_turn_stabilized(ctx, turn, tilt, rejected, seen)):
+                    return _found(ctx, f"(turning, tilt {tilt:.2f})")
+            else:
+                r.turn_base(turn, c.body_turn_speed)
+                yield from ctx.settle()
+                if (yield from _glance(ctx, tilt, rejected, seen)):
+                    return _found(ctx, f"(after turning, tilt {tilt:.2f})")
+    finally:
+        ctx.track = True
+    return False
 
 
 def _found(ctx, how):
@@ -164,25 +384,52 @@ def _odom3(r, v):
 
 def _confirm(ctx):
     """Debounce a sighting: with the head still, the localizer must keep seeing the bottle
-    (confirm_hits more head measurements in confirm_time s, in the same track, staying within
-    confirm_dist). A one-frame false positive fails this. Returns the position (odom) of a
+    (confirm_hits more head measurements in the same track, staying within confirm_dist; the
+    window is confirm_time, stretched while sightings keep coming, up to confirm_max), or the
+    head and the gripper camera both seeing it at the same spot. A one-frame false positive fails this. Returns the position (odom) of a
     rejected sighting, or None if it's confirmed."""
     r, c = ctx.robot, ctx.cfg
     v0 = r.bottle()
     if v0 is None:
         return None
-    p0, n0, g0 = _odom3(r, v0), v0.n, v0.generation
-    t, v = 0.0, v0
-    while t < c.confirm_time:
+    p0, g0 = _odom3(r, v0), v0.generation
+    # center it (it may be at the edge of the view, or a gripper-camera sighting) and only start
+    # counting once the head has stopped there: frames taken on the way are blurred
+    r.look_at(v0.position, c.saccade_speed)
+    r.send()
+    prev, still, t = r.joint("head_pan"), 0, 0.0
+    while still < 3 and t < 2.0:
+        yield
+        t += r.dt
+        cur = r.joint("head_pan")
+        still = still + 1 if abs(cur - prev) < 0.004 else 0
+        prev = cur
+    v = r.bottle()
+    if v is None or v.generation != g0:
+        v = v0
+    n0 = v.n
+    # the window starts at confirm_time and stretches while sightings keep coming (each one gives
+    # confirm_time more, up to confirm_max): a one-frame false positive is dropped in confirm_time,
+    # while a real bottle seen on only some frames (far away, or a slow detector) still confirms
+    t, deadline, last_n = 0.0, c.confirm_time, n0
+    while t < deadline:
         v = r.bottle()
-        if v is not None and v.generation == g0 and v.n - n0 >= c.confirm_hits \
-                and np.linalg.norm(_odom3(r, v) - p0) < c.confirm_dist:
-            return None
+        if v is not None and v.generation == g0:
+            near = np.linalg.norm(_odom3(r, v) - p0) < c.confirm_dist
+            if v.n - n0 >= c.confirm_hits and near:
+                return None
+            # both cameras saw it at the same spot (one false positive in each, agreeing, is
+            # unlikely): the head during this window, the gripper camera within confirm_max
+            if near and v.n > n0 and v.seen_by("head", t) and v.seen_by("gripper", c.confirm_max):
+                return None
+            if v.n > last_n and near:
+                last_n = v.n
+                deadline = min(max(deadline, t + c.confirm_time), c.confirm_max)
         yield
         t += r.dt
     more = 0 if v is None or v.generation != g0 else v.n - n0
     ctx.note("REJECT", f"a sighting at {np.round(p0, 2).tolist()} (odom) was seen {more} more time(s) "
-                       f"in {c.confirm_time:.1f} s: not the bottle")
+                       f"in {t:.1f} s: not the bottle")
     r.forget_bottle()
     return p0
 
@@ -331,38 +578,69 @@ def to_odom(pose, p):
     return x + c * p[0] - s * p[1], y + s * p[0] + c * p[1]
 
 
-def stow_for_driving(ctx: Ctx):
-    """Fold the gripper in before the base moves: unfolded, it sticks out ~0.5 m to the robot's
-    right, outside the footprint the planner checks, and catches table legs (seen in sim).
-    Same order as stowing elsewhere: close, lift no higher than unfold_lift_max, arm in, fold."""
+def travel_lift(ctx: Ctx):
+    """Lift for the travel pose: the gripper's lowest point (fingertips; the bottom of the bottle
+    when holding one) at travel_clear_z."""
+    c, kin, lim = ctx.cfg, ctx.cfg.kin, ctx.cfg.lim
+    below = c.grasp_frac * c.bottle_height if ctx.holding else lim.finger_below   # under the grasp point
+    return min(c.travel_clear_z - (kin.gz0 - below), kin.lift_max - 0.05)
+
+
+def wrist_folded(r):
+    return abs(r.joint("wrist_yaw")) > 0.5        # Hello Robot's stow (pi) or the old travel pose (4.0)
+
+
+def straighten_wrist(ctx: Ctx):
+    """Wrist straight out (yaw, pitch, roll 0). If it starts folded in, this is the only swing in
+    the whole task: arm out swing_arm first (at arm 0 the gripper hits the lift's rail), lift no
+    higher than unfold_lift_max (above it the gripper can hit the head)."""
     r, c, lim = ctx.robot, ctx.cfg, ctx.cfg.lim
-    carry = min(c.carry_lift, lim.unfold_lift_max)
-    if abs(r.joint("wrist_yaw") - c.travel_wrist_yaw) < 0.1 and r.joint("arm") < 0.03 and abs(r.joint("lift") - carry) < 0.05:
+    if wrist_folded(r):
+        ctx.note("UNFOLD", "wrist starts folded in: swinging it out once, arm out first")
+        r.move("arm", max(c.swing_arm, r.joint("arm")), lim.arm_speed)
+        if r.joint("lift") > lim.unfold_lift_max:
+            r.move("lift", lim.unfold_lift_max, lim.lift_speed)
+        yield from ctx.settle()
+    elif abs(r.joint("wrist_pitch")) < 0.05 and abs(r.joint("wrist_roll")) < 0.05 \
+            and abs(r.joint("wrist_yaw")) < 0.05:
         return
-    ctx.note("STOW", f"travel pose: gripper folded in, lift at {carry:.2f} m")
+    r.move("wrist_yaw", 0.0, lim.wrist_speed)
+    r.move("wrist_pitch", 0.0, lim.wrist_speed)
+    r.move("wrist_roll", 0.0, lim.wrist_speed)
+    yield from ctx.settle()
+
+
+def stow_for_driving(ctx: Ctx):
+    """Travel pose before the base moves: wrist straight out, arm in, lift high (travel_lift), gripper
+    closed unless it holds the bottle. Going up, the arm comes in at the same time; going down, the
+    arm comes in first (it's above the table at the grasp height, so it can always pull straight back)."""
+    r, lim = ctx.robot, ctx.cfg.lim
+    lift = travel_lift(ctx)
+    if not wrist_folded(r) and abs(r.joint("wrist_pitch")) < 0.1 and r.joint("arm") < 0.02 \
+            and abs(r.joint("lift") - lift) < 0.03:
+        return
+    ctx.note("STOW", f"travel pose: wrist straight, arm in, lift {lift:.2f} m"
+                     + (" (holding the bottle)" if ctx.holding else ""))
+    yield from straighten_wrist(ctx)
+    r.move("arm", 0.0, lim.arm_speed)
+    if lift < r.joint("lift") - 0.01:
+        yield from ctx.settle()
+    r.move("lift", lift, lim.lift_speed)
+    yield from ctx.settle()
+    if not ctx.holding:                 # close only with the arm in: never on the bottle by accident
+        yield from close_empty(ctx)
+
+
+def close_empty(ctx: Ctx):
+    """Close the gripper on nothing and remember its effort: the grasp check's reference."""
+    r = ctx.robot
     r.set_gripper("closed")
     yield from ctx.wait(r.wait_gripper())
-    folded = abs(r.joint("wrist_yaw") - c.travel_wrist_yaw) < 0.1
-    r.move("arm", 0.0 if folded else c.swing_arm, lim.arm_speed)
-    r.move("lift", carry, lim.lift_speed)           # a natural carrying height, not the bottom
-    yield from ctx.settle()
-    if not folded:
-        yield from swing_wrist(ctx, c.travel_wrist_yaw, c.travel_wrist_pitch)
-    r.move("arm", 0.0, lim.arm_speed)
-    yield from ctx.settle()
-
-
-def swing_wrist(ctx: Ctx, yaw, pitch, roll=0.0):
-    """Fold or unfold the gripper with the arm out by swing_arm (extending it first if needed):
-    with the arm all the way in, the gripper's swing hits the lift's rail (seen on the robot)."""
-    r, c, lim = ctx.robot, ctx.cfg, ctx.cfg.lim
-    if r.joint("arm") < c.swing_arm - 0.01:
-        r.move("arm", c.swing_arm, lim.arm_speed)
-        yield from ctx.settle()
-    r.move("wrist_yaw", yaw, lim.wrist_speed)
-    r.move("wrist_pitch", pitch, lim.wrist_speed)
-    r.move("wrist_roll", roll, lim.wrist_speed)
-    yield from ctx.settle()
+    yield from ctx.pause(0.3)
+    e = yield from _gripper_effort(ctx)
+    if e is not None:
+        ctx.grip_empty_effort = e
+        ctx.note("GRIP_REF", f"gripper effort closed on nothing: {e:.1f}")
 
 
 def drive_route(ctx: Ctx, waypoints, final):
@@ -397,11 +675,14 @@ def survey(ctx: Ctx, v):
     r.clear_obstacle_map()              # fresh: people who walked by earlier aren't still in the way
     ctx.track = False
     try:
+        # quick jumps between still looks (depth is blurred while the head moves too): a 3 x 2 grid
+        # around the bottle, in a snake order so no jump is long
         pan0, tilt0 = r.joint("head_pan"), r.joint("head_tilt")
-        for dt in (0.0, -0.3):
-            for dp in (-0.5, -0.25, 0.0, 0.25, 0.5):
-                r.move("head_pan", pan0 + dp, 2.0)
-                r.move("head_tilt", tilt0 + dt, 2.0)
+        for k, dt in enumerate((0.0, -0.35)):
+            for dp in ((-0.5, 0.0, 0.5) if k == 0 else (0.5, 0.0, -0.5)):
+                pan = min(max(pan0 + dp, HEAD_PAN[0] + 0.05), HEAD_PAN[1] - 0.05)
+                r.move("head_pan", pan, c.saccade_speed)
+                r.move("head_tilt", tilt0 + dt, c.saccade_speed)
                 yield from ctx.settle(4.0)
                 yield from ctx.pause(c.survey_dwell)
     finally:
@@ -423,6 +704,32 @@ def drive_smooth(ctx: Ctx, path):
     ctx.note("ARRIVED", f"{err * 100:.1f} cm, {math.degrees(err_yaw):.1f} deg from the grasp pose")
 
 
+def navigate_to_staging(ctx: Ctx, grid, b, pose, reach, z):
+    """No clear curve from here (the bottle is around or across a table): let the robot's
+    navigation stack (Nav2) take it to a staging pose the curve CAN start from
+    (navigation/approach.py), then look back at the bottle. Returns True if the base moved."""
+    from water_bottle_robot.manipulation.base_path import plan_smooth_path
+    from water_bottle_robot.navigation.approach import choose_staging
+    from water_bottle_robot.perception.occupancy import grasp_pose_for
+    r = ctx.robot
+    goals = [g for g in (grasp_pose_for(b, math.radians(k * 15), reach[0]) for k in range(24)) if grid.free_footprint(*g)]
+    st = choose_staging(grid, goals, pose, lambda p: plan_smooth_path(grid, b, p, reach) is not None) if goals else None
+    if st is None:
+        ctx.note("NO_STAGING", "no clear spot to start the curve from that navigation can reach")
+        return False
+    ctx.note("NAVIGATE", st.describe())
+    yield from stow_for_driving(ctx)
+    ok, why = yield from ctx.wait(r.navigate_to(*st.pose))
+    p = r.base_pose()
+    c, s = math.cos(p[2]), math.sin(p[2])
+    r.look_at((c * (b[0] - p[0]) + s * (b[1] - p[1]), -s * (b[0] - p[0]) + c * (b[1] - p[1]), z))  # may be out of view
+    yield from ctx.settle(4.0)
+    moved = math.hypot(p[0] - pose[0], p[1] - pose[1])
+    off = math.hypot(p[0] - st.pose[0], p[1] - st.pose[1])
+    ctx.note("STAGED" if ok else "NAV_FAILED", f"{why or 'arrived'}: {off * 100:.0f} cm from the staging pose, moved {moved:.2f} m")
+    return ok or moved > 0.1
+
+
 def place_base_mapped(ctx: Ctx, v, grid):
     """Plan a clear way to a grasp pose with the obstacle map (any side of a table): one smooth
     curve if the robot drives by velocity and one is clear, else turn-drive-turn with at most
@@ -433,6 +740,7 @@ def place_base_mapped(ctx: Ctx, v, grid):
     r, c, kin, lim = ctx.robot, ctx.cfg, ctx.cfg.kin, ctx.cfg.lim
     yield from survey(ctx, v)
     v = r.bottle() or v
+    grid = r.obstacle_map() or grid            # the survey's fresh map, if the robot has one by now
     pose = r.base_pose()
     b = to_odom(pose, v.position)
     arms = [c.reach_arm] + [a for a in c.place_arms if a != c.reach_arm]
@@ -442,6 +750,9 @@ def place_base_mapped(ctx: Ctx, v, grid):
         if path is not None:
             yield from drive_smooth(ctx, path)
             return True
+        if c.nav_stage and getattr(r, "navigates", False):
+            if (yield from navigate_to_staging(ctx, grid, b, pose, reach, v.position[2])):
+                return True                      # place_base re-surveys and plans the curve from there
         ctx.note("NO_PATH", "no clear smooth curve: trying turn-drive-turn")
     route = plan_base_route(grid, b, pose, reach)
     if route is None:
@@ -535,18 +846,16 @@ def grasp_height(ctx: Ctx, v):
 
 
 def prepare_arm(ctx: Ctx, lift):
-    """Raise (unfold no higher than unfold_lift_max), unfold, open, finish raising."""
+    """Lift to the grasp height and open, together. The wrist is already straight (travel pose),
+    so nothing swings near the bottle or the mast. Coming down from the travel height with the arm
+    in keeps the fingertips above the table (the grasp height is above it)."""
     r, lim = ctx.robot, ctx.cfg.lim
     ctx.phase("PREPARE", f"lift {lift:.2f}")
-    r.move("arm", ctx.cfg.swing_arm, lim.arm_speed)  # out ~10 cm first: unfolding at arm 0 hits the rail
-    r.move("lift", min(lift, lim.unfold_lift_max), lim.lift_speed)
-    yield from ctx.settle()
-    yield from swing_wrist(ctx, 0.0, 0.0)
+    yield from straighten_wrist(ctx)
     r.set_gripper("open")
+    r.move("lift", lift, lim.lift_speed)
+    yield from ctx.settle()
     yield from ctx.wait(r.wait_gripper())
-    if lift > lim.unfold_lift_max:
-        r.move("lift", lift, lim.lift_speed)
-        yield from ctx.settle()
 
 
 def _check(ctx, v, gen):
@@ -633,58 +942,95 @@ def reach(ctx: Ctx, v0):
     return target
 
 
+def _gripper_effort(ctx, n=6):
+    """Mean |gripper effort| over a few ticks, or None if the robot doesn't report it."""
+    r, vals = ctx.robot, []
+    for _ in range(n):
+        e = r.gripper_effort()
+        if e is None:
+            return None
+        vals.append(abs(e))
+        yield
+    return float(np.mean(vals))
+
+
+def _head_view(ctx, seconds):
+    """Median of the head camera's OWN measurements over the next `seconds` (base frame), or None."""
+    r = ctx.robot
+    t0 = r.now()
+    yield from ctx.pause(seconds)
+    pts = r.camera_points("head", t0)
+    return (np.median(np.array(pts), 0), len(pts)) if len(pts) >= ctx.cfg.verify_min_views else (None, len(pts))
+
+
 def grasp_and_verify(ctx: Ctx, arm_grasp):
-    """Close and check we have it. Two independent checks, either can fail the grasp:
-    the gripper (stopped on something; only if the robot can sense that) and the cameras
-    (after a small lift the bottle is where the gripper is, and rose with it)."""
-    r, c, kin, lim = ctx.robot, ctx.cfg, ctx.cfg.kin, ctx.cfg.lim
+    """Close and check we have it, from evidence measured in THIS run (no absolute thresholds that
+    depend on the bottle or the light):
+      vision  the head camera's own measurements just after closing vs just after lifting
+              verify_lift: held, the bottle rose with the gripper; missed, it stayed. Both views
+              share the head's biases (fingers hiding part of the band shift the width-based
+              distance and the height, which made the old check -- head after vs fused estimate
+              before -- fail every real grasp), so the difference is trustworthy.
+      effort  the gripper's effort closed on the bottle vs closed on nothing (measured when it
+              closed for the travel pose): squeezing a bottle takes more.
+    Vision decides when it's clear; else the effort; else the robot's own holding sense; else
+    it's taken as held (logged as unverified)."""
+    r, c, lim = ctx.robot, ctx.cfg, ctx.cfg.lim
     senses = getattr(r, "senses_holding", True)
     ctx.phase("GRASP")
     v0 = r.bottle()
-    r.set_gripper("closed")
-    yield from ctx.wait(r.wait_gripper())
-    yield from ctx.pause(0.3)
-    if senses and not r.gripper_holding():
-        return False, "gripper closed on nothing"
-    if c.scenario == "handoff":
-        return True, ""
-    lift0 = r.joint("lift")
-    r.move("lift", lift0 + c.verify_lift, 0.05)
-    yield from ctx.settle()
-    yield from ctx.pause(0.5)
-    if senses and not r.gripper_holding():
-        return False, "bottle slipped out when lifted"
-    # vision: where the cameras see the bottle now (a fresh measurement, not the old estimate).
-    # Look where it should be (in the gripper) so the head camera gets a view.
-    expect_y = kin.gy0 - arm_grasp + lim.grasp_depth
-    # look at the bottle's MIDDLE where it should now be (where it was + the lift): looking at the
-    # grasp point puts the gripper itself between the head camera and the bottle
-    if v0 is not None:
-        expect = np.array(v0.position) + np.array([0.0, 0.0, c.verify_lift])
-    else:
-        expect = np.array([kin.gx, expect_y, r.joint("lift") + kin.gz0])
+    # the head looks at the bottle and holds still for the whole check
     ctx.track = False
-    r.look_at(expect)
-    t, v = 0.0, None
     try:
-        while t < 4.0:
-            v = r.bottle()
-            if v is not None and v.age < 0.6 and t > 0.8:      # a measurement taken after the lift
-                break
-            yield
-            t += r.dt
+        if v0 is not None:
+            r.look_at(np.array(v0.position) + np.array([0.0, 0.0, c.verify_lift / 2]))
+        r.set_gripper("closed")
+        yield from ctx.wait(r.wait_gripper())
+        yield from ctx.pause(0.3)
+        eff = yield from _gripper_effort(ctx)
+        if senses and not r.gripper_holding():
+            return False, "gripper closed on nothing"
+        if c.scenario == "handoff":
+            return True, ""
+        before, nb = yield from _head_view(ctx, c.verify_look)
+        lift0 = r.joint("lift")
+        r.move("lift", lift0 + c.verify_lift, lim.lift_speed * 0.5)
+        yield from ctx.settle()
+        after, na = yield from _head_view(ctx, c.verify_look)
     finally:
         ctx.track = True
-    if v is None or v.age >= 0.6:
-        if senses:
-            ctx.note("VERIFY", "no fresh camera view of the bottle: going on the gripper")
-            return True, ""
-        return False, "couldn't see the bottle to check the grasp"
-    off = math.hypot(v.position[0] - kin.gx, v.position[1] - expect_y)
-    rose = (v.position[2] - v0.position[2]) if v0 is not None else c.verify_lift
-    ctx.note("VERIFY", f"bottle {off * 100:.1f} cm from the gripper, rose {rose * 100:+.1f} cm")
-    if off > 0.05 or rose < 0.4 * c.verify_lift:
-        return False, f"the cameras say it's not in the gripper ({off * 100:.0f} cm away, rose {rose * 100:+.0f} cm)"
+    if senses and not r.gripper_holding():
+        return False, "bottle slipped out when lifted"
+    # --- vision
+    vision, vtxt = None, f"head views {nb}/{na}"
+    if before is not None and after is not None:
+        rose = float(after[2] - before[2])
+        shift = float(np.hypot(*(after[:2] - before[:2])))
+        vtxt = f"head: rose {rose * 100:+.1f} cm of {c.verify_lift * 100:.0f}, moved {shift * 100:.1f} cm sideways"
+        if rose >= c.verify_rise_frac * c.verify_lift and shift < c.verify_max_shift:
+            vision = True
+        elif rose < 0.5 * c.verify_rise_frac * c.verify_lift:
+            vision = False
+    # --- gripper effort, against closing on nothing earlier in this run
+    effort, etxt = None, "effort: no empty-close reference"
+    if eff is not None and ctx.grip_empty_effort is not None:
+        d = eff - ctx.grip_empty_effort
+        etxt = f"effort {eff:.1f} vs {ctx.grip_empty_effort:.1f} empty ({d:+.1f})"
+        if d >= c.grip_effort_margin:
+            effort = True
+        elif d < 0.3 * c.grip_effort_margin and c.grip_effort_rejects:
+            effort = False
+    elif eff is not None:
+        etxt = f"effort {eff:.1f} (no empty-close reference)"
+    ctx.note("VERIFY", f"{vtxt}; {etxt}")
+    for verdict, name in ((vision, "the head camera"), (effort, "the gripper effort")):
+        if verdict is not None:
+            if verdict:
+                return True, ""
+            return False, f"{name} says it's not in the gripper ({vtxt}; {etxt})"
+    if senses:
+        return (True, "") if r.gripper_holding() else (False, "gripper closed on nothing")
+    ctx.note("UNVERIFIED", "neither the cameras nor the effort could tell: going on as if held")
     return True, ""
 
 
@@ -704,6 +1050,8 @@ def pickup(robot, cfg: PickupConfig = PickupConfig(), res: Result = None):
     lim = cfg.lim
     ctx.phase("START")
     yield from stow_for_driving(ctx)          # travel pose first: not searching with the gripper at the floor
+    if ctx.grip_empty_effort is None and robot.joint("arm") < 0.05:
+        yield from close_empty(ctx)           # already stowed: still measure the empty close once
     found = yield from search(ctx)
     if not found:
         res.ok, res.reason = False, "didn't find the bottle"
@@ -726,8 +1074,7 @@ def pickup(robot, cfg: PickupConfig = PickupConfig(), res: Result = None):
             if cfg.stop_after == "reach":
                 ctx.phase("STOPPED", "at the grasp point, gripper open; pulling back without grasping")
                 yield from back_off(ctx)
-                robot.move("arm", 0.0, lim.arm_speed)
-                yield from ctx.settle()
+                yield from stow_for_driving(ctx)
                 res.ok, res.reason = True, "stopped after the reach"
                 return res
             ok, why = yield from grasp_and_verify(ctx, arm)
@@ -767,11 +1114,15 @@ def pickup(robot, cfg: PickupConfig = PickupConfig(), res: Result = None):
         yield from ctx.settle()
     ctx.phase("RETRACT")
     ctx.track = False
+    ctx.holding = True
     robot.move("arm", 0.0, lim.arm_speed)
     yield from ctx.settle()
     if getattr(robot, "senses_holding", True) and not robot.gripper_holding():
         res.ok, res.reason = False, "dropped the bottle while pulling it in"
         return res
+    if cfg.scenario != "handoff":
+        ctx.phase("CARRY", "travel pose with the bottle: above table height")
+        yield from stow_for_driving(ctx)
     ctx.phase("DONE")
     res.ok = True
     return res
