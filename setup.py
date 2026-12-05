@@ -12,7 +12,7 @@ setup(
         ("share/ament_index/resource_index/packages", ["resource/" + PKG]),
         ("share/" + PKG, ["package.xml"]),
         ("share/" + PKG + "/launch", glob("launch/*.launch.py")),
-        ("share/" + PKG + "/config", glob("config/*.yaml") + glob("config/*.rviz")),
+        ("share/" + PKG + "/config", glob("config/*.yaml") + glob("config/*.rviz") + glob("config/*.xml")),
     ],
     install_requires=["setuptools"],
     extras_require={"test": ["pytest"]},
@@ -41,6 +41,8 @@ setup(
             "collect_bottle_data = water_bottle_robot.tools.collect_bottle_data:main",
             # sim test tools
             "nav_goal_test = water_bottle_robot.tools.nav_goal_test:main",
+            "local_nav_test = water_bottle_robot.tools.local_nav_test:main",
+            "local_nav_video = water_bottle_robot.tools.local_nav_video:main",
             "contact_replay = water_bottle_robot.tools.contact_replay:main",
         ],
     },

@@ -417,3 +417,74 @@ def test_the_wrist_only_folds_or_unfolds_with_the_arm_out(stop):
     assert res.ok, res.log[-6:]
     assert len(r.swings) >= 2                          # folded to travel, unfolded to reach
     assert min(r.swings) >= 0.089, r.swings
+
+
+class NavFakeRobot(FakeRobot):
+    """A FakeRobot with a navigation stack: navigate_to follows the shortest path on the obstacle
+    map (for a 0.30 m disk, as local_nav.launch.py's planner), at 0.25 m/s, and records it."""
+    navigates = True
+
+    def __init__(self, *a, grid=None, **kw):
+        super().__init__(*a, **kw)
+        self.grid, self.nav_goals, self.nav_trace = grid, [], []
+
+    def navigate_to(self, x, y, yaw, xy_tol=0.15, yaw_tol=0.30, timeout=120.0):
+        from water_bottle_robot.navigation.approach import travel_field
+        self.nav_goals.append((x, y, yaw))
+        g = self.grid
+        field = travel_field(g, (x, y))                       # distance TO the goal: walk downhill
+        i, j = g.cell(*self.pose[:2])
+        assert np.isfinite(field[i, j]), "fake Nav2: no path"
+        while field[i, j] > 0:
+            nb = [(field[i + di, j + dj], i + di, j + dj) for di in (-1, 0, 1) for dj in (-1, 0, 1) if di or dj]
+            _, i2, j2 = min(nb)
+            tx, ty = g.origin + (np.array([i2, j2]) + 0.5) * g.res
+            self.pose[2] = math.atan2(ty - self.pose[1], tx - self.pose[0])
+            self.pose[:2] = tx, ty
+            self.nav_trace.append(tuple(self.pose))
+            i, j = i2, j2
+            for _ in range(max(1, int(g.res / 0.25 / self.dt))):
+                self._step()
+                yield
+        self.pose[:] = x, y, yaw
+        yield
+        return True, ""
+
+
+def test_bottle_across_a_table_navigates_to_a_staging_pose_then_curves_in():
+    """The bottle is on the FAR side of a wide table: no clear curve from the start, so the task
+    has the robot navigate around the table to a staging pose, re-surveys, and curves in."""
+    from water_bottle_robot.perception.occupancy import LocalMap
+    import sys
+    sys.path.insert(0, __file__.rsplit("/", 1)[0])
+    from test_perception import _table_points
+    grid = LocalMap(center=(1.0, 0.0))
+    grid.add_points(_table_points(1.75, 0.0, 0.8, 2.0, 0.74), ignore=[(2.0, 0.0)])   # x 1.35..2.15, y -1..1
+    r = NavFakeRobot((2.0, 0.0, 0.88), grid=grid)
+    r.obstacle_map = lambda: grid
+    res = run(r)
+    assert res.ok, res.log[-8:]
+    names = [n for n, _ in res.log]
+    assert len(r.nav_goals) == 1
+    assert names.index("NAVIGATE") < names.index("STAGED") < names.index("PATH") < names.index("REACH")
+    assert "ROUTE" not in names and not [m for m in r.base_moves if m[0] == "drive"]
+    assert r.velocity_drives >= 1
+    occ = grid.inflated(0.2)                       # the navigation went AROUND the table
+    assert not any(occ[grid.cell(x, y)] for x, y, _ in r.nav_trace)
+    x, y, yaw = r.pose
+    assert grid.free_footprint(x, y, yaw) and (x > 2.15 or abs(y) > 1.0)
+    assert r.holding
+
+
+def test_without_navigation_the_old_route_still_runs():
+    from water_bottle_robot.perception.occupancy import LocalMap
+    import sys
+    sys.path.insert(0, __file__.rsplit("/", 1)[0])
+    from test_perception import _table_points
+    grid = LocalMap(center=(1.0, 0.0))
+    grid.add_points(_table_points(1.75, 0.0, 0.8, 2.0, 0.74), ignore=[(2.0, 0.0)])
+    r = FakeRobot((2.0, 0.0, 0.88))
+    r.obstacle_map = lambda: grid
+    res = run(r)
+    names = [n for n, _ in res.log]
+    assert "NAVIGATE" not in names and "NO_PATH" in names
