@@ -654,7 +654,7 @@ def _sweep_to(ctx, pan, tilt, timeout, rejected):
     (_confirm); a false one is forgotten and the sweep carries on. Returns True when confirmed,
     False when the head gets there without one."""
     r, c = ctx.robot, ctx.cfg
-    r.move("head_tilt", float(tilt), 2.0)
+    r.move("head_tilt", float(tilt), c.saccade_speed)
     r.move("head_pan", float(pan), c.sweep_speed)
     r.send()
     t = 0.0
@@ -740,7 +740,7 @@ def search_grid(ctx: Ctx):
                 pans = sorted(pans, key=lambda a: abs(a - here))
                 for pan in pans:
                     r.move("head_pan", float(pan), 2.0)
-                    r.move("head_tilt", float(tilt), 2.0)
+                    r.move("head_tilt", float(tilt), c.saccade_speed)
                     yield from ctx.settle(5.0)
                     yield from ctx.pause(c.search_dwell)
                     if r.bottle() is not None:
