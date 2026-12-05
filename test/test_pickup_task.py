@@ -468,7 +468,6 @@ def test_the_wrist_only_swings_with_the_arm_out(stop):
     res = run(r, stop_after=stop)
     assert res.ok, res.log[-6:]
     assert r.swings and min(r.swings) >= 0.089, r.swings
-    yaws = getattr(r, "yaw_after_start", None)
 
 
 def test_the_wrist_swings_once_at_most_and_stays_straight():

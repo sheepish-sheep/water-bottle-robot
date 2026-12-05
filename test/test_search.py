@@ -55,7 +55,6 @@ class RealisticRobot(FakeRobot):
         return True
 
     def _step(self):
-        pan0, yaw0 = self.j["head_pan"], self.pose[2]
         if abs(self.turn_left) > 1e-6:
             d = math.copysign(min(abs(self.turn_left), self.turn_rate * self.dt), self.turn_left)
             self.pose[2] += d

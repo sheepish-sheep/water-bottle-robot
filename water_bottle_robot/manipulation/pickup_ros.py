@@ -385,6 +385,25 @@ def set_driver_goal_timeout(node, seconds, wait=3.0):
     return ok
 
 
+def enable_self_collision(node, on=True, wait=3.0):
+    """stretch_body's self-collision protection, through the driver's /self_collision_avoidance:
+    it stops a joint before the gripper hits the lift's rail, the base or the head. A safety net
+    under our own safe orderings (it doesn't plan around anything). Best effort."""
+    from std_srvs.srv import SetBool
+    cli = node.create_client(SetBool, "/self_collision_avoidance")
+    if not cli.wait_for_service(timeout_sec=wait):
+        print("note: the driver has no /self_collision_avoidance service: running without it")
+        return False
+    fut = cli.call_async(SetBool.Request(data=bool(on)))
+    t0 = time.time()
+    while not fut.done() and time.time() - t0 < wait:
+        time.sleep(0.05)
+    ok = fut.done() and fut.result() is not None and fut.result().success
+    print(f"self-collision protection {'on' if on else 'off'}" if ok else
+          "note: the driver didn't confirm /self_collision_avoidance")
+    return ok
+
+
 def main(argv=None):
     from rclpy.utilities import remove_ros_args
     argv = remove_ros_args(sys.argv if argv is None else ["pickup_ros"] + list(argv))[1:]
@@ -397,6 +416,8 @@ def main(argv=None):
     ap.add_argument("--hand-top", type=float, default=None,
                     help="handoff: m above the bottle's BOTTOM where the person's hand tops out")
     ap.add_argument("--speed", type=float, default=1.0, help="fraction of the default speeds")
+    ap.add_argument("--no-self-collision", action="store_true",
+                    help="don't turn on stretch_body's self-collision protection (on by default)")
     ap.add_argument("--close-pct", type=float, default=-80.0)
     ap.add_argument("--holding-pct", type=float, default=None,
                     help="gripper pct above which closed = holding. Default: none (checked with the cameras)")
@@ -460,6 +481,8 @@ def main(argv=None):
             return 1
         node.switch_to_position_mode()
         set_driver_goal_timeout(node, DRIVER_GOAL_TIMEOUT)
+        if not args.no_self_collision:
+            enable_self_collision(node)
         if not args.yes:
             print("\nThe robot will look around, TURN and DRIVE its base (short moves), raise the lift and")
             print("reach out to its right. Clear ~1.5 m around it; keep a hand on the run-stop.")
