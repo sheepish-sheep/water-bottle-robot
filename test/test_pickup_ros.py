@@ -40,7 +40,7 @@ def ros():
 
 def test_localizer_publishes_the_bottle_in_odom(ros):
     import threading
-    from cv_bridge import CvBridge
+    from water_bottle_robot.perception.ros_image import ImageBridge as CvBridge
     from rclpy.executors import MultiThreadedExecutor
     from sensor_msgs.msg import CameraInfo, Image
     from std_msgs.msg import String
