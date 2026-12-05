@@ -142,3 +142,14 @@ def test_a_bottle_seen_on_few_frames_is_still_confirmed():
     r = FlakyRobot(_at(50, dist=1.6))
     found, t, res = _search_time(r, "look")
     assert found and not any(n == "REJECT" for n, _ in res.log), res.log
+
+
+def test_the_head_agreeing_with_a_gripper_camera_sighting_confirms_it():
+    # the gripper camera (looking sideways with the wrist straight) just saw it; the head catches
+    # it only once a second: too few for the head alone, but two cameras at one spot is enough
+    r = FlakyRobot(_at(30, dist=1.8))
+    r.every = 1.0
+    r.seen_t["gripper"], r.hits = 0.0, 1
+    found, t, res = _search_time(r, "look")
+    assert found and not any(n == "REJECT" for n, _ in res.log), res.log
+    assert t < 3.0

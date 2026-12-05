@@ -381,7 +381,8 @@ def _odom3(r, v):
 def _confirm(ctx):
     """Debounce a sighting: with the head still, the localizer must keep seeing the bottle
     (confirm_hits more head measurements in the same track, staying within confirm_dist; the
-    window is confirm_time, stretched while sightings keep coming, up to confirm_max). A one-frame false positive fails this. Returns the position (odom) of a
+    window is confirm_time, stretched while sightings keep coming, up to confirm_max), or the
+    head and the gripper camera both seeing it at the same spot. A one-frame false positive fails this. Returns the position (odom) of a
     rejected sighting, or None if it's confirmed."""
     r, c = ctx.robot, ctx.cfg
     v0 = r.bottle()
@@ -412,6 +413,10 @@ def _confirm(ctx):
         if v is not None and v.generation == g0:
             near = np.linalg.norm(_odom3(r, v) - p0) < c.confirm_dist
             if v.n - n0 >= c.confirm_hits and near:
+                return None
+            # both cameras saw it at the same spot (one false positive in each, agreeing, is
+            # unlikely): the head during this window, the gripper camera within confirm_max
+            if near and v.n > n0 and v.seen_by("head", t) and v.seen_by("gripper", c.confirm_max):
                 return None
             if v.n > last_n and near:
                 last_n = v.n
