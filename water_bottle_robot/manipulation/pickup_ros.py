@@ -52,6 +52,7 @@ class RosPickupRobot(RosRobot, PickupRobot):
         self._hist = {}            # joint -> [(t, pos)], to tell if it's still (see _speed)
         self._map_high = None      # /bottle/obstacles_high, paired with the next /bottle/obstacles
         self._meas = {}            # camera -> [(t, frame, position)]: its own measurements (grasp check)
+        self.driver_mode = None    # stretch_driver's /mode (position / navigation / runstopped ...)
 
     # --- the localizer ---
     def enable_localizer(self):
@@ -59,6 +60,7 @@ class RosPickupRobot(RosRobot, PickupRobot):
         from std_srvs.srv import Trigger
         from nav_msgs.msg import OccupancyGrid
         self.node.create_subscription(String, "/bottle/state", self.on_state, 10)
+        self.node.create_subscription(String, "/mode", lambda m: setattr(self, "driver_mode", m.data), 1)
         self.node.create_subscription(OccupancyGrid, "/bottle/obstacles_high", self.on_map_high, 1)
         self.node.create_subscription(OccupancyGrid, "/bottle/obstacles", self.on_map, 1)
         self.reset_client = self.node.create_client(Trigger, "/bottle/reset")
@@ -212,6 +214,11 @@ class RosPickupRobot(RosRobot, PickupRobot):
             time.sleep(0.02)
         if not fut.done() or fut.result() is None or not fut.result().success:
             raise Abort(f"the driver didn't switch to {mode} mode")
+        # and it says so on /mode (yesterday's log had no "Changed to mode = navigation" at all)
+        while self.driver_mode is not None and self.driver_mode != mode and time.time() - t0 < timeout:
+            time.sleep(0.02)
+        if self.driver_mode is not None and self.driver_mode != mode:
+            raise Abort(f"the driver reports mode '{self.driver_mode}', not {mode}")
 
     def _twist(self, v, w):
         from geometry_msgs.msg import Twist
@@ -235,7 +242,7 @@ class RosPickupRobot(RosRobot, PickupRobot):
         self._twist(v, w)
 
     def stop_base(self):
-        if self._cmd_vel is not None:
+        if self._cmd_vel is not None and self._nav_mode:     # (in position mode the driver rejects twists)
             for _ in range(3):
                 self._twist(0.0, 0.0)
         if self._nav_mode:

@@ -90,7 +90,7 @@ class PickupConfig:
     use_map: bool = True                         # plan the base route on the robot's obstacle map, if it has one
     smooth_place: bool = True                    # one curve to the grasp pose, followed on odom (base_path.py),
                                                  # on robots that drive by velocity; else turn-drive-turn
-    survey_dwell: float = 0.45                   # s per head pose when mapping around the bottle
+    survey_dwell: float = 0.35                   # s per head pose when mapping around the bottle
     drive_speed: float = 0.16                    # m/s
     # reach (closed loop)
     side_tol: float = 0.01                       # m off the arm's line that we accept (before extending)
@@ -653,11 +653,14 @@ def survey(ctx: Ctx, v):
     r.clear_obstacle_map()              # fresh: people who walked by earlier aren't still in the way
     ctx.track = False
     try:
+        # quick jumps between still looks (depth is blurred while the head moves too): a 3 x 2 grid
+        # around the bottle, in a snake order so no jump is long
         pan0, tilt0 = r.joint("head_pan"), r.joint("head_tilt")
-        for dt in (0.0, -0.3):
-            for dp in (-0.5, -0.25, 0.0, 0.25, 0.5):
-                r.move("head_pan", pan0 + dp, 2.0)
-                r.move("head_tilt", tilt0 + dt, 2.0)
+        for k, dt in enumerate((0.0, -0.35)):
+            for dp in ((-0.5, 0.0, 0.5) if k == 0 else (0.5, 0.0, -0.5)):
+                pan = min(max(pan0 + dp, HEAD_PAN[0] + 0.05), HEAD_PAN[1] - 0.05)
+                r.move("head_pan", pan, c.saccade_speed)
+                r.move("head_tilt", tilt0 + dt, c.saccade_speed)
                 yield from ctx.settle(4.0)
                 yield from ctx.pause(c.survey_dwell)
     finally:
