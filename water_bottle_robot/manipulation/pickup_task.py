@@ -61,10 +61,11 @@ class PickupConfig:
     saccade_speed: float = 2.0                   # rad/s, head pan/tilt between views
     look_dwell: float = 0.35                     # s holding still at each view (~5 frames at 15 Hz)
     look_step: float = 0.6                       # rad between views (the head camera is ~0.73 rad wide)
-    look_window: tuple = (-1.75, 1.6)            # rad of head pan the glance covers without turning the body:
-                                                 # the front ~190 deg. Further round, the lift's rail blocks the
-                                                 # head's view (on the robot it hid the bottle): the base turns
-                                                 # ~180 deg for the back instead
+    look_window: tuple = (-3.2, 0.1)             # rad of head pan the glance covers without turning the body:
+                                                 # ~190 deg on the arm's side (-pi/2 = along the arm), where a
+                                                 # bottle can be reached without turning. The base turns ~180 deg
+                                                 # for the other side. The head starts straight ahead (pan 0, one
+                                                 # end of this), so it sweeps once across
     look_tilts: tuple = (-0.45, -0.85)           # rad: table tops 0.3 m .. the horizon first; near/low only then
     body_turn: str = "discrete"                  # discrete: turn ~180 deg, then glance (simple; the default).
                                                  # stabilized: the base turns steadily while the head holds its
@@ -273,11 +274,12 @@ def _look(ctx, pan, tilt, rejected, seen):
     return False
 
 
-def _glance(ctx, tilt, rejected, seen):
-    """Look across the head's window without moving the base: from where the head points to the
-    nearer end, then the other side; views already covered (in the world) are skipped."""
+def _glance(ctx, tilt, rejected, seen, window=None):
+    """Look across the head's window (default cfg.look_window) without moving the base: from where
+    the head points to the nearer end, then the other side; views already covered (in the world)
+    are skipped."""
     r, c = ctx.robot, ctx.cfg
-    lo, hi = c.look_window
+    lo, hi = window or c.look_window
     n = max(1, int(math.ceil((hi - lo) / c.look_step)))
     pans = list(np.linspace(lo, hi, n + 1))
     here = r.joint("head_pan")
@@ -361,6 +363,26 @@ def _box_radius(box):
     return max(math.hypot(a, b) for a in (x0, x1) for b in (y0, y1))
 
 
+def _hit_cells(grid, x, y, yaw, margin=0.04):
+    """Obstacle cells (odom x, y, high?) the robot would overlap at pose (x, y, yaw), nearest first:
+    the base footprint against every obstacle, the stowed gripper (ARM_BOX) against high ones."""
+    from water_bottle_robot.perception.occupancy import ARM_BOX, FOOTPRINT
+    out = []
+    c, s = math.cos(yaw), math.sin(yaw)
+    pad = grid.res / 2 + margin
+    for occ, box, high in ((grid.occupied(), FOOTPRINT, False), (grid.occupied_high(), ARM_BOX, True)):
+        ij = np.argwhere(occ)
+        if not len(ij):
+            continue
+        pts = grid.origin + (ij + 0.5) * grid.res
+        dx, dy = pts[:, 0] - x, pts[:, 1] - y
+        bx, by = c * dx + s * dy, -s * dx + c * dy           # in the frame of the robot at that pose
+        inside = (bx >= box[0] - pad) & (bx <= box[1] + pad) & (by >= box[2] - pad) & (by <= box[3] + pad)
+        out += [(float(px), float(py), high) for px, py in pts[inside]]
+    out.sort(key=lambda q: math.hypot(q[0] - x, q[1] - y))
+    return out
+
+
 def _clear_angle(grid, x, y, yaw, angle, step=math.radians(5)):
     """How far (rad, same sign as angle) the robot can turn in place from yaw before its footprint
     (base, and the stowed gripper against high obstacles) would hit the map."""
@@ -394,9 +416,24 @@ def _clear_turn(ctx, turn, tilt):
         r.send()
         yield from ctx.pause(1.5)                    # a look, and a fresh map (published at 1 Hz)
         grid = r.obstacle_map() or grid
-    best = max((_clear_angle(grid, x, y, yaw, a) for a in (turn, -turn)), key=abs)
+    ways = [_clear_angle(grid, x, y, yaw, a) for a in (turn, -turn)]
+    best = max(ways, key=abs)
     if abs(best) >= abs(turn) - 1e-6:
         return best
+    # what stops each direction, in the base frame (the 3 nearest cells only hid the real blocker)
+    why = []
+    cs, sn = math.cos(yaw), math.sin(yaw)
+    for a, got in zip((turn, -turn), ways):
+        step = math.radians(5) * (1 if a > 0 else -1)
+        hits = _hit_cells(grid, x, y, yaw + got + step)
+        side = "left" if a > 0 else "right"
+        how = f"can't turn {side} at all" if abs(got) < math.radians(1) else f"{side} only {math.degrees(got):+.0f} deg"
+        why.append(f"{how}, stopped by "
+                   + (", ".join(f"{cs * (hx - x) + sn * (hy - y):+.2f},{-sn * (hx - x) + cs * (hy - y):+.2f}"
+                                f"{' (high)' if hi else ''}" for hx, hy, hi in hits[:3]) or "nothing found"))
+    ctx.note("TURN_BLOCKED", "; ".join(why) + " (m, base frame now)")
+    if hasattr(r, "save_map"):
+        r.save_map("turn_blocked")
     blk = _turn_blockers(grid, x, y)
     cs, sn = math.cos(yaw), math.sin(yaw)
     where = "; ".join(f"{cs * (q[0] - x) + sn * (q[1] - y):+.2f}, {-sn * (q[0] - x) + cs * (q[1] - y):+.2f}"
@@ -412,11 +449,12 @@ def search_look(ctx: Ctx):
     """Find the bottle the way a person looks around:
       1. head straight ahead at the search tilt (wherever it was left: a previous run left it
          looking at the floor or the robot itself), then one still look there
-      2. glance across the front ~190 deg with the head (nearer side first): quick jumps between
-         still looks (_glance), the base still. Not further round: the lift's rail is in the way
-      3. turn the body ~180 deg (toward the side the head ended on) for the back; with velocity
-         control the head holds its gaze while the base turns and jumps ahead between looks;
-         then glance again at the views not covered yet
+      2. glance across ~190 deg on the arm's side (look_window) with the head: quick jumps
+         between still looks (_glance), the base still
+      3. turn the body ~180 deg (toward the side the head ended on) for the other side; with
+         velocity control the head holds its gaze while the base turns and jumps ahead between
+         looks; then glance again at the views not covered yet. If the turn is blocked, the head
+         covers the rest of its own range instead
       4. only then the lower tilt row (near / floor)
     Every sighting is debounced (_confirm) before it counts."""
     r, c = ctx.robot, ctx.cfg
@@ -451,6 +489,11 @@ def search_look(ctx: Ctx):
             turn = sgn * math.pi
             turn = yield from _clear_turn(ctx, turn, tilt)
             if turn is None:
+                # can't turn: the head covers the rest of its own range instead (all but ~30 deg
+                # behind; the lift may hide some of it), better than not looking there at all
+                for win in ((hi, HEAD_PAN[1] - 0.05), (HEAD_PAN[0] + 0.05, lo)):
+                    if win[1] - win[0] > 0.1 and (yield from _glance(ctx, tilt, rejected, seen, win)):
+                        return _found(ctx, f"(head only, tilt {tilt:.2f})")
                 continue
             ctx.note("SEARCH_TURN", f"turning {math.degrees(turn):+.0f} deg "
                                     f"({'gaze held while turning' if stabilized else 'then a glance'})")

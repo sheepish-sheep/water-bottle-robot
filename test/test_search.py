@@ -284,3 +284,27 @@ def test_the_search_starts_with_the_head_straight_ahead():
     assert found and t < 4.0, (t, res.log)
     assert any(n == "FOUND" and "straight ahead" in s for n, s in res.log)
     assert r.j["head_tilt"] == pytest.approx(-0.45, abs=0.06)
+
+
+def test_the_arm_side_is_searched_without_turning_the_base():
+    # the head's window is the ~190 deg on the arm's side (right): a bottle there needs no turn,
+    # one on the left does
+    for deg in (-30, -90, -150):
+        r = RealisticRobot(_at(deg))
+        found, t, res = _search_time(r, "look")
+        assert found and not [m for m in r.base_moves if m[0] == "turn"], (deg, res.log)
+    r = RealisticRobot(_at(90))
+    found, t, res = _search_time(r, "look")
+    assert found and [m for m in r.base_moves if m[0] == "turn"], res.log
+
+
+def test_boxed_in_the_head_covers_the_rest_of_its_range_and_says_what_blocks():
+    # robot 3061, 2026-12-05: every turn was refused and the log named only the 3 nearest cells
+    # (none of which blocked the far direction). Now each direction's blocker is logged, and the
+    # head still looks at the side the base couldn't turn to (front-left here)
+    r = MappedRobot(_at(60), stays=[(-0.3, 0.45), (-0.3, -0.5), (0.35, 0.0)])
+    found, t, res = _search_time(r, "look")
+    assert found and any(n == "FOUND" and "head only" in s for n, s in res.log), res.log
+    blocked = [s for n, s in res.log if n == "TURN_BLOCKED"]
+    assert blocked and "left" in blocked[0] and "right" in blocked[0] and blocked[0].count("stopped by") == 2
+    assert "nothing found" not in blocked[0], blocked[0]

@@ -133,6 +133,23 @@ class RosPickupRobot(RosRobot, PickupRobot):
         with self._lock:
             return self.grid
 
+    def save_map(self, tag):
+        """The obstacle map and the base pose, to the log directory (for looking at it afterwards:
+        ros2 run water_bottle_robot show_map)."""
+        import os
+        from water_bottle_robot.manipulation.handoff_real import LOG_DIR
+        g = self.obstacle_map()
+        if g is None:
+            return None
+        path = os.path.join(LOG_DIR, time.strftime(f"map_%Y%m%d_%H%M%S_{tag}.npz"))
+        try:
+            np.savez_compressed(path, occupied=g.occupied(), occupied_high=g.occupied_high(),
+                                origin=g.origin, res=g.res, pose=np.array(self.base_pose()))
+        except Exception as e:                   # diagnostics must never stop a run
+            print("saving the map:", e)
+            return None
+        return path
+
     def send(self):
         self.flush()
 
