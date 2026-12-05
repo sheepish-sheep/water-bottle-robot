@@ -48,7 +48,7 @@ def export(model, imgsz, fmt, int8, out_dir):
 
 def grab_frame(topic, timeout=10.0):
     import rclpy
-    from cv_bridge import CvBridge
+    from water_bottle_robot.perception.ros_image import ImageBridge as CvBridge
     from rclpy.qos import QoSProfile, ReliabilityPolicy
     from sensor_msgs.msg import Image
     rclpy.init()

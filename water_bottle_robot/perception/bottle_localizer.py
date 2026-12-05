@@ -95,7 +95,7 @@ def main(argv=None):
     import rclpy.duration
     import rclpy.time
     import tf2_ros
-    from cv_bridge import CvBridge
+    from water_bottle_robot.perception.ros_image import ImageBridge as CvBridge
     from geometry_msgs.msg import PoseWithCovarianceStamped
     from rclpy.node import Node
     from rclpy.qos import QoSProfile, ReliabilityPolicy
