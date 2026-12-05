@@ -38,7 +38,8 @@ check() {
     if [[ -n "$r" ]]; then printf "  %-42s %6s Hz\n" "$t" "$r"; else printf "  %-42s MISSING\n" "$t"; ok=0; fi
   done
   echo "== odom (needs broadcast_odom_tf:=True)"
-  if timeout 5 ros2 run tf2_ros tf2_echo odom base_link 2>/dev/null | grep -q Translation; then echo "  ok"
+  # tf2_echo takes 2-5 s to start on the robot with the cameras running: give it 15
+  if timeout 15 ros2 run tf2_ros tf2_echo odom base_link 2>/dev/null | grep -q -m1 Translation; then echo "  ok"
   else echo "  MISSING: start the driver with broadcast_odom_tf:=True (pickup_robot.launch.py does)"; ok=0; fi
   echo "== homed / run-stop"
   echo "  homed:      $(timeout 4 ros2 topic echo --once /is_homed 2>/dev/null | grep data | awk '{print $2}')"
@@ -50,7 +51,7 @@ import json, sys, ast
 raw = sys.stdin.read().strip()
 if not raw: print('  no /bottle/state'); sys.exit()
 s = json.loads(ast.literal_eval(raw) if raw[0] in '\'\"' else raw)
-print('  frame    ', s.get('frame'), '| seen:', s.get('seen'))
+print('  frame    ', s.get('frame'), '| seen:', s.get('seen'), '' if s.get('seen') else '(fine if no bottle is in view; not part of the check)')
 if s.get('seen'):
     print('  position ', [round(v, 3) for v in s['position']], 'm (odom)')
     print('  sigma    ', [round(s['cov'][i][i] ** 0.5 * 100, 1) for i in range(3)], 'cm')
