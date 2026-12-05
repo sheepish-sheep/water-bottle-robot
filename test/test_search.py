@@ -92,7 +92,7 @@ def test_look_finds_the_bottle_all_around(deg):
     r = RealisticRobot(_at(deg))
     found, t, res = _search_time(r, "look")
     assert found, res.log[-4:]
-    assert t < 15.0, (deg, t)
+    assert t < 20.0, (deg, t)          # the slow, smooth head (0.8 rad/s, 0.6 s looks): ~18 s worst
     pans = np.array(r.pans)
     assert pans.min() >= -4.04 and pans.max() <= 1.73          # never past the head's cable limits
     assert r.max_cam_rate_at_detection <= BLUR
@@ -160,12 +160,12 @@ def test_the_head_agreeing_with_a_gripper_camera_sighting_confirms_it():
     assert t < 3.0
 
 
-def _person_map(*spots):
-    """An obstacle map with a person-sized column (0.3 m square, up to 1.7 m) at each spot (odom)."""
+def _person_map(*spots, r=0.15):
+    """An obstacle map with a column (default person-sized: 0.3 m square, up to 1.7 m) at each spot (odom)."""
     from water_bottle_robot.perception.occupancy import LocalMap
     g = LocalMap(center=(0.0, 0.0))
     for x, y in spots:
-        xs, ys, zs = np.meshgrid(np.arange(x - 0.15, x + 0.15, 0.02), np.arange(y - 0.15, y + 0.15, 0.02),
+        xs, ys, zs = np.meshgrid(np.arange(x - r, x + r, 0.02), np.arange(y - r, y + r, 0.02),
                                  np.arange(0.1, 1.7, 0.05))
         for _ in range(3):
             g.add_points(np.stack([xs.ravel(), ys.ravel(), zs.ravel()], 1))
@@ -284,3 +284,214 @@ def test_the_search_starts_with_the_head_straight_ahead():
     assert found and t < 4.0, (t, res.log)
     assert any(n == "FOUND" and "straight ahead" in s for n, s in res.log)
     assert r.j["head_tilt"] == pytest.approx(-0.45, abs=0.06)
+
+
+def test_the_arm_side_is_searched_without_turning_the_base():
+    # the head's window is the ~190 deg on the arm's side (right): a bottle there needs no turn,
+    # one on the left does
+    for deg in (-30, -90, -150):
+        r = RealisticRobot(_at(deg))
+        found, t, res = _search_time(r, "look")
+        assert found and not [m for m in r.base_moves if m[0] == "turn"], (deg, res.log)
+    r = RealisticRobot(_at(90))
+    found, t, res = _search_time(r, "look")
+    assert found and [m for m in r.base_moves if m[0] == "turn"], res.log
+
+
+def test_boxed_in_the_head_covers_the_rest_of_its_range_and_says_what_blocks():
+    # robot 3061, 2026-12-05: every turn was refused and the log named only the 3 nearest cells
+    # (none of which blocked the far direction). Now each direction's blocker is logged, and the
+    # head still looks at the side the base couldn't turn to (front-left here)
+    r = MappedRobot(_at(60), stays=[(-0.3, 0.45), (-0.3, -0.5), (0.35, 0.0)])
+    found, t, res = _search_time(r, "look")
+    assert found and any(n == "FOUND" and "head only" in s for n, s in res.log), res.log
+    blocked = [s for n, s in res.log if n == "TURN_BLOCKED"]
+    assert blocked and "left" in blocked[0] and "right" in blocked[0] and blocked[0].count("stopped by") == 2
+    assert "nothing found" not in blocked[0], blocked[0]
+
+
+class TiltLog(MappedRobot):
+    def move(self, joint, target, speed):
+        super().move(joint, target, speed)
+        if joint == "head_tilt":
+            self.tilt_cmds = getattr(self, "tilt_cmds", []) + [float(target)]
+
+    def look_at(self, point_base, speed=1.0):
+        super().look_at(point_base, speed)
+        p = np.asarray(point_base, float)
+        self.tilt_cmds = getattr(self, "tilt_cmds", []) + [math.atan2(p[2] - 1.25, math.hypot(p[0], p[1]))]
+
+
+@pytest.mark.parametrize("deg", [0, -90, 90, 180])
+def test_the_search_never_looks_down(deg):
+    # robot 3061: looking down only found the robot and the floor next to it (false sightings).
+    # A boxed-in run too (it used to look down at whatever blocked the turn)
+    for stays in ((), [(-0.3, 0.45), (-0.3, -0.5), (0.35, 0.0)]):
+        r = TiltLog(_at(deg, dist=0.9), stays=stays)
+        r.j["head_tilt"] = -1.2                       # left looking down by an earlier run
+        _search_time(r, "look")
+        assert min(r.tilt_cmds) >= -0.6 - 1e-6, (deg, min(r.tilt_cmds))
+
+
+def test_specks_at_the_robots_own_corner_dont_block_the_turn():
+    # robot 3061: cells at the base's back-right corner (-0.30, -0.21) -- the robot itself, just
+    # outside the self-erase disk -- refused every turn both ways
+    r = MappedRobot(_at(90), stays=[(-0.30, -0.21)])
+    r.obstacle_map = lambda: _person_map((-0.30, -0.21), r=0.03)
+    found, t, res = _search_time(r, "look")
+    names = [n for n, _ in res.log]
+    assert found and "NO_TURN" not in names, res.log
+
+
+def test_the_localizer_erases_the_whole_base_corners_included():
+    from water_bottle_robot.perception.occupancy import FOOTPRINT
+    g = _person_map((-0.30, -0.26), (0.0, -0.28), (0.8, 0.0), r=0.02)
+    g.clear_box(0.0, 0.0, 0.0, FOOTPRINT, 0.06)
+    occ = g.occupied()
+    cell = lambda x, y: occ[g.cell(x, y)]
+    assert not cell(-0.30, -0.26) and not cell(0.0, -0.28)       # the corner and the side: gone
+    assert cell(0.8, 0.0)                                        # a real obstacle 0.8 m ahead: kept
+
+
+class DriftingTrackRobot(RealisticRobot):
+    """The fused estimate is 0.25 m off at the instant the confirm takes its reference (the one
+    sample with the head just stopped), right before and after; the head camera's own
+    measurements are right throughout. Robot 3061: a sighting seen 18 more times in 1.4 s was
+    rejected -- never within 12 cm of the reference."""
+
+    def bottle(self):
+        import inspect
+        v = super().bottle()
+        if v is None:
+            return v
+        caller = inspect.stack()[1]
+        if caller.function == "_confirm":
+            self._confirm_calls = getattr(self, "_confirm_calls", 0) + 1
+            if self._confirm_calls == 2:          # 1: the first sighting, 2: the reference
+                v.position = v.position + np.array([0.25, 0.0, 0.0])
+        return v
+
+
+def test_a_bottle_seen_every_frame_is_confirmed_though_the_reference_was_an_outlier():
+    r = DriftingTrackRobot(_at(-60, dist=1.4))
+    found, t, res = _search_time(r, "look")
+    assert found and not any(n == "REJECT" for n, _ in res.log), res.log
+
+
+def test_the_head_stays_locked_on_the_bottle_through_a_turn_it_cant_see_it_in():
+    # robot 3061: the head followed the bottle only while it was reported; a turn slid it out of
+    # view, the head stayed put, and the bottle was "lost while driving"
+    from water_bottle_robot.manipulation.handoff_controller import Result
+    from water_bottle_robot.manipulation.pickup_task import Ctx, PickupConfig
+    r = RealisticRobot(_at(-90, dist=1.0))
+    ctx = Ctx(r, PickupConfig(), Result())
+    ctx.lock = np.array([0.0, -1.0, 0.85])          # where it was seen (odom)
+    r.visible = False                                 # out of view / not reported from here on
+    r.pose[2] = math.radians(-40)                     # the base turned 40 deg toward it
+    ctx.aim()
+    assert r.targets["head_pan"] == pytest.approx(math.radians(-50), abs=0.02)   # still on it
+
+
+class LidarRobot(MappedRobot):
+    """MappedRobot plus a base lidar: scan_points() is a ring of points around each of `lidar`
+    (odom), as a live scan sees them."""
+
+    def __init__(self, bottle, lidar=(), **kw):
+        super().__init__(bottle, **kw)
+        self.lidar = list(lidar)
+
+    def scan_points(self):
+        a = np.linspace(0, 2 * math.pi, 24, endpoint=False)
+        pts = [np.stack([x + 0.12 * np.cos(a), y + 0.12 * np.sin(a)], 1) for x, y in self.lidar]
+        return np.concatenate(pts) if pts else np.zeros((0, 2))
+
+
+def test_the_lidar_overrules_stale_map_specks_behind_the_base():
+    # robot 3061: the head's map had low specks 8-13 cm behind the base (where the mast hides the
+    # view) and they stopped every turn; the lidar sees nothing there, so it turns
+    specks = [(-0.36, -0.15), (-0.34, 0.19), (-0.41, -0.04)]
+    r = LidarRobot(_at(90), lidar=[])
+    r.obstacle_map = lambda: _person_map(*specks, r=0.02)
+    found, t, res = _search_time(r, "look")
+    names = [n for n, _ in res.log]
+    assert found and "NO_TURN" not in names and "TURN_BLOCKED" not in names, res.log
+    # ...while without a lidar the same map refuses the turn
+    r2 = MappedRobot(_at(90))
+    r2.obstacle_map = lambda: _person_map(*specks, r=0.02)
+    _, _, res2 = _search_time(r2, "look")
+    assert "TURN_BLOCKED" in [n for n, _ in res2.log]
+
+
+def test_a_real_obstacle_the_lidar_sees_still_stops_the_turn():
+    r = LidarRobot(_at(120), lidar=[(-0.45, -0.30), (-0.45, 0.30), (0.40, 0.0)])
+    r.obstacle_map = lambda: _person_map((5.0, 5.0), r=0.02)        # nothing near on the head's map
+    found, t, res = _search_time(r, "look")
+    blocked = [s for n, s in res.log if n == "TURN_BLOCKED"]
+    assert blocked and "lidar" in blocked[0], res.log
+
+
+def test_tall_obstacles_still_guard_the_gripper_when_the_lidar_is_clear():
+    # the lidar's one plane at ~0.2 m can't see a shelf at arm height: the head's high layer can
+    r = LidarRobot(_at(120), lidar=[])
+    # a person-height column behind-right: clockwise would swing the stowed gripper into it
+    r.obstacle_map = lambda: _person_map((-0.40, -0.45))
+    found, t, res = _search_time(r, "look")
+    turns = [m[1] for m in r.base_moves if m[0] == "turn"]
+    assert turns and all(a > 0 for a in turns), (res.log, turns)    # anticlockwise only
+    assert found
+
+
+def test_with_the_map_blocked_the_lidar_decides_the_straight_drive():
+    # robot 3061: the head's map showed no route to the bottle and the pickup gave up; now the
+    # straight way is taken if the live lidar shows it clear (turning to face it, then the strip)
+    from water_bottle_robot.manipulation.handoff_controller import Result
+    from water_bottle_robot.manipulation.pickup_task import Ctx, PickupConfig, _straight_clear
+    p, drive = np.array([1.2, -0.9, 0.88]), 0.8
+    far = lambda: _person_map((5.0, 5.0), r=0.02)                    # noqa: E731
+    clear = LidarRobot(tuple(p), lidar=[(-1.5, 1.5)])
+    clear.obstacle_map = far
+    assert _straight_clear(Ctx(clear, PickupConfig(), Result()), p, drive)
+    in_the_way = LidarRobot(tuple(p), lidar=[(0.55, -0.42)])         # a chair leg on the way
+    in_the_way.obstacle_map = far
+    assert not _straight_clear(Ctx(in_the_way, PickupConfig(), Result()), p, drive)
+    no_lidar = MappedRobot(tuple(p))
+    no_lidar.obstacle_map = far
+    assert not _straight_clear(Ctx(no_lidar, PickupConfig(), Result()), p, drive)
+
+
+class VeryFlakyRobot(FlakyRobot):
+    """A bottle ~1.9 m away the detector catches only every 1.5 s: longer than the confirm window,
+    so the first sighting is rejected (the MuJoCo sim's trial 4: seen once, search over)."""
+    every = 1.5
+
+
+def test_a_far_bottle_rejected_once_is_found_by_the_second_look():
+    r = VeryFlakyRobot(_at(-60, dist=1.9))
+    found, t, res = _search_time(r, "look")
+    names = [n for n, _ in res.log]
+    assert found and "REJECT" in names and "SECOND_LOOK" in names, res.log
+    assert any(n == "FOUND" and "second look" in s for n, s in res.log)
+
+
+class OneOffRobot(RealisticRobot):
+    """No bottle anywhere; the detector fires once on something at one spot and never again."""
+
+    def __init__(self, **kw):
+        super().__init__(_at(0, dist=9.0), visible=False, **kw)
+
+    def bottle(self):
+        from water_bottle_robot.manipulation.robot_api import BottleView
+        if not getattr(self, "_fired", False) and abs(self.j["head_pan"] + 1.0) < 0.2:
+            self._fired = True
+            self._fake_until = self.t + 0.1
+        if self.t < getattr(self, "_fake_until", -1.0):
+            p = self.to_base(np.array([0.8, -1.2, 0.9]))
+            return BottleView(p, np.eye(3) * 0.03 ** 2, 0.0, {"head": 0.0}, 1, self.gen)
+        return None
+
+
+def test_a_one_off_false_sighting_isnt_accepted_on_the_second_look():
+    r = OneOffRobot()
+    found, t, res = _search_time(r, "look")
+    names = [n for n, _ in res.log]
+    assert not found and "REJECT" in names and "SECOND_LOOK" in names, res.log

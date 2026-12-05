@@ -29,6 +29,7 @@ import threading
 import time
 
 from water_bottle_robot.manipulation.handoff_controller import RobotInterface
+from water_bottle_robot.manipulation.robot_defaults import CLOSE_PCT, OPEN_PCT
 from water_bottle_robot.manipulation.handoff_real import (
     LOG_COLUMNS, Abort, add_handoff_args, confirm, hand_over_if_holding, new_log, plan_from_args, run)
 
@@ -47,9 +48,9 @@ class RosRobot(RobotInterface):
     # "Open" asks for wider than any gripper opens; stretch_driver clips gripper goals to the
     # robot's own range (fail_out_of_range_goal is off by default), so this means fully open.
     # The textbook 50 pct opens our robot only part way: it reads ~290-330 pct fully open.
-    OPEN_PCT = 1000.0
+    OPEN_PCT = OPEN_PCT
 
-    def __init__(self, node, spot, close_pct=-80.0, holding_pct=None, tug_sign=1.0, log=None,
+    def __init__(self, node, spot, close_pct=CLOSE_PCT, holding_pct=None, tug_sign=1.0, log=None,
                  gripper_speed=None, open_pct=None):
         from hello_helpers.gripper_conversion import GripperConversion
         self.conv = conv = GripperConversion()

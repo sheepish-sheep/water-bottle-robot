@@ -62,22 +62,31 @@ yolo11n at 320.
 The fixed-spot handoff only reached to a spot you measured. Now:
 
 1. **Search (`search_look`):** how a person looks around. The head first faces straight ahead at the search tilt (wherever a previous run left it), one still look there; then
-   fast head jumps (2 rad/s) between still looks 0.35 s long, nearer side first
-   (the camera blurs above ~0.2 rad/s, so a slow sweep was the bottleneck), across the front
-   ~190° only (pan −1.75 to +1.6 rad): further round, the lift's rail blocks the head's view
-   (on the robot it hid the bottle). Then the base turns ~180° (toward the side the head ended
-   on) with the head still, and the head glances again at the views it hasn't covered. The turn
-   is checked on the obstacle map along the arc it sweeps; if blocked, the head looks at the
-   blocker first (a person who left is cleared), then it turns the clearer way as far as is
-   clear. One tilt row (−0.45 rad) covers tables of every common height; a lower row comes
-   only after that. A sighting must keep being seen (3 more measurements at the same spot,
+   smooth head moves (0.8 rad/s) between still looks 0.6 s long, nearer side first
+   (the camera blurs above ~0.2 rad/s, and faster jumps left the real robot's frames shaky), across the ~190°
+   on the arm's side (pan −3.2 to +0.1 rad, centred on the arm), where a bottle can be reached
+   without turning. Then the base turns ~180° (toward the side the head ended on) with the head
+   still, and the head glances again at the views it hasn't covered. The turn is checked along the
+   arc it sweeps: the base against the base lidar (`/scan_filtered`, all around and live;
+   the head's map without it, which is blind right behind the base), the stowed gripper
+   against tall obstacles on the head's map (the lidar's single plane at ~0.2 m can't see them); if blocked, it waits a moment for fresh data (a
+   person walking past), then it turns the clearer way as far as is clear. If neither
+   way is clear, the log says what stops each direction (`TURN_BLOCKED`), the map is saved
+   (`map_*_turn_blocked.npz` in the log directory) and the head covers the rest of its own
+   range instead (all but ~30° behind-left). One tilt row (−0.45 rad) covers tables of every common height, and the head never tilts
+   below −0.6 rad while searching: lower, it only saw the robot and the floor beside it (false
+   sightings). A low sighting is centred only as far as that allows. A sighting must keep being seen (3 more measurements at the same spot,
    measured with the head still on it, within 1.2 s, stretched up to 3.6 s while it keeps
    showing, or both cameras agreeing) before it counts. On the timed fake robot (one camera
-   frame per step, nothing detected above 0.2 rad/s): 0.3–13 s to find a bottle anywhere
-   around, mean 7.3 s (the old continuous sweep: ~27 s) (`test/test_search.py`). A
+   frame per step, nothing detected above 0.2 rad/s): 0.3–6 s on the arm's side, 15–18 s on the
+   other side, mean 10 s (the old continuous sweep: ~27 s) (`test/test_search.py`). A
    gaze-held turn (`body_turn="stabilized"`: the base turns steadily while the head
    counter-rotates) is available but off: with position goals at 10 Hz the head steps and
-   most frames blur.
+   most frames blur. Before turning away, and before giving up, each rejected spot gets a
+   second, 3 s look (a bottle ~2 m away that the detector only catches now and then looks like
+   a one-frame false positive in the 1.2 s window); two more agreeing head measurements there
+   count. From FOUND on, the head stays locked on the bottle's last known spot (odom) through
+   turns and drives, except while mapping.
 2. **Localize and place the base:** it waits for an estimate good to ~5 cm. If the
    bottle is already within comfortable reach (arm 0.22–0.38 m), it only turns. Otherwise
    it turns to face the bottle, drives, and turns to put the bottle on the arm's line.
@@ -100,7 +109,12 @@ The fixed-spot handoff only reached to a spot you measured. Now:
    curve is clear (the bottle is on the far side of the table), the old route takes over:
    turn, drive straight, turn, with one waypoint around the table. Robots without velocity
    control (the MuJoCo sim robot) always use that route. A bottle on the far side of a table is reached from the far side. If
-   nothing is clear, it stops and says so instead of pushing into the table. Long trips
+   the map shows nothing clear, the lidar decides: if the live scan shows turning to face the
+   bottle and the strip to it clear (and the map no tall obstacle in the gripper's way), it
+   drives straight; otherwise it stops and says so instead of pushing into the table.
+   **Not seen after the drive:** at the grasp pose the stowed gripper sits between the head and
+   the bottle, so the head often loses it right as it arrives. It goes on with the remembered
+   spot (`REMEMBERED`); the reach then needs the gripper camera to see it before closing. Long trips
    across a room still belong to Nav2.
    **Travel pose:** wrist straight out along the arm, arm in, lift high: the fingertips (or
    the held bottle's bottom) at 0.85 m, above table and counter tops. The wrist never folds
@@ -108,10 +122,14 @@ The fixed-spot handoff only reached to a spot you measured. Now:
    at that height; the obstacle map keeps a second layer of things above 0.80 m
    (`/bottle/obstacles_high`) and checks the gripper's box only against those, so the base may
    pass with the gripper over a table but not into a person or a shelf.
-3. **Closed-loop reach, one smooth motion:** with the arm still in, the base fixes the side
-   error and the lift goes to the grasp height. Then the arm extends **in one continuous
-   move** to 8 cm short of the bottle; every 0.25 s the target is updated from the fused
-   estimate, and the motion profile simply carries on toward the new target (no stopping).
+3. **Closed-loop reach, one smooth motion:** the reach acts on the gripper camera's own
+   measurements when it has them, else on the estimate taken before the arm moved: up close the
+   gripper hides part of the bottle from the head, and the head's estimate slid 11 cm on the
+   robot. Without a gripper-camera view yet, the arm first goes out to 15 cm short of the grasp
+   for one (`GRIPPER_LOOK`). Then the base fixes the side error and the lift goes to the grasp
+   height, and the arm extends **in one continuous move** to 8 cm short of the bottle; every
+   0.25 s the target is updated, and the motion profile simply carries on toward the new target
+   (no stopping).
    At the pre-grasp the gripper camera dominates the fusion (its uncertainty is much
    smaller); a correction happens there only if the bottle is over 1.5 cm off, then one slow
    final approach. (`<video>_motion.png` next to each sim video plots the arm and base
@@ -224,6 +242,15 @@ ros2 topic echo /bottle/state                                              #   w
 4. `--stop-after reach`: the arm goes to the grasp point with the gripper open, then
    pulls back without closing.
 5. The full pickup: `pickup_ros --bottle bottle.yaml`.
+6. Pickup, then hand it to a person: `pickup_ros --bottle bottle.yaml --handover`
+   (`scripts/robot_pickup.sh handover`). After the pickup it holds the bottle out to its right
+   at carrying height and lets go only when someone gives it a gentle pull. That's the handoff's
+   tug detection (`handoff_controller.give_bottle`): the threshold comes from the arm effort noise
+   measured while it holds still. If nobody takes it within 30 s (`--handover-timeout`), it keeps
+   the bottle. `scripts/robot_pickup.sh release` opens the gripper by hand at any point.
+
+The pickup and the handoff share the real-robot settings (gripper close target, tug detection)
+in `manipulation/robot_defaults.py`.
 
 The full checklist (making the bottle, the scene, each stage) is in [real_demo.md](real_demo.md).
 The bottle's size, band, markers and which camera tracks what are all in `config/bottle.yaml`;

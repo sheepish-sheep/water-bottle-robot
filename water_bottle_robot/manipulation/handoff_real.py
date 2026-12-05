@@ -33,6 +33,7 @@ import time
 
 from water_bottle_robot.manipulation.handoff_controller import (
     Kinematics, Limits, Result, RobotInterface, grasp_height, plan_reach, run_handoff)
+from water_bottle_robot.manipulation.robot_defaults import CLOSE_PCT, TUG_FORCE, real_robot_limits
 
 LOG_DIR = os.path.expanduser(os.environ.get("WBR_LOG_DIR", "~/ament_ws/artifacts/handoff_real"))
 
@@ -48,7 +49,7 @@ class StretchRobot(RobotInterface):
     TOL = {"lift": 0.01, "arm": 0.01, "wrist_yaw": 0.05, "wrist_pitch": 0.05, "wrist_roll": 0.05}
     STILL = {"lift": 0.005, "arm": 0.005}   # m/s; wrist joints use 0.05 rad/s
 
-    def __init__(self, robot, spot, close_pct=-80.0, holding_pct=None, tug_sign=1.0, log=None, open_pct=None):
+    def __init__(self, robot, spot, close_pct=CLOSE_PCT, holding_pct=None, tug_sign=1.0, log=None, open_pct=None):
         self.r = robot
         self.spot = spot
         self.close_pct, self.holding_pct, self.tug_sign = close_pct, holding_pct, tug_sign
@@ -201,15 +202,7 @@ def build_limits(args):
     lim = dataclasses.replace(
         lim, lift_speed=lim.lift_speed * s, arm_speed=lim.arm_speed * s,
         arm_approach_speed=lim.arm_approach_speed * s, wrist_speed=lim.wrist_speed * s)
-    # effort is in effort_pct on the real robot, not N. The tug threshold is set from the
-    # measured noise each time (handoff_controller.py); tug_force is only its floor.
-    # tug_quiet: the robot's still-arm effort jitters ~2 pct (measured), so "settled" is < 3.
-    # Our robot's measured jitter (std 2.2) is only ~4x smaller than a gentle pull (-8.8), so
-    # average over 0.5 s (a pull lasts that long anyway) and measure the noise for longer than
-    # the sim does. Checked against those numbers in test/test_handoff_real.py.
-    lim = dataclasses.replace(lim, tug_force=args.tug_threshold, tug_quiet=3.0,
-                              tug_hold=0.5, tug_noise_window=1.0)
-    return lim
+    return real_robot_limits(lim, args.tug_threshold)   # effort_pct tug settings (robot_defaults.py)
 
 
 def describe(spot, kin, lim):
@@ -228,16 +221,17 @@ def add_handoff_args(ap):
                          "The robot grasps 7 cm above it; at least 15 cm of bottle must stick out above the hand")
     ap.add_argument("--dry-run", action="store_true",
                     help="reach to the grasp point with the gripper open, hold 4 s, come back. No grasp")
-    ap.add_argument("--tug-threshold", type=float, default=3.0,
+    ap.add_argument("--tug-threshold", type=float, default=TUG_FORCE,
                     help="smallest arm effort change (effort_pct) that can count as a pull. The actual "
                          "threshold is set automatically from the noise measured while holding the bottle "
-                         "out; this is only a floor. Default 3")
+                         "out; this is only a floor. Default %(default)s")
     ap.add_argument("--tug-sign", type=float, default=1.0, choices=[1.0, -1.0],
                     help="+1 if pulling the gripper away from the robot makes arm effort go DOWN, -1 if UP "
                          "(handoff_real_check tug tells you)")
     ap.add_argument("--speed", type=float, default=0.5, help="fraction of the sim speeds (default 0.5)")
-    ap.add_argument("--close-pct", type=float, default=-80.0,
-                    help="gripper close target (stretch_body pct; -100 = hardest squeeze). Default -80")
+    ap.add_argument("--close-pct", type=float, default=CLOSE_PCT,
+                    help="gripper close target (pct; 0 = fingertips touching, -100 = hardest squeeze). "
+                         "Default %(default)s (robot_defaults.py)")
     ap.add_argument("--holding-pct", type=float, default=None,
                     help="gripper pct above which 'closed' means 'holding something'. Default: no check "
                          "(on our robot the fingers bend so much that closed-on-a-bottle and closed-on-nothing "
@@ -277,16 +271,14 @@ def confirm():
     return True
 
 
-def run(robot, kin, lim, dry_run, stow=False, align=False):
-    """Step the handoff state machine on `robot` (StretchRobot or the ROS one), printing each phase
-    with the gripper reading. The robot provides dt, check_safety(), sample(t), gripper_pct() and a
-    `phase` attribute."""
-    res = Result()
-    gen = run_handoff(robot, kin, lim, res, give_back=True, dry_run=dry_run, stow=stow, align=align)
+def step_task(robot, gen, res, extra=None):
+    """Step a task generator in real time on `robot`: check safety every step, print each log line
+    as it appears (plus extra(), if given), keep robot.phase current and log a sample. The robot
+    provides dt, check_safety(), sample(t) and a `phase` attribute."""
     t0, shown = time.time(), 0
 
     def show(name, note):
-        print(f"[{time.time() - t0:6.1f}s] {name} {note}  (gripper {robot.gripper_pct():.1f} pct)", flush=True)
+        print(f"[{time.time() - t0:6.1f}s] {name} {note}{extra() if extra else ''}", flush=True)
     for _ in gen:
         robot.check_safety()
         while shown < len(res.log):
@@ -297,6 +289,16 @@ def run(robot, kin, lim, dry_run, stow=False, align=False):
         time.sleep(robot.dt)
     for name, note in res.log[shown:]:
         show(name, note)
+    return res
+
+
+def run(robot, kin, lim, dry_run, stow=False, align=False):
+    """Step the handoff state machine on `robot` (StretchRobot or the ROS one), printing each phase
+    with the gripper reading. The robot provides dt, check_safety(), sample(t), gripper_pct() and a
+    `phase` attribute."""
+    res = Result()
+    step_task(robot, run_handoff(robot, kin, lim, res, give_back=True, dry_run=dry_run, stow=stow, align=align),
+              res, extra=lambda: f"  (gripper {robot.gripper_pct():.1f} pct)")
     print("\nRESULT:", "OK" if res.ok else f"FAILED in {res.phase}: {res.reason}")
     robot.finished_ok = res.ok   # a run that finished OK has nothing left in the gripper
     return res

@@ -16,6 +16,7 @@ pytest.importorskip("hello_helpers.gripper_conversion")
 
 from water_bottle_robot.manipulation import handoff_real, handoff_ros  # noqa: E402
 from water_bottle_robot.manipulation.handoff_controller import Kinematics, Limits  # noqa: E402
+from water_bottle_robot.manipulation.robot_defaults import CLOSE_PCT  # noqa: E402
 
 
 class Clock:
@@ -140,7 +141,7 @@ def test_gripper_targets_use_the_same_pct_units_as_stretch_body(clock):
     from hello_helpers.gripper_conversion import GripperConversion
     rr, _, _ = make(FakeNode())
     conv = GripperConversion()
-    assert rr.close_rad == pytest.approx(conv.robotis_to_finger(-80.0))       # default squeeze
+    assert rr.close_rad == pytest.approx(conv.robotis_to_finger(CLOSE_PCT))   # default squeeze (shared)
     assert rr.holding_rad is None                                            # no position check by default
     assert rr.open_rad > conv.robotis_to_finger(330.0)   # wider than our robot opens: the driver clips it
     rr2 = handoff_ros.RosRobot(FakeNode(), rr.spot, close_pct=-80.0, holding_pct=5.0)

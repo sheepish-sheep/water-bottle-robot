@@ -28,16 +28,11 @@ import time
 import numpy as np
 
 from water_bottle_robot.manipulation.handoff_controller import Result
-from water_bottle_robot.manipulation.handoff_real import Abort, new_log
+from water_bottle_robot.manipulation.handoff_real import Abort, new_log, step_task
 from water_bottle_robot.manipulation.handoff_ros import RosRobot, make_node, preflight, shutdown_ros
 from water_bottle_robot.manipulation.pickup_task import PickupConfig, pickup, release_open, release_stow
 from water_bottle_robot.manipulation.robot_api import BottleView, PickupRobot
-
-
-# Gripper close target for the bottle (stretch pct). -80 (the handoff's) crushed it: on 2026-12-05 the
-# fingers met the bottle at ~0.6 rad and the motor kept driving to -0.28 rad (the empty-close angle)
-# at effort ~-73; once holding, the driver backs off to ~-12 and the lift still held.
-CLOSE_PCT = -20.0
+from water_bottle_robot.manipulation.robot_defaults import CLOSE_PCT, TUG_FORCE, real_robot_limits
 
 
 def yaw_of(q):
@@ -51,8 +46,9 @@ class RosPickupRobot(RosRobot, PickupRobot):
     HEAD = ("head_pan", "head_tilt")
     STATE_MAX_AGE = 0.5          # s: /bottle/state older than this = localizer not running
 
-    def __init__(self, node, close_pct=CLOSE_PCT, holding_pct=None, log=None, gripper_speed=None, open_pct=None):
-        super().__init__(node, spot=None, close_pct=close_pct, holding_pct=holding_pct, log=log,
+    def __init__(self, node, close_pct=CLOSE_PCT, holding_pct=None, log=None, gripper_speed=None, open_pct=None,
+                 tug_sign=1.0):
+        super().__init__(node, spot=None, close_pct=close_pct, holding_pct=holding_pct, tug_sign=tug_sign, log=log,
                          gripper_speed=gripper_speed, open_pct=open_pct)
         self.state, self.state_t = None, 0.0
         self.reset_client = None
@@ -61,6 +57,7 @@ class RosPickupRobot(RosRobot, PickupRobot):
         self._map_high = None      # /bottle/obstacles_high, paired with the next /bottle/obstacles
         self._meas = {}            # camera -> [(t, frame, position)]: its own measurements (grasp check)
         self.driver_mode = None    # stretch_driver's /mode (position / navigation / runstopped ...)
+        self._scan = None          # (receive time, LaserScan) from the base lidar
 
     # --- the localizer ---
     def enable_localizer(self):
@@ -73,6 +70,36 @@ class RosPickupRobot(RosRobot, PickupRobot):
         self.node.create_subscription(OccupancyGrid, "/bottle/obstacles", self.on_map, 1)
         self.reset_client = self.node.create_client(Trigger, "/bottle/reset")
         self.clear_map_client = self.node.create_client(Trigger, "/bottle/clear_map")
+
+    # --- the base lidar (turn checks) ---
+    SCAN_MAX_AGE = 0.5           # s: an older scan isn't used (the head's map is, instead)
+
+    def enable_lidar(self, topic="/scan_filtered"):
+        """stretch_core's rplidar.launch.py: /scan_filtered has the robot's own mast and body
+        filtered out (stretch_core's laser_filter_params.yaml)."""
+        from rclpy.qos import qos_profile_sensor_data
+        from sensor_msgs.msg import LaserScan
+        self.node.create_subscription(LaserScan, topic, lambda m: setattr(self, "_scan", (time.time(), m)),
+                                      qos_profile_sensor_data)
+
+    def scan_points(self):
+        """The latest lidar scan as odom (x, y) points (N x 2), or None if there's no fresh one."""
+        sc = self._scan
+        if sc is None or time.time() - sc[0] > self.SCAN_MAX_AGE:
+            return None
+        m = sc[1]
+        r = np.asarray(m.ranges, float)
+        a = m.angle_min + np.arange(len(r)) * m.angle_increment
+        ok = np.isfinite(r) & (r > max(m.range_min, 0.05)) & (r < min(m.range_max, 3.0))
+        try:
+            tf = self._tf("odom", m.header.frame_id)
+        except Exception:
+            return None
+        from water_bottle_robot.perception.bottle_localizer import quat_to_R
+        q, tr = tf.transform.rotation, tf.transform.translation
+        R = quat_to_R(q.x, q.y, q.z, q.w)
+        p = np.stack([r[ok] * np.cos(a[ok]), r[ok] * np.sin(a[ok]), np.zeros(int(ok.sum()))], 1)
+        return (p @ R.T + np.array([tr.x, tr.y, tr.z]))[:, :2]
 
     def on_state(self, msg):
         st = json.loads(msg.data)
@@ -117,9 +144,17 @@ class RosPickupRobot(RosRobot, PickupRobot):
 
     def sample(self, t):
         if self.log:
+            with self._lock:
+                s = self.state or {}
+            seen = bool(s.get("seen"))
+            pos = s.get("position") if seen else None
             self.log.writerow([f"{t:.2f}", self.phase, f"{self.joint('lift'):.4f}", f"{self.joint('arm'):.4f}",
                                f"{self.joint('wrist_yaw'):.3f}", f"{self.finger():.3f}",
-                               f"{self._js('wrist_extension')[2]:.2f}", f"{self._js(self.GRIPPER)[2]:.2f}"])
+                               f"{self._js('wrist_extension')[2]:.2f}", f"{self._js(self.GRIPPER)[2]:.2f}",
+                               f"{self.joint('head_pan'):.3f}", f"{self.joint('head_tilt'):.3f}",
+                               int(seen), "+".join(sorted((s.get("sources") or {}).keys())) if seen else "",
+                               *(f"{c:.3f}" for c in (pos or (float("nan"),) * 3)),
+                               s.get("n", ""), s.get("generation", "")])
 
     def on_map_high(self, msg):
         with self._lock:
@@ -136,6 +171,25 @@ class RosPickupRobot(RosRobot, PickupRobot):
     def obstacle_map(self):
         with self._lock:
             return self.grid
+
+    def save_map(self, tag):
+        """The obstacle map and the base pose, to the log directory (for looking at it afterwards:
+        ros2 run water_bottle_robot show_map)."""
+        import os
+        from water_bottle_robot.manipulation.handoff_real import LOG_DIR
+        g = self.obstacle_map()
+        if g is None:
+            return None
+        path = os.path.join(LOG_DIR, time.strftime(f"map_%Y%m%d_%H%M%S_{tag}.npz"))
+        try:
+            scan = self.scan_points()
+            np.savez_compressed(path, occupied=g.occupied(), occupied_high=g.occupied_high(),
+                                origin=g.origin, res=g.res, pose=np.array(self.base_pose()),
+                                scan=np.zeros((0, 2)) if scan is None else scan)
+        except Exception as e:                   # diagnostics must never stop a run
+            print("saving the map:", e)
+            return None
+        return path
 
     def send(self):
         self.flush()
@@ -468,23 +522,6 @@ def enable_self_collision(node, on=True, wait=3.0):
     return ok
 
 
-def run_task(robot, gen, res, start=None):
-    """Step a task generator at the robot's rate, printing its log and checking safety each step."""
-    start, shown = start or time.time(), 0
-    for _ in gen:
-        robot.check_safety()
-        while shown < len(res.log):
-            name, note = res.log[shown]
-            print(f"[{time.time() - start:6.1f}s] {name} {note}", flush=True)
-            shown += 1
-        robot.phase = res.phase
-        robot.sample(time.time() - start)
-        time.sleep(robot.dt)
-    for name, note in res.log[shown:]:
-        print(f"[{time.time() - start:6.1f}s] {name} {note}")
-    return res
-
-
 def release(robot, cfg, yes=False):
     """--release: open the gripper where it is; then, once the bottle is taken, stow the arm."""
     if not yes:
@@ -493,14 +530,14 @@ def release(robot, cfg, yes=False):
             print("cancelled; nothing moved.")
             return 0
     res = Result()
-    run_task(robot, release_open(robot, cfg, res), res)
+    step_task(robot, release_open(robot, cfg, res), res)
     if not yes:
         print("\nTake the bottle. Next the arm STOWS: wrist straight, arm in, lift up, gripper closes.")
         if input("Type 'go' to stow (anything else leaves the arm where it is): ").strip().lower() != "go":
             print("gripper open, arm left where it is.")
             return 0
     res = Result()
-    run_task(robot, release_stow(robot, cfg, res), res)
+    step_task(robot, release_stow(robot, cfg, res), res)
     print("\nRESULT:", "OK (released and stowed)" if res.ok else f"FAILED in {res.phase}: {res.reason}")
     return 0 if res.ok else 3
 
@@ -521,7 +558,7 @@ def main(argv=None):
                     help="don't turn on stretch_body's self-collision protection (on by default)")
     ap.add_argument("--close-pct", type=float, default=CLOSE_PCT,
                     help=f"gripper close target (stretch pct; 0 = fingertips touching, -100 = hardest squeeze). "
-                         f"Default {CLOSE_PCT:g}: lower squeezes harder, higher is gentler")
+                         f"Default {CLOSE_PCT:g} (robot_defaults.py): lower squeezes harder, higher is gentler")
     ap.add_argument("--holding-pct", type=float, default=None,
                     help="gripper pct above which closed = holding. Default: none (checked with the cameras)")
     ap.add_argument("--no-drive", action="store_true", help="never drive the base, only turn in place")
@@ -531,6 +568,16 @@ def main(argv=None):
     ap.add_argument("--no-nav", action="store_true", help="never use Nav2 for the navigation stage")
     ap.add_argument("--stop-after", choices=["search", "place", "reach"],
                     help="first tests: stop after finding the bottle / placing the base / reaching (no grasp)")
+    ap.add_argument("--handover", action="store_true",
+                    help="after the pickup, hold the bottle out to the robot's right and let go when someone "
+                         "gives it a gentle pull (the handoff's tug detection)")
+    ap.add_argument("--handover-timeout", type=float, default=PickupConfig.handover_timeout,
+                    help="s to wait for someone to take it; then it keeps the bottle (default %(default)s)")
+    ap.add_argument("--tug-threshold", type=float, default=TUG_FORCE,
+                    help="smallest arm effort drop (effort_pct) that can count as a pull; the real threshold is "
+                         "set from the measured noise (default %(default)s, as handoff_ros)")
+    ap.add_argument("--tug-sign", type=float, default=1.0, choices=[1.0, -1.0],
+                    help="+1 if pulling the gripper away from the robot makes arm effort go DOWN (as handoff_ros)")
     ap.add_argument("--release", action="store_true",
                     help="let go of the bottle: open the gripper (hold the bottle), then, once you've taken it, "
                          "stow the arm (travel pose). No search, no base motion")
@@ -540,7 +587,8 @@ def main(argv=None):
         args.no_nav = True
 
     import dataclasses
-    cfg = PickupConfig(scenario=args.scenario, hand_top_above_bottom=args.hand_top, stop_after=args.stop_after)
+    cfg = PickupConfig(scenario=args.scenario, hand_top_above_bottom=args.hand_top, stop_after=args.stop_after,
+                       handover=args.handover, handover_timeout=args.handover_timeout)
     if args.bottle:
         from water_bottle_robot import bottle_profile
         bottle = bottle_profile.load(args.bottle)
@@ -554,6 +602,7 @@ def main(argv=None):
     cfg.lim = dataclasses.replace(cfg.lim, lift_speed=cfg.lim.lift_speed * s, arm_speed=cfg.lim.arm_speed * s,
                                   arm_approach_speed=cfg.lim.arm_approach_speed * s,
                                   wrist_speed=cfg.lim.wrist_speed * s)
+    cfg.lim = real_robot_limits(cfg.lim, args.tug_threshold)    # effort_pct tug detection, as the handoff
     cfg.drive_speed *= s
     cfg.turn_speed *= s
     if args.no_drive:
@@ -562,10 +611,12 @@ def main(argv=None):
     print("connecting to the driver ...")
     node, Bool = make_node()
     log_path, log_file, log = new_log(["t", "phase", "lift", "arm", "wrist_yaw", "finger_rad", "arm_effort_pct",
-                                         "gripper_effort"])
-    robot = RosPickupRobot(node, args.close_pct, args.holding_pct, log)
+                                         "gripper_effort", "head_pan", "head_tilt", "bottle_seen", "bottle_by",
+                                         "bottle_x_odom", "bottle_y_odom", "bottle_z", "bottle_n", "bottle_gen"])
+    robot = RosPickupRobot(node, args.close_pct, args.holding_pct, log, tug_sign=args.tug_sign)
     if not args.release:
         robot.enable_localizer()
+        robot.enable_lidar()
     if not args.no_drive and not args.no_nav:
         up = robot.enable_navigation(args.nav_action)
         print(f"navigation stage: Nav2 at {args.nav_action}" if up else
@@ -603,6 +654,9 @@ def main(argv=None):
         except Exception:
             print("no odom -> base_link transform: start the driver with broadcast_odom_tf:=True")
             return 1
+        print("lidar:", "ok (the search's turn checks use it)" if robot.scan_points() is not None else
+              "no fresh /scan_filtered: turn checks use the head's map only (pickup_robot.launch.py starts "
+              "the lidar; lidar:=false turns it off)")
         if robot.state.get("frame") != "odom":
             print(f"the localizer is tracking in '{robot.state.get('frame')}', not odom: restart it after the "
                   "driver is publishing odom (broadcast_odom_tf:=True)")
@@ -614,13 +668,15 @@ def main(argv=None):
         if not args.yes:
             print("\nThe robot will look around, TURN and DRIVE its base (short moves), raise the lift and")
             print("reach out to its right. Clear ~1.5 m around it; keep a hand on the run-stop.")
+            if cfg.handover:
+                print("Then it holds the bottle out to its RIGHT: take it with a gentle pull and it lets go.")
             if robot.navigates:
                 print("If the bottle is across a table, Nav2 may drive it AROUND the table (a few meters).")
             if input("Type 'go' to start: ").strip().lower() != "go":
                 print("cancelled; nothing moved.")
                 return 0
         res = Result()
-        run_task(robot, pickup(robot, cfg, res), res)
+        step_task(robot, pickup(robot, cfg, res), res)
         print("\nRESULT:", "OK" if res.ok else f"FAILED in {res.phase}: {res.reason}")
         return 0 if res.ok else 3
     except Abort as e:
