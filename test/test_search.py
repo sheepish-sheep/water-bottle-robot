@@ -64,6 +64,9 @@ class RealisticRobot(FakeRobot):
         self.pans.append(self.j["head_pan"])
 
     def _update_seen(self):
+        if getattr(self, "_seen_at", None) == self.t:
+            return                          # one camera frame per step (callers may call it twice)
+        self._seen_at = self.t
         rate = abs((self.j["head_pan"] - getattr(self, "_pan_prev", self.j["head_pan"]))
                    + (self.pose[2] - getattr(self, "_yaw_prev", self.pose[2]))) / self.dt
         self._pan_prev, self._yaw_prev = self.j["head_pan"], self.pose[2]
@@ -75,7 +78,8 @@ class RealisticRobot(FakeRobot):
             self.max_cam_rate_at_detection = max(self.max_cam_rate_at_detection, rate)
 
 
-AROUND = [0, 50, 100, 140, 180, -140, -100, -50]        # deg, bottle direction from the robot's front
+AROUND = [0, 50, 100, 120, 140, 180, -140, -100, -50]   # deg, bottle direction from the robot's front
+GAP = 120          # deg: behind-left, where the head can't point (its pan limits): needs a body turn
 
 
 def _at(deg, dist=1.2):
@@ -103,15 +107,15 @@ def test_look_is_much_faster_than_yesterdays_sweep():
 
 
 def test_the_body_turns_with_the_gaze_held_for_the_back():
-    # behind the robot: found while the base turns, the head holding still between jumps
-    r = RealisticRobot(_at(180))
+    # in the head's gap: found while the base turns, the head holding still between jumps
+    r = RealisticRobot(_at(GAP))
     found, t, res = _search_time(r, "look")
     assert found and any(n == "SEARCH_TURN" and "gaze held" in s for n, s in res.log)
     assert r.velocity_drives >= 1 and r.vel == (0.0, 0.0)       # turned by velocity, and stopped
 
 
 def test_without_velocity_control_it_turns_then_glances():
-    r = RealisticRobot(_at(180))
+    r = RealisticRobot(_at(GAP))
     r.drives_velocity = False
     found, t, res = _search_time(r, "look")
     assert found and [m for m in r.base_moves if m[0] == "turn"]
@@ -188,8 +192,8 @@ class MappedRobot(RealisticRobot):
 
 def test_someone_who_has_left_doesnt_stop_the_turn():
     # the robot saw someone 0.5 m behind-left earlier (on the robot: every turn skipped). It looks
-    # there, the spot is clear now, and it turns and finds the bottle behind it.
-    r = MappedRobot(_at(180), leaves=[(-0.3, 0.45)])
+    # there, the spot is clear now, and it turns and finds the bottle in the head's gap.
+    r = MappedRobot(_at(GAP), leaves=[(-0.3, 0.45)])
     found, t, res = _search_time(r, "look")
     names = [n for n, _ in res.log]
     assert found and "TURN_CHECK" in names and "NO_TURN" not in names, res.log
@@ -197,7 +201,7 @@ def test_someone_who_has_left_doesnt_stop_the_turn():
 
 def test_an_obstacle_on_one_side_turns_the_other_way():
     # behind-right: turning clockwise would swing the gripper into it, anticlockwise is clear
-    r = MappedRobot(_at(180), stays=[(-0.5, -0.45)])
+    r = MappedRobot(_at(GAP), stays=[(-0.5, -0.45)])
     found, t, res = _search_time(r, "look")
     assert found and "NO_TURN" not in [n for n, _ in res.log], res.log
     turns = [m[1] for m in r.base_moves if m[0] == "turn"]
@@ -205,7 +209,7 @@ def test_an_obstacle_on_one_side_turns_the_other_way():
 
 
 def test_boxed_in_it_says_where_and_keeps_the_head_search():
-    r = MappedRobot(_at(180), stays=[(-0.3, 0.45), (-0.3, -0.5), (0.35, 0.0)])
+    r = MappedRobot(_at(GAP), stays=[(-0.3, 0.45), (-0.3, -0.5), (0.35, 0.0)])
     found, t, res = _search_time(r, "look")
     no = [s for n, s in res.log if n == "NO_TURN"]
     assert not found and no and "base frame" in no[0] and r.vel == (0.0, 0.0)
