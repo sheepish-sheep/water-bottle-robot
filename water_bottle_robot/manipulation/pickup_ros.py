@@ -34,6 +34,12 @@ from water_bottle_robot.manipulation.pickup_task import PickupConfig, pickup, re
 from water_bottle_robot.manipulation.robot_api import BottleView, PickupRobot
 
 
+# Gripper close target for the bottle (stretch pct). -80 (the handoff's) crushed it: on 2026-12-05 the
+# fingers met the bottle at ~0.6 rad and the motor kept driving to -0.28 rad (the empty-close angle)
+# at effort ~-73; once holding, the driver backs off to ~-12 and the lift still held.
+CLOSE_PCT = -20.0
+
+
 def yaw_of(q):
     return math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
 
@@ -45,7 +51,7 @@ class RosPickupRobot(RosRobot, PickupRobot):
     HEAD = ("head_pan", "head_tilt")
     STATE_MAX_AGE = 0.5          # s: /bottle/state older than this = localizer not running
 
-    def __init__(self, node, close_pct=-80.0, holding_pct=None, log=None, gripper_speed=None, open_pct=None):
+    def __init__(self, node, close_pct=CLOSE_PCT, holding_pct=None, log=None, gripper_speed=None, open_pct=None):
         super().__init__(node, spot=None, close_pct=close_pct, holding_pct=holding_pct, log=log,
                          gripper_speed=gripper_speed, open_pct=open_pct)
         self.state, self.state_t = None, 0.0
@@ -513,7 +519,9 @@ def main(argv=None):
     ap.add_argument("--speed", type=float, default=1.0, help="fraction of the default speeds")
     ap.add_argument("--no-self-collision", action="store_true",
                     help="don't turn on stretch_body's self-collision protection (on by default)")
-    ap.add_argument("--close-pct", type=float, default=-80.0)
+    ap.add_argument("--close-pct", type=float, default=CLOSE_PCT,
+                    help=f"gripper close target (stretch pct; 0 = fingertips touching, -100 = hardest squeeze). "
+                         f"Default {CLOSE_PCT:g}: lower squeezes harder, higher is gentler")
     ap.add_argument("--holding-pct", type=float, default=None,
                     help="gripper pct above which closed = holding. Default: none (checked with the cameras)")
     ap.add_argument("--no-drive", action="store_true", help="never drive the base, only turn in place")

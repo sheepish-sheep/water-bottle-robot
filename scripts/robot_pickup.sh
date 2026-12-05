@@ -10,11 +10,13 @@
 #   scripts/robot_pickup.sh release   # MOVES: opens the gripper (hold the bottle), then stows the arm
 #                                     # (also: --release; the localizer needn't be running)
 # Env: BOTTLE (default: the bottle_file the running bottle_localizer was started with; if you
-# set it and it differs, the script refuses), SPEED=1.0 (fraction of the default speeds; the final approach to the bottle is always slow). Extra arguments go to pickup_ros. Every moving stage asks you to type 'go'.
+# set it and it differs, the script refuses), SPEED=1.0 (fraction of the default speeds; the final approach to the bottle is always slow),
+# CLOSE_PCT (gripper close target, default pickup_ros's -20; lower squeezes harder, 0 = fingertips touch). Extra arguments go to pickup_ros. Every moving stage asks you to type 'go'.
 # Logs: ~/ament_ws/artifacts/pickup_real/ (run_*.csv from pickup_ros, stage_*.log from here).
 set -o pipefail
 STAGE=${1:-check}; shift || true
 SPEED=${SPEED:-1.0}
+GRIP=(); [[ -n "$CLOSE_PCT" ]] && GRIP=(--close-pct "$CLOSE_PCT")
 source /opt/ros/humble/setup.bash
 source ~/ament_ws/install/setup.bash
 # the task must use the SAME bottle file as the localizer (heights, size): take the localizer's
@@ -69,10 +71,10 @@ for cam, c in (s.get('cameras') or {}).items():
 case "$STAGE" in
   check) check 2>&1 | tee "$LOG" ;;
   search|place|reach)
-    ros2 run water_bottle_robot pickup_ros --bottle "$BOTTLE" --speed "$SPEED" --stop-after "$STAGE" "$@" 2>&1 | tee "$LOG" ;;
+    ros2 run water_bottle_robot pickup_ros --bottle "$BOTTLE" --speed "$SPEED" "${GRIP[@]}" --stop-after "$STAGE" "$@" 2>&1 | tee "$LOG" ;;
   full)
-    ros2 run water_bottle_robot pickup_ros --bottle "$BOTTLE" --speed "$SPEED" "$@" 2>&1 | tee "$LOG" ;;
+    ros2 run water_bottle_robot pickup_ros --bottle "$BOTTLE" --speed "$SPEED" "${GRIP[@]}" "$@" 2>&1 | tee "$LOG" ;;
   release|--release)
-    ros2 run water_bottle_robot pickup_ros --bottle "$BOTTLE" --speed "$SPEED" --release "$@" 2>&1 | tee "$LOG" ;;
-  *) sed -n 2,15p "$0"; exit 2 ;;
+    ros2 run water_bottle_robot pickup_ros --bottle "$BOTTLE" --speed "$SPEED" "${GRIP[@]}" --release "$@" 2>&1 | tee "$LOG" ;;
+  *) sed -n 2,16p "$0"; exit 2 ;;
 esac

@@ -127,7 +127,7 @@ class PickupConfig:
     verify_rise_frac: float = 0.5                # held: the head saw it rise >= this x verify_lift
     verify_max_shift: float = 0.05               # m: ...and not jump sideways more than this
     grip_effort_margin: float = 8.0              # gripper effort (robot units; % on Stretch) above the
-    # closing to -80% with nothing in it also stalls (the fingertips press together at ~0%), so a
+    # closing past 0% with nothing in it also stalls (the fingertips press together at ~0%), so a
     # small effort difference doesn't prove a miss until real runs show the gap: effort can only
     # confirm a grasp unless this is set (after checking gripper_effort in the run CSVs)
     grip_effort_rejects: bool = False
