@@ -60,8 +60,12 @@ def _run_localizer(cam_x=0.2, wait=15.0, tag="t"):
                 "-p", f"diameter:={D}", "-p", f"head.image_topic:=/{tag}/image", "-p", f"head.info_topic:=/{tag}/info",
                 "-p", "head.depth_topic:=''", "-r", f"/bottle/state:=/{tag}/state", "-r", f"__node:=loc_{tag}"]
         bl.main(argv)
-    # bl.main calls rclpy.init itself: give it its own context by shutting down ours first
-    rclpy.shutdown()
+    # bl.main calls rclpy.init itself: give it its own context by shutting down ours first (an
+    # earlier run's localizer may have shut it down already)
+    try:
+        rclpy.shutdown()
+    except RuntimeError:
+        pass
     th = threading.Thread(target=run_node, daemon=True)
     th.start()
     time.sleep(2.0)
@@ -84,7 +88,7 @@ def _run_localizer(cam_x=0.2, wait=15.0, tag="t"):
     ex = MultiThreadedExecutor(context=ctx)
     ex.add_node(helper)
     t0 = time.time()
-    while time.time() - t0 < wait and not any(s.get("seen") for s in states):
+    while time.time() - t0 < wait and not any(s.get("seen") for s in states) or (not states and time.time() - t0 < 20.0):
         pub_info.publish(info)
         pub_img.publish(msg)
         ex.spin_once(timeout_sec=0.05)

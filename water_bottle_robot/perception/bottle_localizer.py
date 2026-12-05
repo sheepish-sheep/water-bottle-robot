@@ -108,6 +108,7 @@ def main(argv=None):
 
     class CameraWorker:
         def __init__(self, node, name, cfg):
+            self.skips, self.cands = {}, 0      # diagnostics in /bottle/state
             self.node, self.name, self.cfg = node, name, cfg
             shift = 0.0 if cfg["feature_height"] < 0 else node.bottle_height / 2 - cfg["feature_height"]
             self.pipeline = CameraPipeline(name, make_detector(cfg["detector"], node.diameter / 2), node.diameter,
@@ -182,24 +183,34 @@ def main(argv=None):
                 depth = d.astype(np.float32) / (1000.0 if d.dtype == np.uint16 else 1.0)
                 if depth.shape[:2] != bgr.shape[:2]:
                     depth = None                             # not aligned to color: skip
-            m = self.pipeline.process(bgr, self.K, tuple(up), depth=depth, stamp=time.time())
+            tr3 = (tr.x, tr.y, tr.z)
+
+            def accept(meas):
+                # the pipeline tries the next candidate in the frame if this one can't be the bottle
+                zf, _ = camera_to_fixed(meas.point, meas.sigma, R, tr3)
+                if n.on_robot(zf):       # the head looking down sees its own base, mast, status light
+                    self.skips["robot"] = self.skips.get("robot", 0) + 1
+                    n.get_logger().info(f"{self.name}: skipped a detection on the robot itself",
+                                        throttle_duration_sec=2.0)
+                    return False
+                if not n.height_range[0] <= zf[2] <= n.height_range[1]:   # under the floor / too high
+                    self.skips["height"] = self.skips.get("height", 0) + 1
+                    n.get_logger().info(f"{self.name}: skipped a detection {zf[2]:+.2f} m above the floor",
+                                        throttle_duration_sec=2.0)
+                    return False
+                return True
+            m = self.pipeline.process(bgr, self.K, tuple(up), depth=depth, stamp=time.time(), accept=accept)
             if depth is not None and n.map is not None:
-                n.add_to_map(depth, self.K, R, (tr.x, tr.y, tr.z))
+                n.add_to_map(depth, self.K, R, tr3)
             self.ms = self.pipeline.last_ms
+            self.cands = getattr(self.pipeline, "last_count", 0)
             if m is not None:
-                z, C = camera_to_fixed(m.point, m.sigma, R, (tr.x, tr.y, tr.z))
-                if n.on_robot(z):       # the head looking down sees its own base, mast and lift
-                    n.get_logger().info(f"{self.name}: ignored a detection on the robot itself",
-                                        throttle_duration_sec=2.0)
-                elif n.height_range[0] <= z[2] <= n.height_range[1]:
-                    with n.lock:
-                        n.tracker.update(z, C, time.time(), self.name)
-                        # this camera's own latest measurement (not fused): the grasp check compares the
-                        # head's before/after-lift views, which share any bias (e.g. fingers over the band)
-                        self.last_meas = (time.time(), [float(v) for v in z])
-                else:                   # under the floor / over a person's head: a false detection
-                    n.get_logger().info(f"{self.name}: ignored a detection {z[2]:+.2f} m above the floor",
-                                        throttle_duration_sec=2.0)
+                z, C = camera_to_fixed(m.point, m.sigma, R, tr3)
+                with n.lock:
+                    n.tracker.update(z, C, time.time(), self.name)
+                    # this camera's own latest measurement (not fused): the grasp check compares the
+                    # head's before/after-lift views, which share any bias (e.g. fingers over the band)
+                    self.last_meas = (time.time(), [float(v) for v in z])
             if self.debug is not None and self.debug.get_subscription_count() > 0:
                 vis = draw(bgr, m, self.fps, self.name, getattr(self.pipeline, "last_view", None))
                 if vis.shape[1] > 800:          # half size is plenty to look at, and cheaper to send
@@ -350,8 +361,11 @@ def main(argv=None):
                 self._checked_frame = True
             with self.lock:
                 e = self.tracker.estimate(time.time())
+            # cands: detections in the last frame; skips: candidates dropped so far, by reason
             cams = {w.name: {"fps": round(w.fps, 1), "detect_ms": round(w.ms, 1),
-                             "method": (w.pipeline.last_box is not None)} for w in self.workers}
+                             "method": (w.pipeline.last_box is not None),
+                             "cands": getattr(w, "cands", 0), "skips": dict(getattr(w, "skips", {}))}
+                    for w in self.workers}
             for w in self.workers:
                 lm = getattr(w, "last_meas", None)
                 if lm is not None:

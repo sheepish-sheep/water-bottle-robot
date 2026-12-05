@@ -15,7 +15,9 @@ import sys
 
 
 def fmt(s, base=None):
-    cams = " ".join(f"{k} {v.get('fps', 0):.0f}fps" for k, v in (s.get("cameras") or {}).items())
+    cams = " ".join(f"{k} {v.get('fps', 0):.0f}fps {v.get('cands', 0)} cand"
+                    + (f" (skipped {v['skips']})" if v.get("skips") else "")
+                    for k, v in (s.get("cameras") or {}).items())
     if not s.get("seen"):
         return f"not seen | {cams} | frame {s.get('frame')}"
     x, y, z = s["position"]

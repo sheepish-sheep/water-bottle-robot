@@ -51,6 +51,15 @@ def depth_in_box(depth, box, frac=0.3, min_valid=20):
     return float(np.median(patch)) if patch.size >= min_valid else None
 
 
+def ordered(dets, previous_box=None):
+    """Detections in the order to try them: nearest the bottle we had (box center), else the most
+    confident first."""
+    if previous_box is not None:
+        pu, pv = (previous_box[0] + previous_box[2]) / 2, (previous_box[1] + previous_box[3]) / 2
+        return sorted(dets, key=lambda d: ((d.box[0] + d.box[2]) / 2 - pu) ** 2 + ((d.box[1] + d.box[3]) / 2 - pv) ** 2)
+    return sorted(dets, key=lambda d: -d.score)
+
+
 def pick(dets, previous_box=None):
     """Stay with the bottle we had (nearest box center), else the most confident."""
     if not dets:
@@ -97,7 +106,12 @@ class CameraPipeline:
             d.extra["crop"] = (c0, r0, c1, r1)
         return dets
 
-    def process(self, bgr, K: Intrinsics, up=None, depth=None, stamp=None) -> Optional[Measurement]:
+    def process(self, bgr, K: Intrinsics, up=None, depth=None, stamp=None, accept=None) -> Optional[Measurement]:
+        """The bottle's measurement in this frame, or None. Every detection is tried (nearest the
+        bottle we had first, then the most confident) until one makes a valid measurement that
+        `accept(measurement)` (if given: the caller's own checks, e.g. not on the robot) takes.
+        Taking only the first and dropping the frame when it failed missed the bottle on the robot
+        whenever something else green was in view."""
         view = UprightView.make(K, up)
         self.last_view = view                     # for drawing the debug image upright
         img = view.image(bgr)
@@ -107,11 +121,16 @@ class CameraPipeline:
         t0 = time.perf_counter()
         dets = self._detect(img, view.K)
         self.last_ms = (time.perf_counter() - t0) * 1000
-        d = pick(dets, self.last_box)
-        if d is None:
-            self.last_box = None
-            return None
-        self.last_box = d.box
+        self.last_count = len(dets)
+        for d in ordered(dets, self.last_box):
+            m = self._measure(d, view, up_v, depth, stamp)
+            if m is not None and (accept is None or accept(m)):
+                self.last_box = d.box
+                return m
+        self.last_box = None
+        return None
+
+    def _measure(self, d, view, up_v, depth, stamp):
         box_raw = view.box_to_raw(d.box)
         point, sigma, method = None, None, None
         if d.point is not None:                                   # marker pose
@@ -139,6 +158,10 @@ class CameraPipeline:
                         point = np.array([(u - view.K.cx) * zd / view.K.fx, (v - view.K.cy) * zd / view.K.fy, zd])
                         sigma = np.array([0.01, 0.03, 0.02 + 0.02 * zd])
                         method = "depth"
+                    elif d.label == "color" and zd > 1.6 * point[2]:
+                        # an opaque colored patch much bigger than the band (a chair, a poster):
+                        # its width says "near", its depth says "far". Not the bottle.
+                        return None
                     elif abs(zd - point[2]) < 0.25 * point[2]:    # agrees: opaque enough, use both
                         sd = 0.01 + 0.01 * zd
                         wz, wd = 1 / sigma[2] ** 2, 1 / sd ** 2
