@@ -117,6 +117,10 @@ class PickupConfig:
     verify_rise_frac: float = 0.5                # held: the head saw it rise >= this x verify_lift
     verify_max_shift: float = 0.05               # m: ...and not jump sideways more than this
     grip_effort_margin: float = 8.0              # gripper effort (robot units; % on Stretch) above the
+    # closing to -80% with nothing in it also stalls (the fingertips press together at ~0%), so a
+    # small effort difference doesn't prove a miss until real runs show the gap: effort can only
+    # confirm a grasp unless this is set (after checking gripper_effort in the run CSVs)
+    grip_effort_rejects: bool = False
                                                  # empty close that means it's squeezing the bottle
     attempts: int = 3
     lift_clear: float = 0.06                     # m: table: lift this much before pulling in
@@ -975,7 +979,7 @@ def grasp_and_verify(ctx: Ctx, arm_grasp):
         etxt = f"effort {eff:.1f} vs {ctx.grip_empty_effort:.1f} empty ({d:+.1f})"
         if d >= c.grip_effort_margin:
             effort = True
-        elif d < 0.3 * c.grip_effort_margin:
+        elif d < 0.3 * c.grip_effort_margin and c.grip_effort_rejects:
             effort = False
     elif eff is not None:
         etxt = f"effort {eff:.1f} (no empty-close reference)"

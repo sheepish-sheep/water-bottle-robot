@@ -252,15 +252,19 @@ def test_gripper_effort_decides_when_the_head_cant_see():
     r = FakeRobot((1.0, 0.2, 0.88), senses=False)
     gen_ok = run_with_blind_verify(r)
     assert gen_ok.ok and any(n == "VERIFY" and "effort 30.0 vs 6.0" in s for n, s in gen_ok.log)
+    # low effort only proves a miss once it's been checked on the robot (an empty close stalls too)
     r2 = FakeRobot((1.0, 0.2, 0.88), senses=False, slips=True)
     res2 = run_with_blind_verify(r2)
-    assert not res2.ok and any(n == "MISS" and "gripper effort" in s for n, s in res2.log)
+    assert any(n == "UNVERIFIED" for n, s in res2.log) and not any(n == "MISS" for n, s in res2.log)
+    r3 = FakeRobot((1.0, 0.2, 0.88), senses=False, slips=True)
+    res3 = run_with_blind_verify(r3, PickupConfig(bottle_height=0.27, grip_effort_rejects=True))
+    assert not res3.ok and any(n == "MISS" and "gripper effort" in s for n, s in res3.log)
 
 
-def run_with_blind_verify(r):
+def run_with_blind_verify(r, cfg=None):
     """Run a pickup where the head camera sees nothing during the grasp check."""
     res = Result()
-    gen = pickup(r, PickupConfig(bottle_height=0.27), res)
+    gen = pickup(r, cfg or PickupConfig(bottle_height=0.27), res)
     for i, _ in enumerate(gen):
         r.head_blind = res.phase == "GRASP"
         r._step()

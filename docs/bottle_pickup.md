@@ -119,8 +119,11 @@ The fixed-spot handoff only reached to a spot you measured. Now:
      grasp: all three were reported as misses although they were fine.)
    - effort: the gripper's effort closed on the bottle vs closed on nothing (measured when it
      closes for the travel pose). The bendy fingers' *position* can't tell (−0.26 on the bottle
-     vs −0.28 empty), but squeezing should take more effort. The 8-unit margin is a guess until
-     the real numbers come in (`gripper_effort` in the run CSV).
+     vs −0.28 empty), but squeezing should take more effort. Effort can only *confirm* a grasp
+     for now: closing to −80% on nothing also stalls (the fingertips press together around
+     0%), so a small difference doesn't prove a miss. The 8-unit margin is a guess until the
+     real numbers come in (`gripper_effort` in the run CSV); set `grip_effort_rejects` once
+     they show a clear gap.
    Vision decides when it's clear; else effort; else the gripper's own holding sense; else
    it carries on as held and logs `UNVERIFIED`.
 5. **Retry and re-plan:** a missed grasp backs off and starts again from base
