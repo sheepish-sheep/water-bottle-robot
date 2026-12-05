@@ -38,7 +38,9 @@ def ros():
     rclpy.try_shutdown()
 
 
-def test_localizer_publishes_the_bottle_in_odom(ros):
+def _run_localizer(cam_x=0.2, wait=15.0, tag="t"):
+    """A synthetic green sleeve 0.6 m ahead of a level head camera at base x = cam_x; returns
+    the /bottle/state messages."""
     import threading
     from water_bottle_robot.perception.ros_image import ImageBridge as CvBridge
     from rclpy.executors import MultiThreadedExecutor
@@ -55,8 +57,8 @@ def test_localizer_publishes_the_bottle_in_odom(ros):
 
     def run_node():
         argv = ["bottle_localizer", "--ros-args", "-p", "head.detector:=color:35-85", "-p", "gripper.enabled:=false",
-                "-p", f"diameter:={D}", "-p", "head.image_topic:=/t/image", "-p", "head.info_topic:=/t/info",
-                "-p", "head.depth_topic:=''"]
+                "-p", f"diameter:={D}", "-p", f"head.image_topic:=/{tag}/image", "-p", f"head.info_topic:=/{tag}/info",
+                "-p", "head.depth_topic:=''", "-r", f"/bottle/state:=/{tag}/state", "-r", f"__node:=loc_{tag}"]
         bl.main(argv)
     # bl.main calls rclpy.init itself: give it its own context by shutting down ours first
     rclpy.shutdown()
@@ -67,13 +69,13 @@ def test_localizer_publishes_the_bottle_in_odom(ros):
     rclpy.init(context=ctx)
     helper = rclpy.create_node("helper", context=ctx)
     states = []
-    helper.create_subscription(String, "/bottle/state", lambda m: states.append(json.loads(m.data)), 10)
-    pub_img = helper.create_publisher(Image, "/t/image", 10)
-    pub_info = helper.create_publisher(CameraInfo, "/t/info", 10)
+    helper.create_subscription(String, f"/{tag}/state", lambda m: states.append(json.loads(m.data)), 10)
+    pub_img = helper.create_publisher(Image, f"/{tag}/image", 10)
+    pub_info = helper.create_publisher(CameraInfo, f"/{tag}/info", 10)
     stat = tf2_ros.StaticTransformBroadcaster(helper)
     s2 = math.sqrt(0.5)
     stat.sendTransform([tf_msg("odom", "base_link", (2.0, 1.0, 0.0), (0, 0, s2, s2)),
-                        tf_msg("base_link", "cam_optical", (0.2, 0.0, 1.0), OPTICAL)])
+                        tf_msg("base_link", "cam_optical", (cam_x, 0.0, 1.0), OPTICAL)])
     info = CameraInfo(width=W, height=H)
     info.header.frame_id = "cam_optical"
     info.k = [f, 0.0, (W - 1) / 2, 0.0, f, (H - 1) / 2, 0.0, 0.0, 1.0]
@@ -82,13 +84,18 @@ def test_localizer_publishes_the_bottle_in_odom(ros):
     ex = MultiThreadedExecutor(context=ctx)
     ex.add_node(helper)
     t0 = time.time()
-    while time.time() - t0 < 15.0 and not any(s.get("seen") for s in states):
+    while time.time() - t0 < wait and not any(s.get("seen") for s in states):
         pub_info.publish(info)
         pub_img.publish(msg)
         ex.spin_once(timeout_sec=0.05)
-    seen = [s for s in states if s.get("seen")]
     helper.destroy_node()
     rclpy.shutdown(context=ctx)
+    return states
+
+
+def test_localizer_publishes_the_bottle_in_odom(ros):
+    states = _run_localizer()
+    seen = [s for s in states if s.get("seen")]
     assert seen, states[-1:] if states else "no /bottle/state"
     s = seen[-1]
     assert s["frame"] == "odom" and "head" in s["sources"]
@@ -96,6 +103,13 @@ def test_localizer_publishes_the_bottle_in_odom(ros):
     assert s["position"][0] == pytest.approx(2.0, abs=0.02)
     assert s["position"][1] == pytest.approx(1.2 + 0.6, abs=0.04)
     assert s["cameras"]["head"]["fps"] >= 0
+
+
+def test_localizer_ignores_detections_on_the_robot_itself(ros):
+    # the same green sleeve, but 0.6 m ahead of a camera 0.6 m behind base_link: inside the base
+    # footprint (on robot 3061 the head, looking down, found green-ish bits of the robot)
+    states = _run_localizer(cam_x=-0.6, wait=5.0, tag="onrobot")
+    assert states and not any(s.get("seen") for s in states)
 
 
 def test_ros_pickup_robot_turns_reads_and_looks(ros, monkeypatch):

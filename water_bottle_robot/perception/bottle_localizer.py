@@ -188,7 +188,10 @@ def main(argv=None):
             self.ms = self.pipeline.last_ms
             if m is not None:
                 z, C = camera_to_fixed(m.point, m.sigma, R, (tr.x, tr.y, tr.z))
-                if n.height_range[0] <= z[2] <= n.height_range[1]:
+                if n.on_robot(z):       # the head looking down sees its own base, mast and lift
+                    n.get_logger().info(f"{self.name}: ignored a detection on the robot itself",
+                                        throttle_duration_sec=2.0)
+                elif n.height_range[0] <= z[2] <= n.height_range[1]:
                     with n.lock:
                         n.tracker.update(z, C, time.time(), self.name)
                         # this camera's own latest measurement (not fused): the grasp check compares the
@@ -257,6 +260,26 @@ def main(argv=None):
             self.create_timer(0.1, self.publish)
             self._checked_frame = False
             self._t_start = time.time()
+
+        def on_robot(self, z):
+            """Is the point (fixed frame) inside the robot's own base footprint (any height: the
+            base, mast and lift carriage)? The bottle can't be there; the gripper (holding it)
+            is outside. On robot 3061 the color detector found green-ish bits of the robot."""
+            from water_bottle_robot.perception.occupancy import FOOTPRINT
+            if self.fixed_frame == "base_link":
+                x, y = z[0], z[1]
+            else:
+                try:
+                    tf = self.tf_buffer.lookup_transform(self.fixed_frame, "base_link", rclpy.time.Time()).transform
+                except Exception:
+                    return False
+                q = tf.rotation
+                yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+                dx, dy = z[0] - tf.translation.x, z[1] - tf.translation.y
+                x, y = math.cos(yaw) * dx + math.sin(yaw) * dy, -math.sin(yaw) * dx + math.cos(yaw) * dy
+            x0, x1, y0, y1 = FOOTPRINT
+            m = 0.05
+            return x0 - m <= x <= x1 + m and y0 - m <= y <= y1 + m
 
         def add_to_map(self, depth, K, R, t):
             """Head depth -> obstacles, minus the bottle and the robot (its base and arm, from TF)."""
