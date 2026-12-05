@@ -33,7 +33,7 @@ from typing import Optional
 
 import numpy as np
 
-from water_bottle_robot.manipulation.handoff_controller import Kinematics, Limits, Result, plan_turn
+from water_bottle_robot.manipulation.handoff_controller import Kinematics, Limits, Result, give_bottle, plan_turn
 
 
 class TaskFailed(Exception):
@@ -137,6 +137,11 @@ class PickupConfig:
     hand_clearance: float = 0.07                 # handoff: grasp this far above the hand
     hand_top_above_bottom: Optional[float] = None   # handoff: where the hand holds it (m above its bottom)
     stop_after: Optional[str] = None             # "search" | "place" | "reach": stop there (first robot tests)
+    handover: bool = False                       # after the pickup, hold the bottle out and let go when a
+                                                 # person tugs on it (handoff_controller.give_bottle)
+    handover_arm: float = 0.30                   # m: arm extension to hold it out at (no more than the grasp's:
+                                                 # the arm just came back through that space)
+    handover_timeout: float = 30.0               # s to wait for someone to take it (they may have to walk over)
 
 
 class Ctx:
@@ -775,6 +780,24 @@ def release_stow(robot, cfg: PickupConfig = PickupConfig(), res: Result = None):
     return res
 
 
+def hand_over(ctx: Ctx, grasp_arm):
+    """Hold the bottle out to the robot's right, at the height it carries it, and let go only when a
+    person tugs on it (the handoff's give_bottle). Then pull in and stow. True once handed over;
+    False if nobody took it in handover_timeout (it keeps it, arm in)."""
+    r, c, lim = ctx.robot, ctx.cfg, ctx.cfg.lim
+    ctx.track = False
+    reach = min(c.handover_arm, grasp_arm)
+    ctx.phase("HANDOVER", f"holding the bottle out (arm {reach:.2f} m, robot's right): take it with a gentle pull")
+    given = yield from give_bottle(r, lim, ctx.res, reach, timeout=c.handover_timeout)
+    ctx.holding = not given
+    r.move("arm", 0.0, lim.arm_speed)
+    yield from ctx.settle()
+    if given:
+        ctx.phase("STOW")
+        yield from stow_for_driving(ctx)      # closes the empty gripper with the arm in
+    return given
+
+
 def close_empty(ctx: Ctx):
     """Close the gripper on nothing and remember its effort: the grasp check's reference."""
     r = ctx.robot
@@ -1270,6 +1293,11 @@ def pickup(robot, cfg: PickupConfig = PickupConfig(), res: Result = None):
     if cfg.scenario != "handoff":
         ctx.phase("CARRY", "travel pose with the bottle: above table height")
         yield from stow_for_driving(ctx)
+    if cfg.handover:
+        given = yield from hand_over(ctx, arm)
+        if not given:
+            res.ok, res.reason = False, "nobody took the bottle (kept it)"
+            return res
     ctx.phase("DONE")
     res.ok = True
     return res

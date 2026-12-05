@@ -224,6 +224,15 @@ ros2 topic echo /bottle/state                                              #   w
 4. `--stop-after reach`: the arm goes to the grasp point with the gripper open, then
    pulls back without closing.
 5. The full pickup: `pickup_ros --bottle bottle.yaml`.
+6. Pickup, then hand it to a person: `pickup_ros --bottle bottle.yaml --handover`
+   (`scripts/robot_pickup.sh handover`). After the pickup it holds the bottle out to its right
+   at carrying height and lets go only when someone gives it a gentle pull. That's the handoff's
+   tug detection (`handoff_controller.give_bottle`): the threshold comes from the arm effort noise
+   measured while it holds still. If nobody takes it within 30 s (`--handover-timeout`), it keeps
+   the bottle. `scripts/robot_pickup.sh release` opens the gripper by hand at any point.
+
+The pickup and the handoff share the real-robot settings (gripper close target, tug detection)
+in `manipulation/robot_defaults.py`.
 
 The full checklist (making the bottle, the scene, each stage) is in [real_demo.md](real_demo.md).
 The bottle's size, band, markers and which camera tracks what are all in `config/bottle.yaml`;

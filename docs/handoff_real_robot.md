@@ -181,8 +181,8 @@ only has to be within a few cm. Setup and steps: [gripper_camera.md](gripper_cam
 | Problem | Try |
 |---|---|
 | it closes on nothing and carries on | there's no "holding" check by default (on our robot the bendy fingers read about the same with or without a bottle), so watch for this: redo the dry run |
-| bottle slips in the fingers | squeeze harder: `--close-pct -95` (default -80; -100 is the maximum) |
-| bottle dents | squeeze less: `--close-pct -60` |
+| bottle slips in the fingers | squeeze harder: `--close-pct -40` (default -20, shared with the pickup in `robot_defaults.py`; -100 is the maximum) |
+| bottle dents | squeeze less: `--close-pct -10` |
 | doesn't let go when pulled | pull a bit harder and for at least 1/2 s; check with `tug-log` |
 | lets go before anyone pulls | raise the minimum: `--tug-threshold 8` |
 | "motion didn't finish" | something blocked a joint: check for contact, then run again |

@@ -230,6 +230,82 @@ class Result:
     timeouts: int = 0
 
 
+def give_bottle(robot: RobotInterface, lim: Limits, res: Result, arm_target, timeout=None, back_off=0.10):
+    """Hand the held bottle to a person: extend the arm to arm_target, wait for them to grip it and
+    give a gentle tug (the arm's effort changes), and only then open and back off slowly. Nobody
+    tugs within `timeout` (default lim.handback_timeout): keep it and pull the arm in.
+    Returns True once let go (the arm is back_off short of arm_target), False if it kept the bottle.
+    Logs TUG_ARMED, then the phase RELEASE or KEEP."""
+    def settle(t=15.0):
+        ok = yield from robot.wait_motion(t)
+        if not ok:
+            res.log.append(("TIMEOUT", res.phase))
+            res.timeouts += 1
+
+    robot.move("arm", arm_target, lim.arm_speed)
+    yield from settle()
+    # Arm the tug detector only once the arm has settled: with a heavy bottle it keeps
+    # swaying for a while after stopping, and a fixed threshold mistook that for a
+    # tug (sim: released a 0.7 kg bottle before the person had it).
+    win, samples, t = max(1, int(0.5 / robot.dt)), [], 0.0
+    while t < 4.0:
+        samples = (samples + [robot.arm_effort()])[-win:]
+        if len(samples) == win and statistics.pstdev(samples) < lim.tug_quiet:
+            break
+        yield
+        t += robot.dt
+    # Measure the noise the detector will actually see. It compares the AVERAGE
+    # effort over tug_hold (a pull has to last that long anyway) to the baseline,
+    # so the threshold comes from how much that average jitters while nobody
+    # touches the bottle -- no hand-tuned number needed (tug_force is only a floor).
+    w = max(1, round(lim.tug_hold / robot.dt))
+    quiet, t = list(samples), 0.0
+    while t < lim.tug_noise_window:
+        quiet.append(robot.arm_effort())
+        yield
+        t += robot.dt
+    baseline = statistics.fmean(quiet)
+    means = [statistics.fmean(quiet[i:i + w]) for i in range(len(quiet) - w + 1)]
+    # Two estimates of the averaged signal's noise; take the larger. Directly measured
+    # from ~1 s it comes out low (few independent windows); raw std / sqrt(w) is right
+    # for uncorrelated jitter. Underestimating it means releasing on noise.
+    noise = max(statistics.pstdev(means) if len(means) > 1 else 0.0,
+                statistics.pstdev(quiet) / math.sqrt(w))
+    # The baseline is itself an estimate (from len(quiet) samples); its error adds to
+    # the averaged jitter, so the threshold has to cover both.
+    noise = math.hypot(noise, statistics.pstdev(quiet) / math.sqrt(len(quiet)))
+    threshold = max(lim.tug_force, lim.tug_noise_k * noise)
+    res.log.append(("TUG_ARMED", f"baseline {baseline:.2f}, noise {noise:.2f}, threshold {threshold:.2f} "
+                                 "(N in sim, effort_pct on the robot)"))
+    recent, t = [], 0.0
+    timeout = lim.handback_timeout if timeout is None else timeout
+    while t < timeout:
+        # a pull AWAY from the robot makes the arm motor push back: effort drops
+        recent = (recent + [robot.arm_effort()])[-w:]
+        if len(recent) == w and baseline - statistics.fmean(recent) > threshold:
+            break
+        yield
+        t += robot.dt
+    else:
+        res.phase = "KEEP"
+        res.log.append(("KEEP", "nobody took the bottle"))
+        robot.move("arm", 0.0, lim.arm_speed)
+        yield from settle()
+        return False
+    # RELEASE: open, back off slowly at first
+    res.phase = "RELEASE"
+    res.log.append(("RELEASE", "tug felt: letting go"))
+    robot.set_gripper("open")
+    ok = yield from robot.wait_gripper()
+    if not ok:
+        res.log.append(("TIMEOUT", res.phase + " gripper"))
+        res.timeouts += 1
+    yield from robot.wait(0.3)
+    robot.move("arm", max(0.0, arm_target - back_off), lim.arm_approach_speed)
+    yield from settle()
+    return True
+
+
 def run_handoff(robot: RobotInterface, kin=Kinematics(), lim=Limits(), result: Result = None, give_back=True,
                 dry_run=False, stow=True, align=False):
     """Generator implementing the handoff FSM. `result` is filled in as it runs.
@@ -441,60 +517,9 @@ def run_handoff(robot: RobotInterface, kin=Kinematics(), lim=Limits(), result: R
     if give_back:
         # GIVE: extend back toward the person, then wait for them to grip and tug
         phase("GIVE")
-        robot.move("arm", p.arm_grasp - lim.give_back_offset, lim.arm_speed)
-        yield from settle()
-        # Arm the tug detector only once the arm has settled: with a heavy bottle it keeps
-        # swaying for a while after stopping, and a fixed threshold mistook that for a
-        # tug (sim: released a 0.7 kg bottle before the person had it).
-        win, samples, t = max(1, int(0.5 / robot.dt)), [], 0.0
-        while t < 4.0:
-            samples = (samples + [robot.arm_effort()])[-win:]
-            if len(samples) == win and statistics.pstdev(samples) < lim.tug_quiet:
-                break
-            yield
-            t += robot.dt
-        # Measure the noise the detector will actually see. It compares the AVERAGE
-        # effort over tug_hold (a pull has to last that long anyway) to the baseline,
-        # so the threshold comes from how much that average jitters while nobody
-        # touches the bottle -- no hand-tuned number needed (tug_force is only a floor).
-        w = max(1, round(lim.tug_hold / robot.dt))
-        quiet, t = list(samples), 0.0
-        while t < lim.tug_noise_window:
-            quiet.append(robot.arm_effort())
-            yield
-            t += robot.dt
-        baseline = statistics.fmean(quiet)
-        means = [statistics.fmean(quiet[i:i + w]) for i in range(len(quiet) - w + 1)]
-        # Two estimates of the averaged signal's noise; take the larger. Directly measured
-        # from ~1 s it comes out low (few independent windows); raw std / sqrt(w) is right
-        # for uncorrelated jitter. Underestimating it means releasing on noise.
-        noise = max(statistics.pstdev(means) if len(means) > 1 else 0.0,
-                    statistics.pstdev(quiet) / math.sqrt(w))
-        # The baseline is itself an estimate (from len(quiet) samples); its error adds to
-        # the averaged jitter, so the threshold has to cover both.
-        noise = math.hypot(noise, statistics.pstdev(quiet) / math.sqrt(len(quiet)))
-        threshold = max(lim.tug_force, lim.tug_noise_k * noise)
-        res.log.append(("TUG_ARMED", f"baseline {baseline:.2f}, noise {noise:.2f}, threshold {threshold:.2f} "
-                                     "(N in sim, effort_pct on the robot)"))
-        recent, t = [], 0.0
-        while t < lim.handback_timeout:
-            # a pull AWAY from the robot makes the arm motor push back: effort drops
-            recent = (recent + [robot.arm_effort()])[-w:]
-            if len(recent) == w and baseline - statistics.fmean(recent) > threshold:
-                break
-            yield
-            t += robot.dt
-        else:
-            phase("KEEP", "nobody took the bottle")
-            robot.move("arm", 0.0, lim.arm_speed)
-            yield from settle()
+        given = yield from give_bottle(robot, lim, res, p.arm_grasp - lim.give_back_offset)
+        if not given:
             return fail("nobody took the bottle back (kept it)")
-        # RELEASE: open, back off slowly at first
-        phase("RELEASE")
-        yield from grip("open")
-        yield from robot.wait(0.3)
-        robot.move("arm", max(0.0, p.arm_grasp - 0.10), lim.arm_approach_speed)
-        yield from settle()
 
     # STOW
     phase("STOW")

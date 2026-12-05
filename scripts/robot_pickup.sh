@@ -7,6 +7,8 @@
 #   scripts/robot_pickup.sh place     # MOVES: + drives the base next to the bottle, then stops
 #   scripts/robot_pickup.sh reach     # MOVES: + reaches with the gripper open, pulls back, no grasp
 #   scripts/robot_pickup.sh full      # MOVES: the whole pickup
+#   scripts/robot_pickup.sh handover  # MOVES: the whole pickup, then holds the bottle out to its right
+#                                     # and lets go when someone gives it a gentle pull
 #   scripts/robot_pickup.sh release   # MOVES: opens the gripper (hold the bottle), then stows the arm
 #                                     # (also: --release; the localizer needn't be running)
 # Env: BOTTLE (default: the bottle_file the running bottle_localizer was started with; if you
@@ -74,7 +76,9 @@ case "$STAGE" in
     ros2 run water_bottle_robot pickup_ros --bottle "$BOTTLE" --speed "$SPEED" "${GRIP[@]}" --stop-after "$STAGE" "$@" 2>&1 | tee "$LOG" ;;
   full)
     ros2 run water_bottle_robot pickup_ros --bottle "$BOTTLE" --speed "$SPEED" "${GRIP[@]}" "$@" 2>&1 | tee "$LOG" ;;
+  handover)
+    ros2 run water_bottle_robot pickup_ros --bottle "$BOTTLE" --speed "$SPEED" "${GRIP[@]}" --handover "$@" 2>&1 | tee "$LOG" ;;
   release|--release)
     ros2 run water_bottle_robot pickup_ros --bottle "$BOTTLE" --speed "$SPEED" "${GRIP[@]}" --release "$@" 2>&1 | tee "$LOG" ;;
-  *) sed -n 2,16p "$0"; exit 2 ;;
+  *) sed -n 2,18p "$0"; exit 2 ;;
 esac
