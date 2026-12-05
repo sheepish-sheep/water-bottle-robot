@@ -12,7 +12,9 @@ Skills (each a generator; they compose):
   localize     keep the head on it until the estimate is good enough to plan with
   place_base   put the bottle on the arm's line at a comfortable reach: turn in place
                if that's enough, else one smooth curve to a clear grasp pose on the
-               obstacle map (base_path.py), else turn-drive-turn. The head keeps tracking it.
+               obstacle map (base_path.py); if no curve is clear (around a table), navigate
+               (Nav2) to a staging pose first (navigation/approach.py); else turn-drive-turn.
+               The head keeps tracking it.
   reach        raise + unfold, then extend the arm in steps, re-planning from the fused
                estimate every step (the gripper camera takes over close up): small base
                moves fix the side error, the arm target follows the distance. Last few
@@ -91,6 +93,8 @@ class PickupConfig:
     use_map: bool = True                         # plan the base route on the robot's obstacle map, if it has one
     smooth_place: bool = True                    # one curve to the grasp pose, followed on odom (base_path.py),
                                                  # on robots that drive by velocity; else turn-drive-turn
+    nav_stage: bool = True                       # no clear curve: navigate (Nav2) to a staging pose it can start
+                                                 # from first, on robots that can (navigation/approach.py)
     survey_dwell: float = 0.35                   # s per head pose when mapping around the bottle
     drive_speed: float = 0.16                    # m/s
     # reach (closed loop)
@@ -700,6 +704,32 @@ def drive_smooth(ctx: Ctx, path):
     ctx.note("ARRIVED", f"{err * 100:.1f} cm, {math.degrees(err_yaw):.1f} deg from the grasp pose")
 
 
+def navigate_to_staging(ctx: Ctx, grid, b, pose, reach, z):
+    """No clear curve from here (the bottle is around or across a table): let the robot's
+    navigation stack (Nav2) take it to a staging pose the curve CAN start from
+    (navigation/approach.py), then look back at the bottle. Returns True if the base moved."""
+    from water_bottle_robot.manipulation.base_path import plan_smooth_path
+    from water_bottle_robot.navigation.approach import choose_staging
+    from water_bottle_robot.perception.occupancy import grasp_pose_for
+    r = ctx.robot
+    goals = [g for g in (grasp_pose_for(b, math.radians(k * 15), reach[0]) for k in range(24)) if grid.free_footprint(*g)]
+    st = choose_staging(grid, goals, pose, lambda p: plan_smooth_path(grid, b, p, reach) is not None) if goals else None
+    if st is None:
+        ctx.note("NO_STAGING", "no clear spot to start the curve from that navigation can reach")
+        return False
+    ctx.note("NAVIGATE", st.describe())
+    yield from stow_for_driving(ctx)
+    ok, why = yield from ctx.wait(r.navigate_to(*st.pose))
+    p = r.base_pose()
+    c, s = math.cos(p[2]), math.sin(p[2])
+    r.look_at((c * (b[0] - p[0]) + s * (b[1] - p[1]), -s * (b[0] - p[0]) + c * (b[1] - p[1]), z))  # may be out of view
+    yield from ctx.settle(4.0)
+    moved = math.hypot(p[0] - pose[0], p[1] - pose[1])
+    off = math.hypot(p[0] - st.pose[0], p[1] - st.pose[1])
+    ctx.note("STAGED" if ok else "NAV_FAILED", f"{why or 'arrived'}: {off * 100:.0f} cm from the staging pose, moved {moved:.2f} m")
+    return ok or moved > 0.1
+
+
 def place_base_mapped(ctx: Ctx, v, grid):
     """Plan a clear way to a grasp pose with the obstacle map (any side of a table): one smooth
     curve if the robot drives by velocity and one is clear, else turn-drive-turn with at most
@@ -710,6 +740,7 @@ def place_base_mapped(ctx: Ctx, v, grid):
     r, c, kin, lim = ctx.robot, ctx.cfg, ctx.cfg.kin, ctx.cfg.lim
     yield from survey(ctx, v)
     v = r.bottle() or v
+    grid = r.obstacle_map() or grid            # the survey's fresh map, if the robot has one by now
     pose = r.base_pose()
     b = to_odom(pose, v.position)
     arms = [c.reach_arm] + [a for a in c.place_arms if a != c.reach_arm]
@@ -719,6 +750,9 @@ def place_base_mapped(ctx: Ctx, v, grid):
         if path is not None:
             yield from drive_smooth(ctx, path)
             return True
+        if c.nav_stage and getattr(r, "navigates", False):
+            if (yield from navigate_to_staging(ctx, grid, b, pose, reach, v.position[2])):
+                return True                      # place_base re-surveys and plans the curve from there
         ctx.note("NO_PATH", "no clear smooth curve: trying turn-drive-turn")
     route = plan_base_route(grid, b, pose, reach)
     if route is None:

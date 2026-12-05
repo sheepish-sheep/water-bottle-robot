@@ -15,7 +15,9 @@ run-stopped, stops on Ctrl-C / the run-stop / a driver error / a stuck motion.
 The base only makes short local moves (a smooth curve of about a meter, driven by
 velocity in the driver's navigation mode, or turn in place / drive straight < 1 m):
 clear the area; long trips belong to Nav2 (navigation/). It goes back to position mode
-after every curve, and on any stop.
+after every curve, and on any stop. If no clear curve reaches the bottle (it's across a
+table) and launch/local_nav.launch.py is running, Nav2 first drives it to a staging pose
+(docs/navigation_stage.md); the Nav2 goal is cancelled on any stop.
 """
 import argparse
 import json
@@ -249,7 +251,63 @@ class RosPickupRobot(RosRobot, PickupRobot):
             self._nav_mode = False
             self._switch_mode("position")
 
+    # --- base, by Nav2 (navigation stage: around a table to where the curve can start) ---
+    nav = None                   # navigation.nav2_client.Nav2Client, from enable_navigation
+
+    def enable_navigation(self, action="/local_nav/navigate_to_pose", wait=3.0):
+        """Use the Nav2 server from launch/local_nav.launch.py for navigate_to. Returns True if it's up."""
+        from water_bottle_robot.navigation.nav2_client import Nav2Client
+        self.nav = Nav2Client(self.node, action, frame="odom")
+        return self.nav.wait_ready(wait)
+
+    @property
+    def navigates(self):
+        return self.nav is not None and self.nav.client.server_is_ready()
+
+    def navigate_to(self, x, y, yaw, xy_tol=0.15, yaw_tol=0.30, timeout=120.0):
+        """Nav2 NavigateToPose in odom, the driver in navigation mode (Nav2's controller publishes
+        /stretch/cmd_vel). Cancels the goal and goes back to position mode on the way out: done,
+        timeout, stale odom, or the generator closed (Abort / Ctrl-C in the main loop: halt()
+        cancels too). Nav2 only gets it near (local_nav.launch.py doesn't enforce the heading), then
+        it turns in place to `yaw` by velocity. Returns (ok, reason); ok also needs the pose within
+        ~2x the tolerances."""
+        from water_bottle_robot.navigation.nav2_client import DONE
+        self.flush()
+        t0 = time.time()
+        try:
+            if not self._nav_mode:
+                self._nav_mode = True
+                self._switch_mode("navigation")
+            self.nav.start(x, y, yaw)
+            while self.nav.status() not in DONE:
+                if time.time() - t0 > timeout:
+                    return False, f"Nav2 didn't arrive in {timeout:.0f} s"
+                age = self.odom_age()
+                if age > 1.0:
+                    raise Abort(f"odom is {age:.2f} s old while Nav2 drives: stopped the base")
+                yield
+            if self.nav.status() != "succeeded":
+                return False, self.nav.reason()
+            # local_nav doesn't enforce the heading (Humble's RPP spins short of the goal if it
+            # does): turn in place here, by velocity (the staging pose has room for a full turn)
+            if abs(math.remainder(yaw - self.base_pose()[2], 2 * math.pi)) > yaw_tol / 2:
+                from water_bottle_robot.manipulation.base_path import PathAborted, _rotate_to
+                try:
+                    yield from _rotate_to(self, yaw, 0.4, yaw_tol / 2, 30.0)
+                except PathAborted as e:
+                    return False, str(e)
+            px, py, pyaw = self.base_pose()
+            dxy, dyaw = math.hypot(x - px, y - py), abs(math.remainder(yaw - pyaw, 2 * math.pi))
+            if dxy > 2 * xy_tol or dyaw > 2 * yaw_tol:
+                return False, f"Nav2 says arrived, but {dxy * 100:.0f} cm / {math.degrees(dyaw):.0f} deg off"
+            return True, ""
+        finally:
+            self.nav.cancel()
+            self.stop_base()
+
     def halt(self):
+        if self.nav is not None:
+            self.nav.cancel()
         try:
             self.stop_base()
         except Exception as e:
@@ -422,6 +480,10 @@ def main(argv=None):
     ap.add_argument("--holding-pct", type=float, default=None,
                     help="gripper pct above which closed = holding. Default: none (checked with the cameras)")
     ap.add_argument("--no-drive", action="store_true", help="never drive the base, only turn in place")
+    ap.add_argument("--nav-action", default="/local_nav/navigate_to_pose",
+                    help="Nav2 NavigateToPose action for the navigation stage (launch/local_nav.launch.py). "
+                         "Used when no clear curve reaches the bottle; without the server: turn-drive-turn")
+    ap.add_argument("--no-nav", action="store_true", help="never use Nav2 for the navigation stage")
     ap.add_argument("--stop-after", choices=["search", "place", "reach"],
                     help="first tests: stop after finding the bottle / placing the base / reaching (no grasp)")
     ap.add_argument("--yes", action="store_true")
@@ -453,6 +515,10 @@ def main(argv=None):
                                          "gripper_effort"])
     robot = RosPickupRobot(node, args.close_pct, args.holding_pct, log)
     robot.enable_localizer()
+    if not args.no_drive and not args.no_nav:
+        up = robot.enable_navigation(args.nav_action)
+        print(f"navigation stage: Nav2 at {args.nav_action}" if up else
+              f"navigation stage off: no Nav2 at {args.nav_action} (start local_nav.launch.py to use it)")
     homed = []
     node.create_subscription(Bool, "/is_runstopped", lambda m: setattr(robot, "runstopped", bool(m.data)), 1)
     node.create_subscription(Bool, "/is_homed", lambda m: homed.append(bool(m.data)), 1)
@@ -486,6 +552,8 @@ def main(argv=None):
         if not args.yes:
             print("\nThe robot will look around, TURN and DRIVE its base (short moves), raise the lift and")
             print("reach out to its right. Clear ~1.5 m around it; keep a hand on the run-stop.")
+            if robot.navigates:
+                print("If the bottle is across a table, Nav2 may drive it AROUND the table (a few meters).")
             if input("Type 'go' to start: ").strip().lower() != "go":
                 print("cancelled; nothing moved.")
                 return 0
@@ -515,6 +583,8 @@ def main(argv=None):
         return 4
     finally:
         try:
+            if robot.nav is not None:
+                robot.nav.cancel()
             robot.stop_base()            # never leave the driver in navigation mode with a twist pending
         except Exception as e:
             print("stopping the base:", e)
