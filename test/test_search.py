@@ -236,3 +236,39 @@ def test_a_far_bottle_seen_in_one_short_burst_is_confirmed():
     r = BurstRobot(_at(-36, dist=2.9))
     found, t, res = _search_time(r, "look")
     assert found and not any(n == "REJECT" for n, _ in res.log), res.log
+
+
+class EdgeBiasRobot(RealisticRobot):
+    """The estimate from a frame with the bottle near the edge of the view is 18 cm low (on the
+    robot: the first sighting, mid-jump, at z 0.53 vs 0.71 once the head was on it)."""
+
+    def bottle(self):
+        v = super().bottle()
+        if v is None:
+            return v
+        if abs(math.atan2(v.position[1], v.position[0]) - self.j["head_pan"]) > 0.15:
+            v.position = v.position + np.array([0.0, 0.0, -0.18])
+        return v
+
+
+def test_a_first_sighting_at_the_edge_of_the_view_isnt_held_against_the_bottle():
+    r = EdgeBiasRobot(_at(-30, dist=1.3))
+    found, t, res = _search_time(r, "look")
+    assert found and not any(n == "REJECT" for n, _ in res.log), res.log
+
+
+class DropoutRobot(RealisticRobot):
+    """The localizer reports nothing for a moment right after the search confirms (on the robot
+    this crashed the run at FOUND)."""
+
+    def bottle(self):
+        import inspect
+        if any(f.function == "_found" for f in inspect.stack()[1:3]):
+            return None
+        return super().bottle()
+
+
+def test_a_dropout_right_after_confirming_doesnt_crash():
+    r = DropoutRobot(_at(40))
+    found, t, res = _search_time(r, "look")
+    assert found and any(n == "FOUND" and "base frame" in s for n, s in res.log)

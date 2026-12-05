@@ -74,7 +74,7 @@ class PickupConfig:
     confirm_time: float = 1.2                    # s: a sighting is held still this long to be confirmed...
     confirm_hits: int = 3                        # ...by this many more head measurements (a one-frame false
                                                  # positive gets none; a far bottle on the robot got 2-3 at 4 fps)...
-    confirm_dist: float = 0.10                   # m: ...that stay this close to where it was first seen
+    confirm_dist: float = 0.12                   # m: ...that stay this close to where it is with the head still on it
     confirm_max: float = 3.6                     # s: the window stretches up to this while it keeps being seen
     search_first_look: float = 1.0               # s: look where the head points before sweeping
     sweep_tilts: tuple = (-0.45, -0.8)           # rad: -0.45 covers table tops 0.4 m .. the horizon from
@@ -141,6 +141,7 @@ class Ctx:
         self.robot, self.cfg, self.res = robot, cfg, res
         self.track = True          # keep the head on the bottle while waiting
         self.holding = False       # the bottle is in the gripper (travel pose goes higher, stays open)
+        self.confirmed = None      # the last view the search confirmed (a fallback if it drops out)
         self.grip_empty_effort = None   # gripper effort closed on nothing, this run (grasp check)
 
     def phase(self, name, note=""):
@@ -448,8 +449,13 @@ def search_look(ctx: Ctx):
 
 
 def _found(ctx, how):
-    v = ctx.robot.bottle()
-    ctx.note("FOUND", f"at {np.round(v.position, 2).tolist()} (base frame) by {list(v.sources)} {how}")
+    # the localizer may drop it for a moment right after confirming (seen on the robot: this
+    # crashed the run): fall back to the view that was confirmed
+    v = ctx.robot.bottle() or getattr(ctx, "confirmed", None)
+    if v is None:
+        ctx.note("FOUND", f"(no estimate this instant) {how}")
+    else:
+        ctx.note("FOUND", f"at {np.round(v.position, 2).tolist()} (base frame) by {list(v.sources)} {how}")
     return True
 
 
@@ -483,6 +489,11 @@ def _confirm(ctx):
     v = r.bottle()
     if v is None or v.generation != g0:
         v = v0
+    else:
+        # the reference is where it is with the head still on it: the first sighting is often from
+        # a frame taken mid-jump with the bottle at the edge of the view (on the robot 18 cm off,
+        # so a bottle seen 10 more times was rejected as "moving")
+        p0 = _odom3(r, v)
     n0 = v.n
     # the window starts at confirm_time and stretches while sightings keep coming (each one gives
     # confirm_time more, up to confirm_max): a one-frame false positive is dropped in confirm_time,
@@ -493,10 +504,12 @@ def _confirm(ctx):
         if v is not None and v.generation == g0:
             near = np.linalg.norm(_odom3(r, v) - p0) < c.confirm_dist
             if v.n - n0 >= c.confirm_hits and near:
+                ctx.confirmed = v
                 return None
             # both cameras saw it at the same spot (one false positive in each, agreeing, is
             # unlikely): the head during this window, the gripper camera within confirm_max
             if near and v.n > n0 and v.seen_by("head", t) and v.seen_by("gripper", c.confirm_max):
+                ctx.confirmed = v
                 return None
             if v.n > last_n and near:
                 last_n = v.n

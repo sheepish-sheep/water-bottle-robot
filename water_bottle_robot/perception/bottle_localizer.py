@@ -42,7 +42,7 @@ Parameters (per camera: head.* and gripper.*)
                            most 1280x720 frames on the robot (15 Hz published, ~4 Hz received).
   diameter                 m, the bottle's (width-based distance depends on it)
   fixed_frame              odom (falls back to base_link if odom isn't in TF)
-  height_range             [-0.10, 1.80] m above the floor (odom/base_link z): detections outside are
+  height_range             [0.05, 1.80] m above the floor (odom/base_link z): detections outside are
                            dropped (a sliver of something green far off can project below the floor)
   q                        m/sqrt(s), how fast the bottle may wander (person-held ~0.05, table ~0.01)
 """
@@ -229,7 +229,7 @@ def main(argv=None):
             self.diameter = p("diameter", prof.get("diameter", 0.047)).value
             self.bottle_height = p("bottle_height", prof.get("bottle_height", 0.27)).value
             self.fixed_frame = p("fixed_frame", "odom").value
-            self.height_range = tuple(p("height_range", [-0.10, 1.80]).value)
+            self.height_range = tuple(p("height_range", [0.05, 1.80]).value)
             self.debug_images = p("debug_images", True).value
             self.tracker = BottleTracker(TrackerConfig(q=p("q", 0.03).value))
             self.lock = threading.Lock()
