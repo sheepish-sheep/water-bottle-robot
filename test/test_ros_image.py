@@ -42,3 +42,13 @@ def test_matches_cv_bridge():
         assert np.array_equal(ImageBridge().imgmsg_to_cv2(m), cvb.imgmsg_to_cv2(m))
         if enc in ("bgr8", "rgb8"):
             assert np.array_equal(ImageBridge().imgmsg_to_cv2(m, "bgr8"), cvb.imgmsg_to_cv2(m, "bgr8"))
+
+
+def test_building_a_full_frame_is_fast():
+    import time
+    a = np.zeros((720, 1280, 3), np.uint8)
+    ImageBridge().cv2_to_imgmsg(a, "bgr8")
+    t = time.perf_counter()
+    for _ in range(5):
+        ImageBridge().cv2_to_imgmsg(a, "bgr8")
+    assert (time.perf_counter() - t) / 5 < 0.02        # was 0.13 s with bytes (byte-by-byte check)

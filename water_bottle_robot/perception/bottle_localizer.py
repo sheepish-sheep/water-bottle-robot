@@ -198,7 +198,11 @@ def main(argv=None):
                     n.get_logger().info(f"{self.name}: ignored a detection {z[2]:+.2f} m above the floor",
                                         throttle_duration_sec=2.0)
             if self.debug is not None and self.debug.get_subscription_count() > 0:
-                img = n.bridge.cv2_to_imgmsg(draw(bgr, m, self.fps, self.name, getattr(self.pipeline, "last_view", None)), "bgr8")
+                vis = draw(bgr, m, self.fps, self.name, getattr(self.pipeline, "last_view", None))
+                if vis.shape[1] > 800:          # half size is plenty to look at, and cheaper to send
+                    import cv2
+                    vis = cv2.resize(vis, (vis.shape[1] // 2, vis.shape[0] // 2), interpolation=cv2.INTER_AREA)
+                img = n.bridge.cv2_to_imgmsg(vis, "bgr8")
                 img.header = msg.header
                 self.debug.publish(img)
 

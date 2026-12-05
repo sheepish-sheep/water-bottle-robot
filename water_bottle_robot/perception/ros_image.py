@@ -6,6 +6,8 @@ imports: OpenCV 5 renumbered the image types (CV_8UC3 is 64, not 16), so cv2_to_
 KeyError on every frame. Robot stretch-se3-3134 has opencv-contrib-python 5.1 in ~/.local.
 This drop-in (same two methods) only uses numpy, so it works with any OpenCV.
 """
+import array
+
 import numpy as np
 
 # encoding -> (numpy dtype, channels, channel order to get BGR from it, or None)
@@ -58,7 +60,9 @@ def array_to_imgmsg(a, encoding):
     m.encoding = encoding
     m.is_bigendian = 0
     m.step = int(a.strides[0])
-    m.data = a.tobytes()
+    # an array.array, not bytes: given bytes, the generated message setter checks every byte in
+    # Python (0.13 s for a 1280x720 frame: the head overlay dropped the detector to ~4 fps)
+    m.data = array.array("B", a.tobytes())
     return m
 
 
