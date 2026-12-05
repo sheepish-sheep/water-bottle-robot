@@ -21,6 +21,14 @@ SPEED=${SPEED:-1.0}
 GRIP=(); [[ -n "$CLOSE_PCT" ]] && GRIP=(--close-pct "$CLOSE_PCT")
 source /opt/ros/humble/setup.bash
 source ~/ament_ws/install/setup.bash
+# the workspace this script lives in (<ws>/src/water-bottle-robot/scripts/), overlaid on ament_ws:
+# with the pickup in its own worktree (e.g. ~/pickup_ws) and another branch in ament_ws, this runs
+# THIS copy of the package, not whichever was sourced last
+WS=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
+if [[ -f "$WS/install/setup.bash" && "$WS" != "$(cd ~/ament_ws && pwd)" ]]; then
+  source "$WS/install/setup.bash"
+fi
+echo "package: $(ros2 pkg prefix water_bottle_robot)"
 # the task must use the SAME bottle file as the localizer (heights, size): take the localizer's
 LOC_BOTTLE=$(timeout 8 ros2 param get /bottle_localizer bottle_file 2>/dev/null | sed -n 's/^String value is: //p')
 if [[ -z "$BOTTLE" ]]; then
