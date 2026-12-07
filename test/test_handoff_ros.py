@@ -59,8 +59,8 @@ class FakeNode:
         if accepted and "translate_mobile_base" in pose:
             v = pose["translate_mobile_base"]
             self.base_x += v[0] if isinstance(v, tuple) else v
-        verdict = types.SimpleNamespace(result=types.SimpleNamespace(error_code=self.error_code,
-                                                                     error_string=self.error_string))
+        verdict = types.SimpleNamespace(status=4, result=types.SimpleNamespace(    # 4 = STATUS_SUCCEEDED
+            error_code=self.error_code, error_string=self.error_string))
         handle = types.SimpleNamespace(accepted=accepted, get_result_async=lambda: types.SimpleNamespace(
             done=lambda: True, result=lambda: verdict))
         fut = types.SimpleNamespace(done=lambda: True, result=lambda: handle)

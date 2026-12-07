@@ -29,6 +29,7 @@ setup(
             "handoff_real = water_bottle_robot.manipulation.handoff_real:main",
             "handoff_real_check = water_bottle_robot.manipulation.handoff_real_check:main",
             "handoff_ros = water_bottle_robot.manipulation.handoff_ros:main",
+            "table_pickup = water_bottle_robot.manipulation.table_pickup:main",
             # navigation
             "go_to_fountain = water_bottle_robot.navigation.go_to_fountain:main",
             "obstacle_avoidance = water_bottle_robot.reactive.obstacle_avoidance:main",

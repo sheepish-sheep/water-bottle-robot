@@ -33,13 +33,24 @@ import time
 
 from water_bottle_robot.manipulation.handoff_controller import (
     Kinematics, Limits, Result, RobotInterface, grasp_height, plan_reach, run_handoff)
-from water_bottle_robot.manipulation.robot_defaults import CLOSE_PCT, TUG_FORCE, real_robot_limits
+from water_bottle_robot.manipulation.robot_defaults import CLOSE_PCT, TUG, TUG_FORCE, real_robot_limits
 
 LOG_DIR = os.path.expanduser(os.environ.get("WBR_LOG_DIR", "~/ament_ws/artifacts/handoff_real"))
 
 
+# Tug detector settings for the real robot, shared with the pickup (robot_defaults.py);
+# handoff_real_check uses them too.
+REAL_TUG = TUG
+
+
 class Abort(Exception):
     """Stop the run: halt all motion and exit."""
+
+
+def motion_timeout(robot, timeout):
+    """`timeout`, or longer if the commanded moves need it at their speeds (low --speed)."""
+    travel = max((abs(tgt - robot.joint(j)) / robot.speeds[j] for j, tgt in robot.targets.items()), default=0.0)
+    return max(timeout, 1.25 * travel + 3.0)
 
 
 class StretchRobot(RobotInterface):
@@ -55,6 +66,7 @@ class StretchRobot(RobotInterface):
         self.close_pct, self.holding_pct, self.tug_sign = close_pct, holding_pct, tug_sign
         self.log = log
         self.targets = {}
+        self.speeds = {}
         self.grip_cmd = None
         self.phase = ""
         self.eoa = set(robot.end_of_arm.joints)
@@ -115,7 +127,7 @@ class StretchRobot(RobotInterface):
             self.r.end_of_arm.move_to(joint, target, v_r=speed)
         else:
             return   # e.g. no wrist pitch/roll on a robot without the dex wrist
-        self.targets[joint] = target
+        self.targets[joint], self.speeds[joint] = target, speed
 
     def turn_base(self, angle, speed):
         # Fixed-spot mode puts the bottle on the arm's line, so the plan never turns.
@@ -154,6 +166,7 @@ class StretchRobot(RobotInterface):
         return True
 
     def wait_motion(self, timeout=15.0):
+        timeout = motion_timeout(self, timeout)
         t0, ok = time.time(), 0
         while time.time() - t0 < timeout:
             ok = ok + 1 if self.motion_done() else 0
@@ -317,6 +330,8 @@ def hand_over_if_holding(robot):
             time.sleep(1.5)
         except (EOFError, KeyboardInterrupt):
             pass
+        except Abort as e:   # the driver is gone: still finish shutting down
+            print("couldn't open the gripper:", e)
 
 
 def new_log(columns):

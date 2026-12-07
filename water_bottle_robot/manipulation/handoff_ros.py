@@ -31,7 +31,8 @@ import time
 from water_bottle_robot.manipulation.handoff_controller import RobotInterface
 from water_bottle_robot.manipulation.robot_defaults import CLOSE_PCT, OPEN_PCT
 from water_bottle_robot.manipulation.handoff_real import (
-    LOG_COLUMNS, Abort, add_handoff_args, confirm, hand_over_if_holding, new_log, plan_from_args, run)
+    LOG_COLUMNS, Abort, add_handoff_args, confirm, hand_over_if_holding, motion_timeout, new_log, plan_from_args,
+    run)
 
 
 class RosRobot(RobotInterface):
@@ -44,6 +45,7 @@ class RosRobot(RobotInterface):
     TOL = {"lift": 0.015, "arm": 0.01, "wrist_yaw": 0.05, "wrist_pitch": 0.05, "wrist_roll": 0.05}
     STILL = {"lift": 0.005, "arm": 0.005}   # m/s; wrist joints use 0.05 rad/s
     GOAL_RETRY_S = 3.0
+    REPLY_TIMEOUT_S = 3.0      # driver not answering for this long = it's gone
 
     # "Open" asks for wider than any gripper opens; stretch_driver clips gripper goals to the
     # robot's own range (fail_out_of_range_goal is off by default), so this means fully open.
@@ -63,6 +65,7 @@ class RosRobot(RobotInterface):
         self.gripper_speed = gripper_speed
         self.pending = {}          # joint name -> (position, speed); sent as one goal
         self.targets = {}
+        self.speeds = {}
         self.grip_cmd = None
         self.phase = ""
         self.runstopped = False
@@ -212,7 +215,7 @@ class RosRobot(RobotInterface):
         if not self.has_joint(name):
             return   # e.g. no wrist pitch/roll without the dex wrist
         self.pending[name] = (float(target), float(speed))
-        self.targets[joint] = target
+        self.targets[joint], self.speeds[joint] = target, speed
 
     def turn_base(self, angle, speed):
         if abs(angle) > math.radians(1.0):
@@ -244,7 +247,10 @@ class RosRobot(RobotInterface):
         t0 = time.time()
         while True:
             fut = self.node.move_to_pose(goal, blocking=False)
+            sent = time.time()
             while fut is not None and not fut.done():
+                if time.time() - sent > self.REPLY_TIMEOUT_S:
+                    raise Abort(f"the driver didn't answer the goal {goal} (still running?)")
                 time.sleep(0.01)
             handle = fut.result() if fut is not None else None
             if handle is not None and handle.accepted:
@@ -256,10 +262,18 @@ class RosRobot(RobotInterface):
 
     def halt(self):
         self.pending.clear()
-        try:
-            self.node.stop_the_robot()
-        except Exception as e:
-            print("halt:", e)
+
+        def stop():
+            try:
+                self.node.stop_the_robot()
+            except Exception as e:
+                print("halt:", e)
+        # stop_the_robot waits for the driver's reply forever: don't hang on a dead driver
+        th = threading.Thread(target=stop, daemon=True)
+        th.start()
+        th.join(self.REPLY_TIMEOUT_S)
+        if th.is_alive():
+            print("halt: the driver didn't confirm the stop. USE THE RUN-STOP BUTTON.")
 
     # --- waiting ---
     def check_results(self):
@@ -282,7 +296,10 @@ class RosRobot(RobotInterface):
         if self.base_future is not None:
             if not self.base_future.done():
                 return False
-            self.base_future = None
+            from action_msgs.msg import GoalStatus
+            done, self.base_future = self.base_future.result(), None
+            if done.status != GoalStatus.STATUS_SUCCEEDED:     # errors are caught by check_results above
+                raise Abort("the base move was interrupted")
         if not self.base_done():
             return False
         for j, tgt in self.targets.items():
@@ -293,6 +310,7 @@ class RosRobot(RobotInterface):
 
     def wait_motion(self, timeout=15.0):
         self.flush()
+        timeout = motion_timeout(self, timeout)
         t0, ok = time.time(), 0
         while time.time() - t0 < timeout:
             ok = ok + 1 if self.motion_done() else 0
@@ -305,9 +323,12 @@ class RosRobot(RobotInterface):
 
     def wait_gripper(self, timeout=3.0):
         self.flush()
-        t0, still = time.time(), 0
+        # From the position: the driver's finger velocity is scaled so small (< 0.005 even at
+        # full speed) that it can't tell moving from still.
+        t0, still, last = time.time(), 0, self.finger()
         while time.time() - t0 < timeout:
-            moving = abs(self._js(self.GRIPPER)[1]) > 0.05
+            pos = self.finger()
+            moving, last = abs(pos - last) > 0.002, pos   # rad per tick, ~0.5 pct
             still = still + 1 if (time.time() - t0 > 0.3 and not moving) else 0
             if still >= 5:
                 return True
@@ -343,9 +364,13 @@ def shutdown_ros(node, wait=2.0):
 
 def make_node():
     import hello_helpers.hello_misc as hm
+    from rclpy.signals import uninstall_signal_handlers
     from std_msgs.msg import Bool
 
     node = hm.HelloNode.quick_create("handoff_ros")   # starts rclpy, waits for the driver's action + services
+    # rclpy's own Ctrl-C handler shuts ROS down at once, and then halt() can't reach the driver.
+    # Without it Ctrl-C is a plain KeyboardInterrupt; main() stops the robot, then shuts ROS down.
+    uninstall_signal_handlers()
     return node, Bool
 
 

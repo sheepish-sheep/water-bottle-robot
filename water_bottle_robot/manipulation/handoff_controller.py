@@ -69,11 +69,13 @@ class Limits:
     tip_extent: float = 0.035       # m, measured from the model (open fingertips, arm 0)
     bottle_radius_max: float = 0.040  # m, largest bottle we plan for
     unfold_margin: float = 0.03     # m
+    unfold_arm: float = 0.0         # m: arm this far out while unfolding. At 0 the gripper's swing can
+                                    # hit the lift's rail (seen on the robot); table_pickup uses 0.10
 
     @property
     def arm_reach_min(self):
         """Smallest arm extension at the grasp, so unfolding can't hit the bottle."""
-        return self.grasp_depth + self.bottle_radius_max + self.tip_extent + self.unfold_margin
+        return self.grasp_depth + self.bottle_radius_max + self.tip_extent + self.unfold_margin + self.unfold_arm
     take_lift: float = 0.0          # m: raise after closing. 0: lifting while the person still
                                     # grips the bottom twists the bottle in the fingers (+5 deg tilt in sim)
     release_wait: float = 1.8       # s: time for the person to let go
@@ -136,7 +138,7 @@ def grasp_height(hand_top_z, bottle_top_z, lim: Limits):
     """Where to grasp the bottle: clear of the person's hand, below the bottle's shoulder.
     Returns (z, ok, reason)."""
     z = hand_top_z + lim.hand_clearance
-    if z > bottle_top_z - lim.top_margin:
+    if z > bottle_top_z - lim.top_margin + 1e-6:   # 1e-6: a spot exactly at the limit is fine despite rounding
         return z, False, "person is holding the bottle too high -- ask them to hold it lower"
     return z, True, ""
 
@@ -409,6 +411,11 @@ def run_handoff(robot: RobotInterface, kin=Kinematics(), lim=Limits(), result: R
                 return (yield from give_up(f"bottle needs arm {arm_grasp:.2f} m: out of reach"))
             if abs(off) <= lim.align_tol:
                 break
+            # Bottle nearer than planned: the open fingertips may already be beside it, and driving
+            # would sweep them into the bottle or the hand. Back off first.
+            if robot.joint("arm") > arm_grasp - (lim.grasp_depth + lim.bottle_radius_max + lim.tip_extent):
+                robot.move("arm", max(kin.arm_min, arm_grasp - lim.align_look_back), lim.arm_speed)
+                yield from settle()
             robot.translate_base(off, lim.base_speed)    # base +x carries the arm's line toward the bottle
             yield from settle()
             shifted += off
@@ -451,6 +458,9 @@ def run_handoff(robot: RobotInterface, kin=Kinematics(), lim=Limits(), result: R
     robot.move("lift", min(p.lift, lim.unfold_lift_max), lim.lift_speed)
     yield from settle()
     phase("UNFOLD")
+    if lim.unfold_arm > 0:           # after the lift: going out earlier could hit a table from below
+        robot.move("arm", lim.unfold_arm, lim.arm_speed)
+        yield from settle()
     robot.move("wrist_pitch", 0.0, lim.wrist_speed)
     robot.move("wrist_roll", 0.0, lim.wrist_speed)
     robot.move("wrist_yaw", 0.0, lim.wrist_speed)

@@ -1,3 +1,5 @@
 __pycache__/
 *.pyc
 *.swp
+MUJOCO_LOG.TXT
+.pytest_cache/
