@@ -58,6 +58,8 @@ def commands(args, start):
     """The stages: (name, what moves, command)."""
     pick = ["ros2", "run", "water_bottle_robot", "pickup_ros", "--scenario", args.scenario, "--no-nav",
             "--speed", str(args.speed)]
+    if not args.loose_grasp:
+        pick.append("--strict-grasp")               # don't drive to the fountain if the grasp is unconfirmed
     if args.scenario == "handoff":
         pick.append("--carry")                       # fold into the travel pose to drive with it
     if args.bottle:
@@ -90,6 +92,9 @@ def main():
     ap.add_argument("--controller", choices=["reactive", "nav2"], default="reactive")
     ap.add_argument("--max-v", type=float, default=0.15, help="m/s driving with the bottle")
     ap.add_argument("--speed", type=float, default=1.0, help="pickup arm/lift speed fraction")
+    ap.add_argument("--loose-grasp", action="store_true",
+                    help="let the pickup go on even when it can't confirm the grasp (default: strict -- "
+                         "an unconfirmed grasp is a miss, so the trip never drives off empty-handed)")
     ap.add_argument("--bottle", help="bottle file for the pickup (default: config/bottle.yaml)")
     ap.add_argument("--from", dest="start_stage", choices=["pickup", "fountain", "give"], default="pickup",
                     help="skip the stages before this one (e.g. the robot already holds the bottle)")

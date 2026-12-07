@@ -738,3 +738,22 @@ def test_give_keeps_the_bottle_if_nobody_takes_it():
     _drive(r, give(r, PickupConfig(bottle_height=0.27, handover_timeout=3.0), res), res)
     assert not res.ok and "nobody took" in res.reason
     assert r.gripper_holding() and r.joint("arm") < 0.02
+
+
+def test_strict_grasp_retries_then_aborts_when_it_cant_confirm():
+    # senses off, head blind during the check, effort won't reject (default): normally this goes on
+    # "as if held". With grasp_if_unsure False it must treat each as a MISS, retry, then abort --
+    # so the full trip never drives to the fountain empty-handed.
+    r = FakeRobot((1.0, 0.2, 0.88), senses=False, slips=True)
+    res = run_with_blind_verify(r, PickupConfig(bottle_height=0.27, grasp_if_unsure=False))
+    assert not res.ok
+    assert "no grasp after" in res.reason
+    assert any(n == "MISS" for n, _ in res.log)                 # it did retry
+    assert not any(n == "UNVERIFIED" for n, _ in res.log)       # never "went on as if held"
+
+
+def test_loose_grasp_is_still_the_default():
+    # the default (grasp_if_unsure True) keeps the old behaviour: unconfirmed -> go on as if held
+    r = FakeRobot((1.0, 0.2, 0.88), senses=False, slips=True)
+    res = run_with_blind_verify(r)
+    assert res.ok and any(n == "UNVERIFIED" for n, _ in res.log)
