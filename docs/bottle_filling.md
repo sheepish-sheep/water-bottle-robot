@@ -5,8 +5,10 @@ How the robot fills the bottle once it has carried it to the fountain. This is t
 [`research_control_and_docking.md`](research_control_and_docking.md) Q2 works out in detail and
 deliberately stops before — its "step 9: filling itself is out of scope". This doc is that step 9.
 
-**Nothing here is built or tested yet.** It is a plan to implement from. No real water goes near
-the robot until the sequence is proven dry and the instructor has approved it (see Safety).
+**Status:** the task *logic* is implemented in `manipulation/fill_task.py` and unit-tested
+(`test/test_fill_task.py`, a mock fountain where the bottle gains weight only when the mouth is
+truly under the spout). Not yet run on the robot, no ROS wrapper yet, no real water. Nothing moves
+near real water until the sequence is proven dry and the instructor has approved it (see Safety).
 
 ## The fountain we're filling at
 
@@ -63,9 +65,11 @@ arm side toward the fountain, and the bottle **mouth** is aligned under the spou
    stream, no weight) the mouth is likely outside the IR sensor zone; if flow is visible but the
    weight is flat, the mouth is just off the stream. Either way, **jog the mouth in a small search**
    and watch for the weight to start rising:
-   - a small raster/spiral, roughly ±1.5 cm, in the two directions that move the mouth in the
-     alcove — **base translate** along the wall (left/right) and **lift** (up/down a cm) — keeping
-     the bottle upright and not pushing deeper into the basin;
+   - a small raster/spiral, roughly ±1.5 cm, in the two **horizontal** directions that move the
+     mouth *across* the vertical stream — **base translate** along the wall (left/right) and **arm**
+     extension (toward/away from the wall). (Not lift: the stream is vertical, so raising or
+     lowering the mouth along it doesn't change whether it's caught — lift only sets the height to
+     sit under the spout.) Keep the bottle upright and don't push deeper into the basin;
    - step ~5 mm at a time, pause ~1 s, keep the step that makes the weight climb (hill-climb toward
      "going in"), and once weight is rising steadily, stop searching and hold there;
    - give up after ~4 cm of search with no weight gain → back out and abort the fill (don't keep
@@ -116,7 +120,7 @@ becomes dock → fill → retract before the drive back.
 The robot already measures arm/lift effort for its grasp checks, so "is it full yet" needs **no new
 sensor** — a bottle gaining ~0.5 kg of water is a large, monotonic change in lift effort, far bigger
 than the ~2 % jitter the grasp check already copes with. It also doubles as the fill-*started* check
-(step 2) and the did-we-get-water check (step 5). Calibrate once: log lift effort for empty vs full
+(step 2) and the did-we-get-water check (step 6). Calibrate once: log lift effort for empty vs full
 at the carry pose.
 
 ## Failure modes and handling
@@ -128,21 +132,23 @@ at the carry pose.
 | Bottle won't fit / clips the alcove | tilted or off-center insertion, or too tall for the spout | approach straight and upright, centered (docking < 5 mm); lower the lift to enter, then raise under the spout; store the measured clearance. |
 | Bottle overflows | weight/overflow signal missed | the WAIT timeout caps it; auto shut-off is the backstop. |
 | Bottle slips in the gripper as it fills | ~0.5 kg of water added | monitor grip; a full bottle is still within the gripper's hold, but check grip effort and abort to a safe stow if it drops. |
-| Bottle tilts and pours during retract | wrist not holding upright | keep the grasp orientation locked through RETRACT; move the lift before the arm. |
+| Bottle tilts and pours during retract | wrist not holding upright | keep the grasp orientation locked through RETRACT; pull the arm in (out of the alcove) first, then lower the lift. |
 
 ## What needs building
 
-1. **`manipulation/fill_task.py`** — a generator in the same style as `pickup_task.py`
-   (`PRESENT → CONFIRM → ADJUST → WAIT → RETRACT → VERIFY`, each a phase, aborts on effort/vision
-   checks), driven on the real robot by a thin `fill_ros` wrapper, and testable in MuJoCo with a
-   mock fountain. Config in `bottle.yaml` / a new `fountain.yaml`: spout offset from the tag, present
-   depth, alcove clearance, full-water weight (stop-before-brim target), timeout, search extent/step.
-2. **The MuJoCo mock fountain** — a wall + basin + spout cylinder + the tag plane, the way
-   `pickup_scene.py` adds marked bottles, plus a **stream model that adds weight to the bottle only
-   while the mouth is actually under the spout axis** (and spills otherwise) so both the
-   going-in/weight finish *and* the ADJUST search can be unit-tested without real water.
-3. **The weight calibration** — empty vs full lift effort at the carry pose, logged on the robot.
-4. **Wire it into the trip** — `fountain_trip` / `go_to_fountain` call fill between arriving and
+1. **`manipulation/fill_task.py`** — DONE. The generator (`PRESENT → CONFIRM → ADJUST → FILL →
+   RETRACT → VERIFY`) and `FillConfig`, unit-tested in `test/test_fill_task.py` against a mock
+   fountain. Config still to move into `bottle.yaml` / a new `fountain.yaml` (spout offset from the
+   tag, present depth, alcove clearance, full-water weight, timeout, search extent/step).
+2. **A `fill_ros` wrapper** — to run `fill_task` on the real robot (reuse `RosPickupRobot` and
+   `step_task`, like `pickup_ros`), and implement `RosPickupRobot.stream_visible()` from the D405
+   (optional — the task runs weight-only without it). NOT written yet.
+3. **A MuJoCo mock fountain for integration** — a wall + basin + spout cylinder + the tag plane, the
+   way `pickup_scene.py` adds marked bottles, plus a **stream that adds weight only while the mouth
+   is under the spout axis** (the unit test already models this; this is the in-sim version).
+4. **The weight calibration** — empty vs full lift effort at the carry pose, logged on the robot;
+   set `FillConfig.full_delta` / `effort_sign` from it.
+5. **Wire it into the trip** — `fountain_trip` / `go_to_fountain` call fill between arriving and
    driving back, behind a flag (default off until proven).
 
 ## Safety — real water last

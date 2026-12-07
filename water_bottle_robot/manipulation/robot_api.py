@@ -124,3 +124,9 @@ class PickupRobot(RobotInterface):
         return None
 
     senses_holding = True   # gripper_holding() is meaningful (False on our real robot: bendy fingers)
+
+    def stream_visible(self):
+        """For filling (manipulation/fill_task.py): True/False if the gripper camera can tell whether
+        a water stream is flowing from the spout, None if it can't tell. None is fine -- the fill
+        then relies on the weight (lift_effort) alone. Flow != filling: see docs/bottle_filling.md."""
+        return None
