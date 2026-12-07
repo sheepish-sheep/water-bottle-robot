@@ -600,6 +600,10 @@ def main(argv=None):
     ap.add_argument("--carry", action="store_true",
                     help="--scenario handoff: still fold into the travel pose with the bottle afterwards "
                          "(to drive with it)")
+    ap.add_argument("--strict-grasp", action="store_true",
+                    help="if neither the cameras nor the gripper effort can confirm the grasp, treat it as a "
+                         "MISS (retry, then abort) instead of going on as if held. Use for the full trip so "
+                         "it never drives to the fountain empty-handed")
     ap.add_argument("--yes", action="store_true")
     args = ap.parse_args(argv)
     if args.release or args.give:
@@ -607,7 +611,8 @@ def main(argv=None):
 
     import dataclasses
     cfg = PickupConfig(scenario=args.scenario, hand_top_above_bottom=args.hand_top, stop_after=args.stop_after,
-                       handover=args.handover, handover_timeout=args.handover_timeout, carry=args.carry)
+                       handover=args.handover, handover_timeout=args.handover_timeout, carry=args.carry,
+                       grasp_if_unsure=not args.strict_grasp)
     if args.bottle:
         from water_bottle_robot import bottle_profile
         bottle = bottle_profile.load(args.bottle)
