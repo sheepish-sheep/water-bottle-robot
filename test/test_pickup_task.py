@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from water_bottle_robot.manipulation.handoff_controller import Kinematics, Limits, Result
-from water_bottle_robot.manipulation.pickup_task import Ctx, PickupConfig, pickup, release_open, release_stow, search
+from water_bottle_robot.manipulation.pickup_task import Ctx, PickupConfig, give, pickup, release_open, release_stow, search
 from water_bottle_robot.manipulation.robot_api import BottleView, PickupRobot
 
 KIN, LIM = Kinematics(), Limits()
@@ -699,3 +699,42 @@ def test_never_grasps_blind_at_a_remembered_spot():
             r.j["wrist_yaw"] = 1.0            # (FakeRobot's gripper camera needs the wrist straight)
         assert i < 30000
     assert not res.ok and r.grasps == 0, res.log
+
+
+def test_handoff_with_carry_ends_in_the_travel_pose():
+    """--scenario handoff --carry (the fountain trip): after taking the bottle from the hand, fold
+    into the travel pose to drive with it. Without --carry it stays where it took it (unchanged)."""
+    r = FakeRobot((1.1, -0.3, 0.88))
+    res = run(r, scenario="handoff", hand_top_above_bottom=0.09, carry=True)
+    names = [n for n, _ in res.log]
+    assert res.ok and "TAKE" in names and "CARRY" in names
+    assert r.gripper_holding() and r.joint("arm") < 0.02
+    r2 = FakeRobot((1.1, -0.3, 0.88))
+    res2 = run(r2, scenario="handoff", hand_top_above_bottom=0.09)
+    assert res2.ok and "CARRY" not in [n for n, _ in res2.log]
+
+
+def test_give_hands_over_a_carried_bottle_on_a_pull():
+    r = FakeRobot((1.0, 0.2, 0.88))
+    assert run(r).ok and r.holding                     # picked up and carried (travel pose)
+    base = r.base_pose()
+    r.tug_at = 1e9
+    res = Result()
+    gen = give(r, PickupConfig(bottle_height=0.27), res)
+    for i, _ in enumerate(gen):
+        r._step()
+        if res.phase == "HANDOVER" and r.tug_at > r.t + 100:
+            r.tug_at = r.t + 3.0
+        assert i < 30000, res.log[-10:]
+    assert res.ok, res.log
+    assert not r.holding and r.joint("arm") < 0.02
+    assert np.allclose(r.base_pose(), base)            # never moves the base
+
+
+def test_give_keeps_the_bottle_if_nobody_takes_it():
+    r = FakeRobot((1.0, 0.2, 0.88))
+    assert run(r).ok
+    res = Result()
+    _drive(r, give(r, PickupConfig(bottle_height=0.27, handover_timeout=3.0), res), res)
+    assert not res.ok and "nobody took" in res.reason
+    assert r.gripper_holding() and r.joint("arm") < 0.02

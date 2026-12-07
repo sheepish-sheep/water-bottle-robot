@@ -181,3 +181,22 @@ def test_watch_catches_wiggling_without_progress_and_then_starts_over():
 def test_watch_steady_progress_is_fine():
     w = ProgressWatch()
     assert not any(w.update(t * 0.1, 0.02 * t, 0.0, 0.0, 20.0 - 0.02 * t) for t in range(900))
+
+
+def test_prefers_a_roomy_spot_over_one_squeezed_against_the_keepout():
+    """Recording at the WVH fountain offered a spot 0.28 m from a wall: reachable, but with no room to
+    turn. With prefer_cost it offers the closest spot farther out (cost <= prefer_cost) instead."""
+    cost = grid(0)
+    cost[:, :10] = 100                   # keep-out on the left
+    for c, v in ((10, 95), (11, 90), (12, 85), (13, 70)):    # inflation falling off away from it
+        cost[:, c] = v
+    x, y = cell_center(10, 8)
+    _, _, (nx, _) = check_spot(cost.ravel().tolist(), 20, 20, RES, OX, OY, x, y, map_vals=grid(0).ravel().tolist())
+    assert math.isclose(nx, cell_center(10, 10)[0])                      # old: right at the edge
+    _, _, (nx, ny) = check_spot(cost.ravel().tolist(), 20, 20, RES, OX, OY, x, y, map_vals=grid(0).ravel().tolist(),
+                                prefer_cost=78)
+    assert math.isclose(nx, cell_center(10, 13)[0]) and math.isclose(ny, y)   # the first roomy column
+    cost[:, 13:] = 90                    # nothing roomy anywhere: falls back to the closest reachable one
+    _, _, (nx, _) = check_spot(cost.ravel().tolist(), 20, 20, RES, OX, OY, x, y, map_vals=grid(0).ravel().tolist(),
+                               prefer_cost=78)
+    assert math.isclose(nx, cell_center(10, 10)[0])

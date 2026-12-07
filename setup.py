@@ -32,6 +32,7 @@ setup(
             "table_pickup = water_bottle_robot.manipulation.table_pickup:main",
             # navigation
             "go_to_fountain = water_bottle_robot.navigation.go_to_fountain:main",
+            "fountain_trip = water_bottle_robot.navigation.fountain_trip:main",
             "obstacle_avoidance = water_bottle_robot.reactive.obstacle_avoidance:main",
             # perception
             "offered_bottle_detector = water_bottle_robot.perception.offered_bottle_detector:main",

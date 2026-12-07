@@ -48,6 +48,21 @@ How it works:
     Nav2's /cmd_vel is forwarded to --cmd-topic (the class launch doesn't).
   * At the end, turns in place to face the fountain.
 
+3) Fountains Nav2 can't reach (the WVH one is in a nook behind a keep-out strip): the entry's
+   x, y, yaw is a STAGING spot Nav2 can reach (the nook's mouth) and its `final` is where the robot
+   was parked by hand. After reaching the staging spot, a FINISH step (navigation/fountain_finish.py)
+   drives the last bit without Nav2: turn toward the final spot, drive straight to it slowly, turn to
+   its heading. It never swerves: if the lidar sees anything in the way it stops and gives up.
+     * Recording: when --add/--add-here offers a reachable spot and you take it, the spot you were
+       at is kept as `final` automatically. Or, parked at the fountain:
+           ros2 run water_bottle_robot go_to_fountain --add-final fountain
+     * --finish map (default): the final spot straight from the saved map coordinates.
+     * --finish camera: first the head camera finds an ArUco marker (DICT_6X6_250) taped beside the
+       fountain and corrects the final spot by how far the marker seems to have moved since it was
+       recorded (cancels AMCL's error). Record the marker once, parked at the fountain, with the
+       head camera running:  --add-final fountain --marker-id 23 --marker-size 0.14
+     * --finish none: stop at the staging spot.
+
 Ctrl+C stops the robot.
 """
 import argparse
@@ -59,6 +74,7 @@ import time
 import numpy as np
 import yaml
 
+from water_bottle_robot.navigation import fountain_finish as ff
 from water_bottle_robot.reactive.obstacle_avoidance import DEFAULTS, clean_scan, decide, rear_min, wrap
 
 # Outside the package: an installed package's own folder gets overwritten on every rebuild.
@@ -202,7 +218,14 @@ def main_area(g, floor=None):
     return (label == best_id).reshape(h, w) if best_n else np.zeros((h, w), dtype=bool)
 
 
-def check_spot(cost, width, height, res, ox, oy, x, y, map_vals=None, floor=None, search_r=3.0):
+# Costmap value (OccupancyGrid scale) at about 0.5 m from a wall or keep-out zone with the class
+# params (robot_radius 0.27, inflation_radius 0.55, cost_scaling_factor 1.0): 253*exp(-(0.5-0.27)) =
+# 201 -> 78 on the 0..100 scale. Spots at or below it leave room to turn in place, also with the
+# bottle-holding wrist sticking out; a spot right at the edge of what Nav2 accepts (98) doesn't.
+ROOMY_COST = 78
+
+
+def check_spot(cost, width, height, res, ox, oy, x, y, map_vals=None, floor=None, search_r=3.0, prefer_cost=None):
     """Can Nav2 plan to (x, y) from the rest of the map? cost: flat row-major costmap values (-1
     unknown, 0..100), e.g. the global costmap, which includes walls, keep-out zones and the robot's
     size. map_vals: the map on the same grid (map_on_grid), used to search only through open floor,
@@ -211,7 +234,9 @@ def check_spot(cost, width, height, res, ox, oy, x, y, map_vals=None, floor=None
     nearest): cost_here is None if (x, y) is off the costmap; fine says whether Nav2 can plan to
     (x, y) from the hallways; if not,
     nearest is the closest such (x, y) within search_r m that the robot could get to from (x, y)
-    without crossing a wall (None if none)."""
+    without crossing a wall (None if none). prefer_cost: if set, nearest is the closest one whose
+    cost is at most this (roomier: farther from walls) if there is one within search_r, else the
+    closest one at all."""
     g = np.asarray(cost, dtype=np.int16).reshape(height, width)
     mv = None if map_vals is None else np.asarray(map_vals, dtype=np.int16).reshape(height, width)
     c, r = int(math.floor((x - ox) / res)), int(math.floor((y - oy) / res))
@@ -232,8 +257,8 @@ def check_spot(cost, width, height, res, ox, oy, x, y, map_vals=None, floor=None
     # the first good cells found: the closest by walking, not as the crow flies, so a spot just
     # behind a wall that's only reachable the long way round loses to one on the robot's side.
     n = int(search_r / res)
-    seen, frontier, best = {(r, c)}, [(r, c)], None
-    while frontier and best is None:
+    seen, frontier, best, roomy = {(r, c)}, [(r, c)], None, None
+    while frontier and (roomy is None if prefer_cost is not None else best is None):
         nxt = []
         for rr, cc in frontier:
             # 4-connected on purpose: a sloped wall on the map is a staircase of cells touching only
@@ -246,9 +271,14 @@ def check_spot(cost, width, height, res, ox, oy, x, y, map_vals=None, floor=None
                 nxt.append((a, b))
                 if ok(a, b):
                     d = math.hypot(a - r, b - c)   # among equally short walks, the closest
-                    if best is None or d < best[0]:
+                    if best is None:
                         best = (d, a, b)
+                    elif d < best[0] and (prefer_cost is None or roomy is None):
+                        best = (d, a, b)
+                    if prefer_cost is not None and g[a, b] <= prefer_cost and (roomy is None or d < roomy[0]):
+                        roomy = (d, a, b)
         frontier = nxt
+    best = roomy or best
     if best is None:
         return here, False, None
     return here, False, (float(ox + (best[2] + 0.5) * res), float(oy + (best[1] + 0.5) * res))
@@ -330,6 +360,23 @@ def main():
                     help="don't ask before driving (--localize manual) or before saving a moved spot (--add/--add-here)")
     ap.add_argument("--force", action="store_true",
                     help="--add/--add-here: save the spot even if Nav2 can't plan to it")
+    ap.add_argument("--add-final", metavar="NAME",
+                    help="parked at fountain NAME (already recorded): save the robot's pose as its final spot, "
+                         "reached after the staging spot without Nav2 (and the marker, with --marker-id)")
+    ap.add_argument("--finish", choices=["map", "camera", "none"], default="map",
+                    help="how to cover the last bit from the staging spot to a fountain's final spot")
+    ap.add_argument("--finish-speed", type=float, default=0.08, help="m/s for the finish step")
+    ap.add_argument("--finish-timeout", type=float, default=90.0, help="s for the finish step")
+    ap.add_argument("--marker-id", type=int, default=None, help="ArUco id beside the fountain (recording)")
+    ap.add_argument("--marker-size", type=float, default=0.14, help="m, the marker's black square")
+    ap.add_argument("--marker-dict", default="DICT_6X6_250")
+    ap.add_argument("--wait", type=float, default=0.0, help="s to stay at the fountain (e.g. while filling)")
+    ap.add_argument("--return-to", metavar="X,Y,YAW|here", default=None,
+                    help="after the fountain (and --wait), drive back to this map pose: 'here' = where this run "
+                         "started; X,Y,YAW = e.g. where a whole trip started (fountain_trip passes it). Backs out "
+                         "of the nook first if the fountain has a final spot")
+    ap.add_argument("--camera-topic", default="/camera/color/image_raw")
+    ap.add_argument("--camera-info-topic", default="/camera/color/camera_info")
     args = ap.parse_args()
 
     import rclpy
@@ -372,7 +419,10 @@ def main():
 
     def save_checked(name, x, y, yaw, fountain_xy):
         """Save a fountain after checking that Nav2 can plan to the spot. fountain_xy: where the
-        fountain itself is (to face it if the spot has to move). Returns False if not saved."""
+        fountain itself is (to face it if the spot has to move). Returns False if not saved.
+        If the spot is moved to one Nav2 can reach, the original is kept as the entry's `final`
+        (the finish step drives there from the moved spot without Nav2)."""
+        orig, moved = (x, y, yaw), False
         cm = {}
         nav.create_subscription(OccupancyGrid, "/global_costmap/costmap", lambda m: cm.update(m=m), latched)
         nav.create_subscription(OccupancyGrid, "/map", lambda m: cm.update(map=m), latched)
@@ -406,7 +456,7 @@ def main():
                 print("WARNING: couldn't find the map's image file, so I can't tell scanned floor from grey "
                       "(unscanned) space. Check in RViz that the spot is on white floor, or pass --map-yaml.")
             here, fine, near = check_spot(m.data, m.info.width, m.info.height, m.info.resolution, o.x, o.y, x, y,
-                                          map_vals=mvals, floor=floor)
+                                          map_vals=mvals, floor=floor, prefer_cost=ROOMY_COST)
             if not fine:
                 why = ("off the map" if here is None else "in unknown (grey) space" if here < 0 else
                        "inside a keep-out zone, a wall, or too close to one" if here >= BLOCKED_COST else
@@ -422,20 +472,212 @@ def main():
                     nx, ny = near
                     nyaw = math.atan2(fountain_xy[1] - ny, fountain_xy[0] - nx)
                     print(f"The nearest spot Nav2 can reach is ({nx:.2f}, {ny:.2f}), "
-                          f"{math.hypot(nx - x, ny - y):.2f} m away. The robot would stop there and turn to face "
-                          "the fountain.")
+                          f"{math.hypot(nx - x, ny - y):.2f} m away. Nav2 would take the robot there, then the "
+                          "finish step drives the rest of the way, straight to this spot, without Nav2.")
                     if ask("Save that spot instead?"):
-                        x, y, yaw = nx, ny, nyaw
+                        x, y, yaw, moved = nx, ny, nyaw, True
                     elif not args.force:
                         print("Not saved. Move the robot a bit toward the open hallway and record again.")
                         return False
             else:
                 print(f"OK: Nav2 can plan to this spot (costmap value {here} of {BLOCKED_COST - 1}).")
         entry = {"name": name, "x": round(float(x), 3), "y": round(float(y), 3), "yaw": round(float(yaw), 3)}
+        if moved:
+            entry["final"] = {k: round(float(v), 3) for k, v in zip(("x", "y", "yaw"), orig)}
+            print(f"The spot you were at is kept as the final spot: ({orig[0]:.2f}, {orig[1]:.2f}).")
         fountains = [e for e in load_fountains() if e["name"] != name] + [entry]
         save_fountains(fountains)
         print(f"saved {entry} to {FOUNTAINS_FILE} ({len(fountains)} fountain(s) total)")
         return True
+
+    # ----- head camera + ArUco marker (the camera version of the finish step) -----
+    shared = {}
+
+    def get_tf():
+        if "tf" not in shared:
+            shared["tf"] = Buffer()
+            shared["tfl"] = TransformListener(shared["tf"], nav)
+        return shared["tf"]
+
+    def tf_matrix(target, source):
+        """4x4 transform target <- source from TF (latest), or None."""
+        try:
+            t = get_tf().lookup_transform(target, source, Time())
+        except Exception:
+            return None
+        q, p = t.transform.rotation, t.transform.translation
+        x, y, z, w = q.x, q.y, q.z, q.w
+        T = np.eye(4)
+        T[:3, :3] = [[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                     [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]]
+        T[:3, 3] = [p.x, p.y, p.z]
+        return T
+
+    def switch_mode(mode):
+        cli = nav.create_client(Trigger, f"/switch_to_{mode}_mode")
+        if cli.wait_for_service(timeout_sec=2.0):
+            fut = cli.call_async(Trigger.Request())
+            rclpy.spin_until_future_complete(nav, fut, timeout_sec=5.0)
+
+    def move_head(pan, tilt, secs=1.5):
+        """Pan/tilt the head with the driver's FollowJointTrajectory. If the driver refuses it in
+        navigation mode, switch to position mode for the move and back. Returns True if it moved."""
+        from builtin_interfaces.msg import Duration
+        from control_msgs.action import FollowJointTrajectory
+        from rclpy.action import ActionClient
+        from trajectory_msgs.msg import JointTrajectoryPoint
+        if "head" not in shared:
+            shared["head"] = ActionClient(nav, FollowJointTrajectory, "/stretch_controller/follow_joint_trajectory")
+        cli = shared["head"]
+        if not cli.wait_for_server(timeout_sec=3.0):
+            log.warn("no /stretch_controller/follow_joint_trajectory: can't move the head")
+            return False
+        goal = FollowJointTrajectory.Goal()
+        goal.trajectory.joint_names = ["joint_head_pan", "joint_head_tilt"]
+        pt = JointTrajectoryPoint()
+        pt.positions = [float(pan), float(max(-1.5, min(0.7, tilt)))]
+        pt.time_from_start = Duration(sec=int(secs), nanosec=int((secs % 1) * 1e9))
+        goal.trajectory.points = [pt]
+
+        def send():
+            fut = cli.send_goal_async(goal)
+            rclpy.spin_until_future_complete(nav, fut, timeout_sec=5.0)
+            h = fut.result()
+            if h is None or not h.accepted:
+                return False
+            res = h.get_result_async()
+            rclpy.spin_until_future_complete(nav, res, timeout_sec=secs + 5.0)
+            return res.result() is not None and res.result().result.error_code == 0
+        if send():
+            return True
+        switch_mode("position")
+        ok = send()
+        switch_mode("navigation")
+        return ok
+
+    def look_at(px, py, pz):
+        """Point the head camera at map point (px, py, pz), using the head's own TF frames."""
+        Tb = tf_matrix("base_link", "map")
+        Tpan, Ttilt = tf_matrix("base_link", "link_head_pan"), tf_matrix("base_link", "link_head_tilt")
+        if Tb is None or Tpan is None or Ttilt is None:
+            log.warn("no TF for the head (base_link -> link_head_pan / link_head_tilt): can't aim it")
+            return False
+        p = Tb @ [px, py, pz, 1.0]
+        a, b = Tpan[:3, 3], Ttilt[:3, 3]
+        pan = math.atan2(p[1] - a[1], p[0] - a[0])
+        for cand in (pan, pan - 2 * math.pi, pan + 2 * math.pi):      # the head pans -4.04 .. 1.73 rad
+            if -4.04 <= cand <= 1.73:
+                pan = cand
+                break
+        tilt = math.atan2(p[2] - b[2], math.hypot(p[0] - b[0], p[1] - b[1]))
+        return move_head(pan, tilt)
+
+    def sight_marker(marker_id, size, dictionary, aim, secs=3.0):
+        """Look for the ArUco marker around map point `aim` (x, y, z) with the head camera.
+        Returns ((x, y, yaw) of the marker on the map, its height z, sightings, spread m) or None."""
+        from sensor_msgs.msg import CameraInfo, Image
+        from water_bottle_robot.perception.ros_image import imgmsg_to_bgr
+        cam = shared.setdefault("cam", {})
+        if "subs" not in cam:
+            cam["subs"] = (nav.create_subscription(Image, args.camera_topic, lambda m: cam.update(img=m),
+                                                   qos_profile_sensor_data),
+                           nav.create_subscription(CameraInfo, args.camera_info_topic,
+                                                   lambda m: cam.update(info=m), qos_profile_sensor_data))
+        end = time.monotonic() + 5.0
+        while "info" not in cam and time.monotonic() < end:
+            rclpy.spin_once(nav, timeout_sec=0.1)
+        if "info" not in cam:
+            print(f"No camera info on {args.camera_info_topic}: is the head camera running? (in another terminal: "
+                  "ros2 launch stretch_core d435i_high_resolution.launch.py)")
+            return None
+        K = np.array(cam["info"].k, float).reshape(3, 3)
+        D = np.array(cam["info"].d, float) if len(cam["info"].d) else np.zeros(5)
+        ax, ay, az = aim
+        for dx in (0.0, 0.35, -0.35, 0.7, -0.7):      # look at the aim point, then a bit to each side
+            r = tf_matrix("map", "base_link")
+            if r is None:
+                return None
+            side = np.array([-(ay - r[1, 3]), ax - r[0, 3]])
+            side = side / max(np.linalg.norm(side), 1e-6)
+            look_at(ax + dx * side[0], ay + dx * side[1], az)
+            spin_end = time.monotonic() + 0.8           # let the head settle (blurry frames while it moves)
+            while time.monotonic() < spin_end:
+                rclpy.spin_once(nav, timeout_sec=0.05)
+            seen, last, end = [], None, time.monotonic() + secs
+            while time.monotonic() < end:
+                rclpy.spin_once(nav, timeout_sec=0.05)
+                m = cam.get("img")
+                if m is None or m is last:
+                    continue
+                last = m
+                T_cm = ff.detect_marker(imgmsg_to_bgr(m), K, D, marker_id, size, dictionary)
+                T_mc = tf_matrix("map", m.header.frame_id)
+                if T_cm is not None and T_mc is not None:
+                    seen.append(ff.marker_pose_2d(T_mc @ T_cm))
+            if len(seen) >= 5:
+                pose, spread = ff.average_poses([s[0] for s in seen])
+                return pose, float(np.mean([s[1] for s in seen])), len(seen), spread
+        return None
+
+    def record_marker(entry):
+        """Find the marker near the fountain (0.6 m ahead of the robot, at fountain height) and keep
+        where it is in the entry. The robot must be parked at the fountain, at its final spot."""
+        r, end = None, time.monotonic() + 10.0
+        while r is None and time.monotonic() < end:
+            rclpy.spin_once(nav, timeout_sec=0.1)
+            r = tf_matrix("map", "base_link")
+        if r is None:
+            print("No map -> base_link transform: can't look for the marker.")
+            return
+        x, y, yaw = r[0, 3], r[1, 3], math.atan2(r[1, 0], r[0, 0])
+        print(f"looking for ArUco {args.marker_id} ({args.marker_dict}, {args.marker_size * 100:.0f} cm) "
+              "with the head camera (the head moves)...")
+        got = sight_marker(args.marker_id, args.marker_size, args.marker_dict,
+                           (x + 0.6 * math.cos(yaw), y + 0.6 * math.sin(yaw), 0.9))
+        if got is None:
+            print("Marker NOT found. The fountain is saved without it (--finish map still works). Check the "
+                  "marker's id/size and that the head camera sees it, then run --add-final again.")
+            return
+        (mx, my, myaw), mz, n, spread = got
+        entry["marker"] = {"id": int(args.marker_id), "size": float(args.marker_size), "dict": args.marker_dict,
+                           "x": round(mx, 3), "y": round(my, 3), "z": round(mz, 3), "yaw": round(myaw, 3)}
+        print(f"marker {args.marker_id} at ({mx:.2f}, {my:.2f}), {mz:.2f} m up, from {n} sightings "
+              f"(spread {spread * 100:.1f} cm)" + ("  <- large: hold still / better light?" if spread > 0.03 else ""))
+
+    # ----- record the final spot (and the marker) at a fountain already recorded -----
+    if args.add_final:
+        fountains = load_fountains()
+        entry = next((e for e in fountains if e["name"] == args.add_final), None)
+        if entry is None:
+            rclpy.shutdown()
+            sys.exit(f"No fountain '{args.add_final}' in {FOUNTAINS_FILE}. Record it first (--add-here / --add).")
+        amcl_rec = {}
+        nav.create_subscription(PoseWithCovarianceStamped, "/amcl_pose", lambda m: amcl_rec.update(m=m), latched)
+        r, end = None, time.monotonic() + 15.0
+        while r is None and time.monotonic() < end:
+            rclpy.spin_once(nav, timeout_sec=0.2)
+            r = tf_matrix("map", "base_link")
+        if r is None:
+            rclpy.shutdown()
+            sys.exit("No map -> base_link transform. Is Nav2/AMCL running and the robot localized?")
+        if "m" in amcl_rec:
+            c = amcl_rec["m"].pose.covariance
+            sxy = math.sqrt(max(c[0], 0) + max(c[7], 0))
+            if sxy > 0.3 and not ask(f"WARNING: AMCL isn't sure where the robot is (about +-{sxy:.1f} m). Save anyway?"):
+                rclpy.shutdown()
+                sys.exit(1)
+        x, y, yaw = r[0, 3], r[1, 3], math.atan2(r[1, 0], r[0, 0])
+        entry["final"] = {"x": round(float(x), 3), "y": round(float(y), 3), "yaw": round(float(yaw), 3)}
+        print(f"final spot for '{args.add_final}': ({x:.2f}, {y:.2f}) facing {math.degrees(yaw):.0f} deg "
+              f"({math.hypot(x - entry['x'], y - entry['y']):.2f} m from its staging spot "
+              f"({entry['x']:.2f}, {entry['y']:.2f}))")
+        if args.marker_id is not None:
+            record_marker(entry)
+        save_fountains(fountains)
+        print(f"saved {entry} to {FOUNTAINS_FILE}")
+        rclpy.shutdown()
+        return
 
     # ----- record mode -----
     if args.add:
@@ -492,6 +734,11 @@ def main():
         x, y, yaw = pose
         print(f"robot is at ({x:.2f}, {y:.2f}) facing {math.degrees(yaw):.0f} deg on the map")
         ok = save_checked(args.add_here, x, y, yaw, (x + 0.6 * math.cos(yaw), y + 0.6 * math.sin(yaw)))
+        if ok and args.marker_id is not None:
+            fountains = load_fountains()
+            entry = next(e for e in fountains if e["name"] == args.add_here)
+            record_marker(entry)
+            save_fountains(fountains)
         print("Check in RViz that the robot model sits where it really is before trusting this.")
         rclpy.shutdown()
         if not ok:
@@ -503,8 +750,7 @@ def main():
         sys.exit(f"No fountains in {FOUNTAINS_FILE}. Record some first with --add NAME.")
 
     cmd_pub = nav.create_publisher(Twist, args.cmd_topic, 10)
-    tf_buf = Buffer()
-    TransformListener(tf_buf, nav)
+    tf_buf = get_tf()         # (shared with the head/marker helpers)
     scan = {}       # latest cleaned scan
     lidar = {}      # lidar yaw in base_link (from tf)
     amcl = {}       # latest /amcl_pose
@@ -661,6 +907,14 @@ def main():
         while robot_pose() is None:
             log.info("waiting for map -> base_link tf...", throttle_duration_sec=3.0)
             rclpy.spin_once(nav, timeout_sec=0.2)
+        if args.return_to == "here":
+            args.return_to = robot_pose()
+        elif args.return_to is not None:
+            try:
+                args.return_to = tuple(float(v) for v in args.return_to.split(","))
+                assert len(args.return_to) == 3
+            except (ValueError, AssertionError):
+                sys.exit(f"--return-to needs X,Y,YAW (map, m and rad) or 'here', not {args.return_to!r}")
 
         # ----- 3. nearest fountain by planned path length -----
         best = None
@@ -684,10 +938,8 @@ def main():
         log.info(f"going to '{goal['name']}' ({length:.1f} m away, giving up after {args.timeout:.0f} s)")
 
         # ----- 4. drive -----
-        start = time.monotonic()
-
-        def drive_nav2():
-            """Let Nav2's own controller drive to the goal (it avoids obstacles itself)."""
+        def drive_nav2(goal, start, timeout):
+            """Let Nav2's own controller drive to `goal` (it avoids obstacles itself)."""
             # The class launch (parcs_stretch_nav2 navigation.launch.py) leaves Nav2's controller on
             # /cmd_vel, but the driver listens on /stretch/cmd_vel: pass the commands on.
             if args.cmd_topic != "/cmd_vel" and not relay:
@@ -700,101 +952,201 @@ def main():
                 fb = nav.getFeedback()
                 if fb:
                     log.info(f"Nav2 driving, distance left: {fb.distance_remaining:.2f} m", throttle_duration_sec=2.0)
-                if time.monotonic() - start > args.timeout:
+                if time.monotonic() - start > timeout:
                     nav.cancelTask()
                     sys.exit("timed out")
             if nav.getResult() != TaskResult.SUCCEEDED:
-                sys.exit(f"Nav2 didn't reach the fountain: {nav.getResult()}")
+                sys.exit(f"Nav2 didn't reach '{goal['name']}': {nav.getResult()}")
 
-        if args.controller == "nav2":
-            drive_nav2()
-        else:
-            p = dict(DEFAULTS, max_v=args.max_v)
-            i0 = 0
-            turn_dir = 0
-            watch = ProgressWatch()
-            stuck_count = 0
-            backup_until = 0.0
-            handover = False
+        def finish(goal):
+            """Staging spot -> final spot, without Nav2 (fountain_finish.py). Exits if it can't."""
+            f = goal["final"]
+            target = (f["x"], f["y"], f["yaw"])
+            stop()
+            if args.finish == "camera":
+                mk = goal.get("marker")
+                if mk is None:
+                    log.warn("--finish camera, but no marker was recorded for this fountain: using the map spot. "
+                             "Record one at the fountain with --add-final NAME --marker-id ID")
+                else:
+                    got = sight_marker(mk["id"], mk["size"], mk.get("dict", "DICT_6X6_250"), (mk["x"], mk["y"], mk["z"]))
+                    if got is None:
+                        log.warn(f"marker {mk['id']} not seen: using the map spot")
+                    else:
+                        seen = got[0]
+                        corr = ff.corrected_final(target, (mk["x"], mk["y"], mk["yaw"]), seen)
+                        d, a = ff.correction_size(target, corr)
+                        if d > 0.5 or a > math.radians(25):
+                            log.warn(f"the marker says the spot moved {d:.2f} m / {math.degrees(a):.0f} deg: too much "
+                                     "to trust (wrong marker? AMCL lost?), using the map spot")
+                        else:
+                            log.info(f"marker {mk['id']} seen ({got[2]} sightings): final spot corrected by "
+                                     f"{d * 100:.0f} cm / {math.degrees(a):.1f} deg")
+                            target = corr
+            log.info(f"finish: from the staging spot to ({target[0]:.2f}, {target[1]:.2f}), "
+                     f"{math.hypot(target[0] - robot_pose()[0], target[1] - robot_pose()[1]):.2f} m, without Nav2")
+            straight_to(target, "finish")
+
+        def straight_to(target, what):
+            """Turn toward `target` (x, y, yaw), drive straight to it slowly, turn to its yaw (fountain_finish's
+            FinishController). Never swerves: stops and exits if something stays in the way for 10 s."""
+            ctrl = ff.FinishController(target, ff.FinishParams(v_max=args.finish_speed))
+            t0, blocked_since = time.monotonic(), None
             while True:
                 rclpy.spin_once(nav, timeout_sec=0.05)
                 now = time.monotonic()
-                if now - start > args.timeout:
+                if now - t0 > args.finish_timeout:
                     stop()
-                    sys.exit("timed out")
+                    sys.exit(f"{what} timed out after {args.finish_timeout:.0f} s")
                 cur = robot_pose()
                 if cur is None or not scan or now - scan["t"] > 0.5:
-                    stop()  # no pose or no fresh lidar: don't drive blind
-                    log.warn("paused: " + ("no map -> base_link pose" if cur is None else
-                                           f"no fresh lidar on {args.scan_topic}"), throttle_duration_sec=2.0)
-                    watch.anchor = None   # don't count the pause as being stuck
-                    continue
-                x, y, yaw = cur
-                to_goal = math.hypot(goal["x"] - x, goal["y"] - y)
-                if to_goal < args.arrive_tol:
                     stop()
-                    break
-
-                i0, off_path = closest_index(pts, x, y, i0)
-                if off_path > args.replan_dist:
-                    log.info(f"{off_path:.1f} m off the path, replanning")
-                    new = plan_to(goal)
-                    if new is not None:
-                        pts, i0 = new, 0
-                        continue
-
-                # stuck: not moving, or not getting closer along the path
-                why = watch.update(now, x, y, yaw, path_length(pts[i0:]) + off_path)
-                if why:
-                    stuck_count += 1
-                    if args.handover_after > 0 and stuck_count >= args.handover_after:
-                        log.warn(f"stuck {stuck_count} times ({why}); backing up, then handing the rest of "
-                                 "the drive to Nav2's own controller")
-                        # Nav2's controller won't start with an obstacle right in front ("collision ahead")
-                        end = now + 1.5
-                        while time.monotonic() < end and rear_min(scan["r"], scan["a"]) >= p["rear_stop"]:
-                            drive(-0.08, 0.0)
-                            rclpy.spin_once(nav, timeout_sec=0.05)
-                        stop()
-                        handover = True
-                        break
-                    log.warn(f"stuck ({why}), backing up and replanning [{stuck_count}]")
-                    backup_until = now + 1.5
-                    turn_dir = 0
-                    new = plan_to(goal)
-                    if new is not None:
-                        pts, i0 = new, 0
-
-                if now < backup_until:  # stuck recovery: back up (unless something is behind)
-                    if rear_min(scan["r"], scan["a"]) < p["rear_stop"]:
-                        backup_until = 0.0
-                    else:
-                        drive(-0.08, 0.0)
-                        continue
-
-                lx, ly = lookahead_point(pts, i0, x, y, args.lookahead)
-                v, w, state, front, turn_dir = decide(scan["r"], scan["a"], heading_to(lx, ly, x, y, yaw),
-                                                      p, turn_dir)
-                if 1e-3 < abs(v) < args.min_v:
-                    v = math.copysign(args.min_v, v)
+                    continue
+                pts = np.c_[scan["r"] * np.cos(scan["a"]), scan["r"] * np.sin(scan["a"])]
+                v, w, state = ctrl.step(cur, pts)
+                if state == "done":
+                    stop()
+                    return
+                if state.startswith("blocked"):
+                    stop()
+                    blocked_since = blocked_since or now
+                    log.warn(f"{what} {state}, waiting for it to clear", throttle_duration_sec=2.0)
+                    if now - blocked_since > 10.0:
+                        sys.exit(f"{what} stopped: {state[9:]}. Not squeezing past it.")
+                    continue
+                blocked_since = None
                 drive(v, w)
-                log.info(f"{state:20s} front={front:.2f} m  to goal={to_goal:.1f} m", throttle_duration_sec=1.0)
-            if handover:
-                drive_nav2()
+                log.info(f"{what} {state:5s} {math.hypot(target[0] - cur[0], target[1] - cur[1]):.2f} m to go",
+                         throttle_duration_sec=1.0)
 
-        # ----- 5. face the fountain -----
-        end = time.monotonic() + 15.0
-        while time.monotonic() < end:
-            rclpy.spin_once(nav, timeout_sec=0.05)
-            cur = robot_pose()
-            if cur is None:
-                continue
-            err = wrap(goal["yaw"] - cur[2])
-            if abs(err) < math.radians(6):
-                break
-            drive(0.0, max(-0.6, min(0.6, 1.2 * err)) if abs(err) > 0.3 else math.copysign(0.3, err))
-        stop()
-        log.info(f"arrived at '{goal['name']}'")
+        def travel(goal, pts, timeout):
+            """Drive the planned route `pts` to `goal` (Nav2 plans; our avoidance or Nav2 drives), then
+            the finish step (a fountain with a `final` spot) or turn to the goal's heading."""
+            start = time.monotonic()
+
+            if args.controller == "nav2":
+                drive_nav2(goal, start, timeout)
+            else:
+                p = dict(DEFAULTS, max_v=args.max_v)
+                i0 = 0
+                turn_dir = 0
+                watch = ProgressWatch()
+                stuck_count = 0
+                backup_until = 0.0
+                handover = False
+                while True:
+                    rclpy.spin_once(nav, timeout_sec=0.05)
+                    now = time.monotonic()
+                    if now - start > timeout:
+                        stop()
+                        sys.exit("timed out")
+                    cur = robot_pose()
+                    if cur is None or not scan or now - scan["t"] > 0.5:
+                        stop()  # no pose or no fresh lidar: don't drive blind
+                        log.warn("paused: " + ("no map -> base_link pose" if cur is None else
+                                               f"no fresh lidar on {args.scan_topic}"), throttle_duration_sec=2.0)
+                        watch.anchor = None   # don't count the pause as being stuck
+                        continue
+                    x, y, yaw = cur
+                    to_goal = math.hypot(goal["x"] - x, goal["y"] - y)
+                    if to_goal < args.arrive_tol:
+                        stop()
+                        break
+
+                    i0, off_path = closest_index(pts, x, y, i0)
+                    if off_path > args.replan_dist:
+                        log.info(f"{off_path:.1f} m off the path, replanning")
+                        new = plan_to(goal)
+                        if new is not None:
+                            pts, i0 = new, 0
+                            continue
+
+                    # stuck: not moving, or not getting closer along the path
+                    why = watch.update(now, x, y, yaw, path_length(pts[i0:]) + off_path)
+                    if why:
+                        stuck_count += 1
+                        if args.handover_after > 0 and stuck_count >= args.handover_after:
+                            log.warn(f"stuck {stuck_count} times ({why}); backing up, then handing the rest of "
+                                     "the drive to Nav2's own controller")
+                            # Nav2's controller won't start with an obstacle right in front ("collision ahead")
+                            end = now + 1.5
+                            while time.monotonic() < end and rear_min(scan["r"], scan["a"]) >= p["rear_stop"]:
+                                drive(-0.08, 0.0)
+                                rclpy.spin_once(nav, timeout_sec=0.05)
+                            stop()
+                            handover = True
+                            break
+                        log.warn(f"stuck ({why}), backing up and replanning [{stuck_count}]")
+                        backup_until = now + 1.5
+                        turn_dir = 0
+                        new = plan_to(goal)
+                        if new is not None:
+                            pts, i0 = new, 0
+
+                    if now < backup_until:  # stuck recovery: back up (unless something is behind)
+                        if rear_min(scan["r"], scan["a"]) < p["rear_stop"]:
+                            backup_until = 0.0
+                        else:
+                            drive(-0.08, 0.0)
+                            continue
+
+                    lx, ly = lookahead_point(pts, i0, x, y, args.lookahead)
+                    v, w, state, front, turn_dir = decide(scan["r"], scan["a"], heading_to(lx, ly, x, y, yaw),
+                                                          p, turn_dir)
+                    if 1e-3 < abs(v) < args.min_v:
+                        v = math.copysign(args.min_v, v)
+                    drive(v, w)
+                    log.info(f"{state:20s} front={front:.2f} m  to goal={to_goal:.1f} m", throttle_duration_sec=1.0)
+                if handover:
+                    drive_nav2(goal, start, timeout)
+
+            # ----- 5. the last bit without Nav2 (fountains with a `final` spot), or face the fountain -----
+            if "final" in goal and args.finish != "none":
+                finish(goal)
+            else:
+                end = time.monotonic() + 15.0
+                while time.monotonic() < end:
+                    rclpy.spin_once(nav, timeout_sec=0.05)
+                    cur = robot_pose()
+                    if cur is None:
+                        continue
+                    err = wrap(goal["yaw"] - cur[2])
+                    if abs(err) < math.radians(6):
+                        break
+                    drive(0.0, max(-0.6, min(0.6, 1.2 * err)) if abs(err) > 0.3 else math.copysign(0.3, err))
+                stop()
+            log.info(f"arrived at '{goal['name']}'")
+
+        def come_back(goal):
+            """--wait at the fountain, then --return-to: back out of the nook (if the fountain has a final
+            spot) the way the finish step came in, then drive back like the way there."""
+            if args.wait > 0:
+                log.info(f"staying at '{goal['name']}' for {args.wait:.0f} s")
+                stop()
+                spin_for(args.wait)
+            if args.return_to is None:
+                return
+            if not ask("Drive back to the start now?"):
+                sys.exit("Not driving back. The robot stays at the fountain.")
+            if "final" in goal and args.finish != "none":
+                cur = robot_pose()
+                if cur is not None:
+                    out = math.atan2(goal["y"] - cur[1], goal["x"] - cur[0])
+                    log.info("backing out of the nook to the staging spot, without Nav2")
+                    straight_to((goal["x"], goal["y"], out), "backing out")
+            hx, hy, hyaw = args.return_to
+            home = {"name": "start", "x": hx, "y": hy, "yaw": hyaw}
+            route = plan_to(home)
+            if route is None:
+                sys.exit(f"Nav2 found no path back to the start ({hx:.2f}, {hy:.2f}): is the start in a keep-out "
+                         "zone, or is something blocking the way?")
+            length = path_length(route)
+            timeout = 120.0 + 3.0 * length / max(args.max_v, 0.05)
+            log.info(f"going back to the start ({length:.1f} m away, giving up after {timeout:.0f} s)")
+            travel(home, route, timeout)
+
+        travel(goal, pts, args.timeout)
+        come_back(goal)
     except KeyboardInterrupt:
         pass
     finally:

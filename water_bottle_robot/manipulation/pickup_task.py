@@ -157,6 +157,8 @@ class PickupConfig:
     handover_arm: float = 0.30                   # m: arm extension to hold it out at (no more than the grasp's:
                                                  # the arm just came back through that space)
     handover_timeout: float = 30.0               # s to wait for someone to take it (they may have to walk over)
+    carry: bool = False                          # handoff scenario: still fold into the travel pose after taking
+                                                 # the bottle (to drive with it, e.g. to the fountain)
 
 
 class Ctx:
@@ -1058,6 +1060,19 @@ def hand_over(ctx: Ctx, grasp_arm):
     return given
 
 
+def give(robot, cfg: PickupConfig = PickupConfig(), res: Result = None):
+    """Hand over a bottle the robot is already holding (e.g. carried back from the fountain): hold it
+    out to the robot's right and let go when someone tugs on it (hand_over). No search, no base
+    motion. res.ok once handed over; if nobody takes it in handover_timeout it keeps it, arm in."""
+    res = res if res is not None else Result()
+    ctx = Ctx(robot, cfg, res)
+    ctx.track = False
+    ctx.holding = True
+    given = yield from hand_over(ctx, cfg.handover_arm)
+    res.ok, res.reason = (True, "handed over") if given else (False, "nobody took the bottle (kept it)")
+    return res
+
+
 def close_empty(ctx: Ctx):
     """Close the gripper on nothing and remember its effort: the grasp check's reference."""
     r = ctx.robot
@@ -1590,7 +1605,7 @@ def pickup(robot, cfg: PickupConfig = PickupConfig(), res: Result = None):
     if getattr(robot, "senses_holding", True) and not robot.gripper_holding():
         res.ok, res.reason = False, "dropped the bottle while pulling it in"
         return res
-    if cfg.scenario != "handoff":
+    if cfg.scenario != "handoff" or cfg.carry:
         ctx.phase("CARRY", "travel pose with the bottle: above table height")
         yield from stow_for_driving(ctx)
     if cfg.handover:

@@ -30,7 +30,7 @@ import numpy as np
 from water_bottle_robot.manipulation.handoff_controller import Result
 from water_bottle_robot.manipulation.handoff_real import Abort, new_log, step_task
 from water_bottle_robot.manipulation.handoff_ros import RosRobot, make_node, preflight, shutdown_ros
-from water_bottle_robot.manipulation.pickup_task import PickupConfig, pickup, release_open, release_stow
+from water_bottle_robot.manipulation.pickup_task import PickupConfig, give, pickup, release_open, release_stow
 from water_bottle_robot.manipulation.robot_api import BottleView, PickupRobot
 from water_bottle_robot.manipulation.robot_defaults import CLOSE_PCT, TUG_FORCE, real_robot_limits
 
@@ -542,6 +542,19 @@ def release(robot, cfg, yes=False):
     return 0 if res.ok else 3
 
 
+def give_cmd(robot, cfg, yes=False):
+    """--give: hold out the bottle the robot is holding; let go when someone tugs on it."""
+    if not yes:
+        print("\nThe arm will reach out to the robot's RIGHT with the bottle. Take it with a gentle pull.")
+        if input("Type 'go' to hold it out: ").strip().lower() != "go":
+            print("cancelled; nothing moved.")
+            return 0
+    res = Result()
+    step_task(robot, give(robot, cfg, res), res)
+    print("\nRESULT:", "OK (handed over)" if res.ok else f"FAILED in {res.phase}: {res.reason}")
+    return 0 if res.ok else 3
+
+
 def main(argv=None):
     from rclpy.utilities import remove_ros_args
     argv = remove_ros_args(sys.argv if argv is None else ["pickup_ros"] + list(argv))[1:]
@@ -581,14 +594,20 @@ def main(argv=None):
     ap.add_argument("--release", action="store_true",
                     help="let go of the bottle: open the gripper (hold the bottle), then, once you've taken it, "
                          "stow the arm (travel pose). No search, no base motion")
+    ap.add_argument("--give", action="store_true",
+                    help="hand over the bottle it's holding: hold it out to the robot's right and let go on a "
+                         "gentle pull (--handover-timeout). No search, no base motion")
+    ap.add_argument("--carry", action="store_true",
+                    help="--scenario handoff: still fold into the travel pose with the bottle afterwards "
+                         "(to drive with it)")
     ap.add_argument("--yes", action="store_true")
     args = ap.parse_args(argv)
-    if args.release:
+    if args.release or args.give:
         args.no_nav = True
 
     import dataclasses
     cfg = PickupConfig(scenario=args.scenario, hand_top_above_bottom=args.hand_top, stop_after=args.stop_after,
-                       handover=args.handover, handover_timeout=args.handover_timeout)
+                       handover=args.handover, handover_timeout=args.handover_timeout, carry=args.carry)
     if args.bottle:
         from water_bottle_robot import bottle_profile
         bottle = bottle_profile.load(args.bottle)
@@ -614,7 +633,7 @@ def main(argv=None):
                                          "gripper_effort", "head_pan", "head_tilt", "bottle_seen", "bottle_by",
                                          "bottle_x_odom", "bottle_y_odom", "bottle_z", "bottle_n", "bottle_gen"])
     robot = RosPickupRobot(node, args.close_pct, args.holding_pct, log, tug_sign=args.tug_sign)
-    if not args.release:
+    if not (args.release or args.give):
         robot.enable_localizer()
         robot.enable_lidar()
     if not args.no_drive and not args.no_nav:
@@ -626,13 +645,13 @@ def main(argv=None):
     node.create_subscription(Bool, "/is_homed", lambda m: homed.append(bool(m.data)), 1)
     try:
         t0 = time.time()
-        while (not node.joint_state.name or not (args.release or robot.localizer_alive())) \
+        while (not node.joint_state.name or not (args.release or args.give or robot.localizer_alive())) \
                 and time.time() - t0 < 10.0:
             time.sleep(0.1)
         if not node.joint_state.name:
             print("no /stretch/joint_states from the driver after 10 s")
             return 1
-        if args.release:
+        if args.release or args.give:
             problem = preflight(homed, False, 1)
             if problem or robot.runstopped:
                 print(problem or "run-stop is pressed: release it and try again")
@@ -641,7 +660,7 @@ def main(argv=None):
             set_driver_goal_timeout(node, DRIVER_GOAL_TIMEOUT)
             if not args.no_self_collision:
                 enable_self_collision(node)
-            return release(robot, cfg, args.yes)
+            return give_cmd(robot, cfg, args.yes) if args.give else release(robot, cfg, args.yes)
         if not robot.localizer_alive():
             print("no /bottle/state: start bottle_localizer first")
             return 1
