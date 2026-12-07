@@ -14,13 +14,17 @@ class FountainRobot:
 
     dt = 0.05
 
+    senses_holding = True
+
     def __init__(self, spout=(0.0, 0.10), catch=0.012, sensor=0.08, flow=4.0, holding=True,
-                 drops_at=None, stream_sensor=True):
+                 drops_at=None, stream_sensor=True, spout_depth=0.25, invert_effort=False, can_sense=True):
         # start docked: mouth 3 cm below the spout, on the spout axis in x, arm a bit short in depth
         self.j = {"lift": spout[1] - 0.03, "arm": 0.20}
         self.base_x = 0.0
         self.spout_x, self.spout_h = 0.0, spout[1]     # spout axis (along wall), spout height
-        self.spout_depth = 0.25                        # arm extension that puts the mouth at the spout
+        self.spout_depth = spout_depth                 # arm extension that puts the mouth at the spout
+        self.invert_effort = invert_effort             # some arms: fuller bottle => SMALLER effort
+        self.senses_holding = can_sense                # False: bendy fingers, can't tell (assume held)
         self.catch, self.sensor, self.flow = catch, sensor, flow
         self.t = 0.0
         self.water = 0.0           # effort units of water in the bottle
@@ -60,7 +64,7 @@ class FountainRobot:
         return (self.base_x, 0.0, 0.0)
 
     def lift_effort(self):
-        return self.empty_effort + self.water      # fuller => larger (effort_sign +1)
+        return self.empty_effort + (-self.water if self.invert_effort else self.water)
 
     def gripper_holding(self):
         return self.holding
@@ -185,3 +189,51 @@ def test_search_candidates_cover_the_extent_without_repeats():
     assert len(cand) == len(set(cand))               # no repeats
     assert any(abs(db - 0.015) < 1e-9 for db, _ in cand)   # reaches the extent along the wall
     assert all(abs(db) <= 0.015 + 1e-9 and abs(da) <= 0.015 + 1e-9 for db, da in cand)
+
+
+def test_present_only_checks_the_pose_without_filling():
+    r = FountainRobot()
+    res = drive(r, FillConfig(present_only=True, present_hold=2.0))
+    assert res.ok and "present-only" in res.reason
+    assert "PRESENT_ONLY" in names(res)
+    assert "CONFIRM" not in names(res) and "FILL" not in names(res)   # never tried to fill
+    assert abs(r.j["arm"] - 0.20) < 1e-6 and abs(r.j["lift"] - 0.40) < 1e-6   # backed out to travel pose
+
+
+def test_arm_only_search_catches_a_depth_offset_without_moving_the_base():
+    # the presented mouth is 2 cm short in DEPTH (arm), on the spout axis sideways. With use_base
+    # off, the search extends only the arm (toward the wall) and must not jog the base.
+    r = FountainRobot(spout_depth=0.27)            # present -> arm 0.25, so dd = -0.02 (outside catch)
+    res = drive(r, FillConfig(full_delta=8.0, use_base=False))
+    assert res.ok, res.reason
+    assert "ADJUST" in names(res)
+    assert r.base_x == 0.0                         # the base never moved (arm-only search)
+    assert r.water >= 8.0 * 0.9                    # the arm search caught the stream and filled
+
+
+def test_fills_when_a_fuller_bottle_reads_as_smaller_effort():
+    r = FountainRobot(invert_effort=True)          # lift effort DROPS as water is added
+    res = drive(r, FillConfig(full_delta=8.0, effort_sign=-1.0))
+    assert res.ok and r.water >= 8.0 * 0.9         # effort_sign -1 makes the weight read positive
+
+
+def test_assumes_held_when_the_gripper_cant_sense_it():
+    # bendy fingers: senses_holding False and gripper_holding() reads False, but the bottle IS there
+    r = FountainRobot(holding=False, can_sense=False)
+    assert r.senses_holding is False and r.gripper_holding() is False
+    res = drive(r)
+    assert res.ok and r.water >= 8.0 * 0.9         # didn't bail on the unreadable gripper; filled
+
+
+def test_arm_only_candidates_leave_the_base_alone():
+    cfg = FillConfig(search_step=0.005, search_extent=0.02, use_base=False)
+    cand = _candidates(cfg)
+    assert cand and all(db == 0.0 for db, _ in cand)     # only the arm axis
+    assert any(abs(da - 0.02) < 1e-9 for _, da in cand)  # reaches the extent
+
+
+def test_fill_ros_module_imports_and_exposes_main():
+    # guards the imports and the console entry point (water_bottle_robot fill_ros)
+    import importlib
+    m = importlib.import_module("water_bottle_robot.manipulation.fill_ros")
+    assert callable(m.main)

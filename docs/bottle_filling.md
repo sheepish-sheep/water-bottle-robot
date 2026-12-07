@@ -5,10 +5,12 @@ How the robot fills the bottle once it has carried it to the fountain. This is t
 [`research_control_and_docking.md`](research_control_and_docking.md) Q2 works out in detail and
 deliberately stops before — its "step 9: filling itself is out of scope". This doc is that step 9.
 
-**Status:** the task *logic* is implemented in `manipulation/fill_task.py` and unit-tested
-(`test/test_fill_task.py`, a mock fountain where the bottle gains weight only when the mouth is
-truly under the spout). Not yet run on the robot, no ROS wrapper yet, no real water. Nothing moves
-near real water until the sequence is proven dry and the instructor has approved it (see Safety).
+**Status:** implemented and unit-tested, not yet run on the robot. `manipulation/fill_task.py` is
+the task logic (`test/test_fill_task.py`: a mock fountain where the bottle gains weight only when
+the mouth is truly under the spout, 15 tests). `manipulation/fill_ros.py` runs it on the real robot
+(`ros2 run water_bottle_robot fill_ros`), reusing the pickup's robot and step loop. No real water
+has touched it. Nothing moves near real water until the sequence is proven dry and the instructor
+has approved it (see **Testing on hardware** and **Safety**).
 
 ## The fountain we're filling at
 
@@ -140,9 +142,10 @@ at the carry pose.
    RETRACT → VERIFY`) and `FillConfig`, unit-tested in `test/test_fill_task.py` against a mock
    fountain. Config still to move into `bottle.yaml` / a new `fountain.yaml` (spout offset from the
    tag, present depth, alcove clearance, full-water weight, timeout, search extent/step).
-2. **A `fill_ros` wrapper** — to run `fill_task` on the real robot (reuse `RosPickupRobot` and
-   `step_task`, like `pickup_ros`), and implement `RosPickupRobot.stream_visible()` from the D405
-   (optional — the task runs weight-only without it). NOT written yet.
+2. **A `fill_ros` wrapper** — DONE (`manipulation/fill_ros.py`, `ros2 run water_bottle_robot
+   fill_ros`; staging flags `--present-only`, `--dry-run`, `--no-base`; writes a lift-effort log).
+   Still TODO (optional): `RosPickupRobot.stream_visible()` from the D405 — the task runs
+   weight-only without it.
 3. **A MuJoCo mock fountain for integration** — a wall + basin + spout cylinder + the tag plane, the
    way `pickup_scene.py` adds marked bottles, plus a **stream that adds weight only while the mouth
    is under the spout axis** (the unit test already models this; this is the in-sim version).
@@ -150,6 +153,39 @@ at the carry pose.
    set `FillConfig.full_delta` / `effort_sign` from it.
 5. **Wire it into the trip** — `fountain_trip` / `go_to_fountain` call fill between arriving and
    driving back, behind a flag (default off until proven).
+
+## Testing on hardware (staged, run in this order)
+
+The robot must already be **docked**: holding the bottle upright, parked parallel to the wall, mouth
+roughly under the spout (`go_to_fountain` + the research-doc docking get it there). Then, from a
+terminal with the driver up (`navigation.launch.py`, or the pickup's driver) and a hand on the
+run-stop:
+
+```bash
+source ~/ament_ws/install/setup.bash
+
+# 1. MOTION ONLY, no water: present the mouth under the spout and back out. Watch the mouth land.
+ros2 run water_bottle_robot fill_ros --present-only --no-base          # holds ~3 s at the spout
+ros2 run water_bottle_robot fill_ros --dry-run --no-base               # present then straight back
+
+# 2. Tune the present geometry from what you saw (mouth too low / not deep enough):
+ros2 run water_bottle_robot fill_ros --present-only --rise 0.04 --present-depth 0.06 --no-base
+
+# 3. CALIBRATE the weight. With the bottle held at the carry pose, read lift_effort empty, then
+#    pour ~0.5 L in by hand and read it full. The log fill_ros writes (path printed at the end,
+#    ~/.ros/... .csv, column lift_effort) has the numbers. full_delta = |full - empty|;
+#    effort_sign = +1 if full reads LARGER, -1 if smaller.
+
+# 4. REAL water, instructor OK, towel down, finger on the run-stop. Fill a LITTLE first:
+ros2 run water_bottle_robot fill_ros --no-base --full-delta <measured> --effort-sign <+1/-1> \
+     --stop-fraction 0.4 --timeout 20
+#    Then raise --stop-fraction toward 0.9 once it reliably stops on weight, and drop --no-base
+#    to allow the along-wall search if the mouth needs side-to-side adjustment.
+```
+
+Every stage prints each phase as it happens and logs lift_effort per tick, so you can plot the
+weight curve and see exactly where CONFIRM/ADJUST/FILL triggered. `--yes` skips the prompt once a
+mode is trusted. Ctrl-C stops the base and arm at any point.
 
 ## Safety — real water last
 

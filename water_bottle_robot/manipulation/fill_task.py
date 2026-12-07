@@ -63,7 +63,18 @@ class FillConfig:
 
     # RETRACT: back to the travel pose, bottle kept upright.
     carry_lift: float = 0.40         # m
-    dry_run: bool = False            # True: go through the motions, never wait for real water/weight
+
+    # staging / bring-up (default off)
+    dry_run: bool = False            # go through the motions, never wait for real water/weight
+    present_only: bool = False       # PRESENT, hold briefly, then RETRACT -- align the mouth, no fill
+    present_hold: float = 3.0        # s to hold at the presented pose in present_only
+    use_base: bool = True            # False: ADJUST searches with the arm only (no base jogs) -- safer first
+
+
+def _holding(robot):
+    """Is the bottle held? On a robot that can't sense it (bendy fingers: senses_holding False),
+    assume yes -- it was just carried here -- rather than bail on a gripper it can't read."""
+    return (not getattr(robot, "senses_holding", True)) or robot.gripper_holding()
 
 
 class _Clock:
@@ -96,22 +107,17 @@ def fill(robot, cfg=None, res=None):
         ok = yield from robot.wait_motion(timeout)
         return ok
 
-    def hold_upright():
-        # the bottle came in upright (carry pose); the fill never changes the wrist, so it stays
-        # upright. (listed as a step so the real wrapper can assert it before moving.)
-        return robot.gripper_holding()
-
-    if not robot.gripper_holding():
+    if not _holding(robot):
         res.ok, res.reason = False, "not holding a bottle: nothing to fill"
         return res
 
     # ---- PRESENT: mouth into the alcove, under the spout ----
-    phase("PRESENT", f"mouth under the spout (lift +{cfg.rise_to_spout:.0f} cm, arm +{cfg.present_depth * 100:.0f} cm)")
+    phase("PRESENT", f"mouth under the spout (lift +{cfg.rise_to_spout * 100:.0f} cm, arm +{cfg.present_depth * 100:.0f} cm)")
     arm0, lift0 = robot.joint("arm"), robot.joint("lift")
     robot.move("lift", lift0 + cfg.rise_to_spout, cfg.lift_speed)
     robot.move("arm", arm0 + cfg.present_depth, cfg.present_speed)
     yield from settle()
-    if not robot.gripper_holding():
+    if not _holding(robot):
         res.ok, res.reason = False, "lost the bottle while presenting it"
         return res
 
@@ -122,6 +128,13 @@ def fill(robot, cfg=None, res=None):
         phase("DRYRUN", "skipping the wait for real water")
         yield from _retract(robot, cfg, arm0, lift0, phase, settle)
         res.ok, res.reason = True, "dry run (no water)"
+        return res
+
+    if cfg.present_only:
+        phase("PRESENT_ONLY", f"holding the presented pose {cfg.present_hold:.0f}s, then backing out (no fill)")
+        yield from robot.wait(cfg.present_hold)
+        yield from _retract(robot, cfg, arm0, lift0, phase, settle)
+        res.ok, res.reason = True, "present-only (checked the pose, no fill)"
         return res
 
     # ---- CONFIRM: is water going in? (flowing AND the bottle getting heavier) ----
@@ -154,7 +167,7 @@ def fill(robot, cfg=None, res=None):
             if not got:
                 break
             phase("FILL", "holding under the spout until full")
-        if not robot.gripper_holding():
+        if not _holding(robot):
             res.ok, res.reason = False, "dropped the bottle while filling"
             return res
         yield
@@ -165,7 +178,7 @@ def fill(robot, cfg=None, res=None):
 
     # ---- VERIFY: still held, and heavier than empty => it got water ----
     phase("VERIFY", "")
-    held = robot.gripper_holding()
+    held = _holding(robot)
     got_water = clk.weight() >= cfg.rising_delta
     res.ok = held and got_water
     res.reason = ("filled" if filled else "got some water (stopped on timeout)") if res.ok else (
@@ -204,10 +217,16 @@ def _stalled(robot, clk, cfg):
 
 def _candidates(cfg):
     """Search offsets (d_base_along_wall, d_arm_toward_wall) in an expanding diamond around 0,
-    skipping (0, 0) (already tried). Both axes move the mouth ACROSS the vertical stream."""
+    skipping (0, 0) (already tried). Both axes move the mouth ACROSS the vertical stream. With
+    use_base False the base is left alone (precise base jogs are hard on the real robot) and only
+    the arm is searched -- for first bring-up or when docking already centres the along-wall axis."""
     step, extent = cfg.search_step, cfg.search_extent
     n = max(1, int(round(extent / step)))
     out = []
+    if not cfg.use_base:
+        for k in range(1, n + 1):
+            out += [(0.0, k * step), (0.0, -k * step)]
+        return out
     for ring in range(1, n + 1):
         for i in range(-ring, ring + 1):
             j = ring - abs(i)
@@ -222,16 +241,18 @@ def _search(robot, clk, cfg, present_arm, present_base, phase):
     spot to watch the weight. Stop and stay at the first spot where water goes in. Returns True if
     found. Always ends back near a sensible spot."""
     for db, da in _candidates(cfg):
-        robot.translate_base((present_base + db) - robot.base_pose()[0], cfg.base_speed)
+        if cfg.use_base:
+            robot.translate_base((present_base + db) - robot.base_pose()[0], cfg.base_speed)
         robot.move("arm", present_arm + da, cfg.arm_speed)
         yield from robot.wait_motion(5.0)
-        if not robot.gripper_holding():
+        if not _holding(robot):
             return False
         going_in = yield from _weight_rising(robot, clk, cfg, cfg.search_dwell)
         if going_in:
             return True
     # nothing worked: return to the presented spot so RETRACT is a clean pull-out
-    robot.translate_base(present_base - robot.base_pose()[0], cfg.base_speed)
+    if cfg.use_base:
+        robot.translate_base(present_base - robot.base_pose()[0], cfg.base_speed)
     robot.move("arm", present_arm, cfg.arm_speed)
     yield from robot.wait_motion(5.0)
     return False
