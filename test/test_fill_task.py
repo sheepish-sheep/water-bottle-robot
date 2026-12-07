@@ -3,7 +3,7 @@ actually under the spout; otherwise a stream may be visible but no water goes in
 present, confirm, the search that catches the stream, filling to full, stalls, and retract."""
 import math
 
-from water_bottle_robot.manipulation.fill_task import FillConfig, _candidates, fill
+from water_bottle_robot.manipulation.fill_task import FillConfig, _Clock, _candidates, fill
 
 
 class FountainRobot:
@@ -17,7 +17,8 @@ class FountainRobot:
     senses_holding = True
 
     def __init__(self, spout=(0.0, 0.10), catch=0.012, sensor=0.08, flow=4.0, holding=True,
-                 drops_at=None, stream_sensor=True, spout_depth=0.25, invert_effort=False, can_sense=True):
+                 drops_at=None, stream_sensor=True, spout_depth=0.25, invert_effort=False, can_sense=True,
+                 spill_at=None):
         # start docked: mouth 3 cm below the spout, on the spout axis in x, arm a bit short in depth
         self.j = {"lift": spout[1] - 0.03, "arm": 0.20}
         self.base_x = 0.0
@@ -31,6 +32,7 @@ class FountainRobot:
         self.empty_effort = 5.0
         self.holding = holding
         self.drops_at = drops_at   # t to let go of the bottle (to test the drop path)
+        self.spill_at = spill_at   # t the bottle slips/pours: water resets and stops rising
         self.stream_sensor = stream_sensor
         self.targets = {}
         self.base_target = self.base_x
@@ -79,7 +81,9 @@ class FountainRobot:
         self.base_x = self.base_target
         if self.drops_at is not None and self.t >= self.drops_at:
             self.holding = False
-        if self._going_in():
+        if self.spill_at is not None and self.t >= self.spill_at:
+            self.water = 0.0                         # poured out / slipped
+        elif self._going_in():
             self.water += self.flow * self.dt
             self.water = min(self.water, 10.0)       # a full bottle
 
@@ -237,3 +241,49 @@ def test_fill_ros_module_imports_and_exposes_main():
     import importlib
     m = importlib.import_module("water_bottle_robot.manipulation.fill_ros")
     assert callable(m.main)
+
+
+class _EffortSeq:
+    """A minimal robot whose lift_effort plays back a fixed sequence -- for unit-testing the clock."""
+    senses_holding = True
+
+    def __init__(self, vals):
+        self.vals, self.i = vals, 0
+
+    def lift_effort(self):
+        v = self.vals[min(self.i, len(self.vals) - 1)]
+        self.i += 1
+        return v
+
+    def stream_visible(self):
+        return None
+
+
+def test_median_rejects_a_single_effort_spike():
+    # real lift effort is noisy; one bad sample must not read as the bottle suddenly full
+    clk = _Clock(_EffortSeq([0, 0, 0, 0, 50, 0, 0, 0, 0]), FillConfig(smooth_samples=5))
+    readings = [clk.weight() for _ in range(8)]
+    assert max(readings) < 10        # the lone 50 spike never comes through (raw would give 50)
+
+
+def test_wrong_effort_sign_is_detected_and_reported():
+    # the bottle really fills (effort rises), but the operator passed the flipped --effort-sign.
+    # It must say so, not wander the ADJUST search while water runs.
+    r = FountainRobot(flow=4.0)
+    res = drive(r, FillConfig(full_delta=8.0, effort_sign=-1.0))
+    assert not res.ok
+    assert "effort-sign" in res.reason
+    assert "ABORT" in names(res) and "FILL" not in names(res)
+
+
+def test_bottle_slip_or_pour_mid_fill_aborts_and_retracts():
+    r = FountainRobot(flow=4.0, spill_at=2.0)         # fills, then pours out at t=2 s
+    res = drive(r, FillConfig(full_delta=10.0))       # slip_drop defaults to 5
+    assert not res.ok and "slip" in res.reason
+    assert "RETRACT" in names(res)                    # backed out even though it aborted
+    assert abs(r.j["arm"] - 0.20) < 1e-6              # arm not left in the basin
+
+
+def test_slip_drop_and_wrong_sign_scale_with_full_delta():
+    cfg = FillConfig(full_delta=12.0)
+    assert cfg.slip_drop == 6.0 and cfg.wrong_sign_delta == 6.0

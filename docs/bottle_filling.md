@@ -125,6 +125,11 @@ than the ~2 % jitter the grasp check already copes with. It also doubles as the 
 (step 2) and the did-we-get-water check (step 6). Calibrate once: log lift effort for empty vs full
 at the carry pose.
 
+These three real-robot hazards are handled in code, not just noted: **noise** (median
+smoothing), a **flipped effort sign** (detected and aborted with a fix-it message), and the **bottle
+slipping or pouring out** (weight-collapse detection -> abort + retract). See the table and
+`test/test_fill_task.py`.
+
 ## Failure modes and handling
 
 | What goes wrong | Why | Handling |
@@ -133,7 +138,9 @@ at the carry pose.
 | Flow never starts | mouth outside the IR sensor zone | ADJUST search (step 3) to find the sensor beam; abort after ~4 cm of search with no weight gain. |
 | Bottle won't fit / clips the alcove | tilted or off-center insertion, or too tall for the spout | approach straight and upright, centered (docking < 5 mm); lower the lift to enter, then raise under the spout; store the measured clearance. |
 | Bottle overflows | weight/overflow signal missed | the WAIT timeout caps it; auto shut-off is the backstop. |
-| Bottle slips in the gripper as it fills | ~0.5 kg of water added | monitor grip; a full bottle is still within the gripper's hold, but check grip effort and abort to a safe stow if it drops. |
+| Bottle slips in the gripper / pours out as it fills | ~0.5 kg of water added | the weight collapsing from its running peak is detected (`_Clock.slipped`, threshold `slip_drop` = 0.5·full_delta) -> abort and RETRACT to a safe pose. |
+| `--effort-sign` set the wrong way | a fuller bottle reads as *smaller* lift effort on some arms | detected: if the raw effort moves hard *opposite* to the sign, it aborts with "rerun with the other --effort-sign" instead of wandering the search while water runs. |
+| Noisy lift effort | real arm effort jitters sample to sample | the weight is a median over the last `smooth_samples` (5) readings, so a single spike can't read as full or trigger a false fill; set `rising_delta`/`full_delta` above the measured jitter. |
 | Bottle tilts and pours during retract | wrist not holding upright | keep the grasp orientation locked through RETRACT; pull the arm in (out of the alcove) first, then lower the lift. |
 
 ## What needs building

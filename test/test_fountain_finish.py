@@ -168,3 +168,25 @@ def test_backs_out_of_the_wvh_nook_past_the_blob():
     out = math.atan2(staging[1] - final[1], staging[0] - final[0])
     (x, y, _), state = drive(FinishController((staging[0], staging[1], out)), final, world_points([(34.71, 18.02)]))
     assert state == "done" and math.hypot(x - staging[0], y - staging[1]) < 0.06
+
+
+def test_stops_if_someone_steps_into_the_corridor_partway():
+    """Real-world: the lane is clear when the finish starts, then a person steps in. It must stop
+    short of them, not plough on (the corridor is re-checked every scan, not just at the start)."""
+    final = (1.0, 0.0, 0.0)
+
+    def points_fn(x, y, yaw):
+        obstacles = [(0.75, 0.0)] if x > 0.35 else []    # someone steps in once it's underway
+        return world_points(obstacles)(x, y, yaw)
+
+    (x, y, _), state = drive(FinishController(final), (0.0, 0.0, 0.0), points_fn)
+    assert state.startswith("blocked")
+    assert 0.3 < x < 0.7 and abs(y) < 0.02               # made progress, then stopped short, no swerve
+
+
+def test_backs_off_the_wall_if_it_ends_up_touching_one():
+    """If the final pose is mistakenly saved almost on a wall, driving straight at it would jam the
+    base. A blob right at the spot must read as blocked, not 'done'."""
+    final = (1.0, 0.0, 0.0)
+    (x, y, _), state = drive(FinishController(final), (0.0, 0.0, 0.0), world_points([(0.95, 0.0)]))
+    assert state.startswith("blocked") and x < 0.9      # never drove into it

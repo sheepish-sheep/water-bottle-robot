@@ -28,7 +28,9 @@ What the task needs from the robot (PickupRobot):
 
 Units: m, s, and the robot's own effort units. Pure Python; no ROS, no numpy.
 """
+from collections import deque
 from dataclasses import dataclass
+from typing import Optional
 
 from water_bottle_robot.manipulation.handoff_controller import Result
 
@@ -64,11 +66,24 @@ class FillConfig:
     # RETRACT: back to the travel pose, bottle kept upright.
     carry_lift: float = 0.40         # m
 
+    # robustness (real-arm effort is noisy and the sign/scale is only known after calibration)
+    smooth_samples: int = 5          # median window over lift_effort -- rejects single-sample spikes
+    wrong_sign_delta: Optional[float] = None   # raw effort move OPPOSITE to effort_sign that means the
+                                               # sign is flipped (default 0.5*full_delta); abort, don't wander
+    slip_drop: Optional[float] = None          # weight drop from its peak that means the bottle slipped or
+                                               # poured out (default 0.5*full_delta); abort to a safe pose
+
     # staging / bring-up (default off)
     dry_run: bool = False            # go through the motions, never wait for real water/weight
     present_only: bool = False       # PRESENT, hold briefly, then RETRACT -- align the mouth, no fill
     present_hold: float = 3.0        # s to hold at the presented pose in present_only
     use_base: bool = True            # False: ADJUST searches with the arm only (no base jogs) -- safer first
+
+    def __post_init__(self):
+        if self.wrong_sign_delta is None:
+            self.wrong_sign_delta = 0.5 * self.full_delta
+        if self.slip_drop is None:
+            self.slip_drop = 0.5 * self.full_delta
 
 
 def _holding(robot):
@@ -78,20 +93,39 @@ def _holding(robot):
 
 
 class _Clock:
-    """Reads weight (effort, signed so fuller = larger) relative to a baseline, and the stream."""
+    """Reads the bottle's weight from lift_effort, signed so a fuller bottle reads larger and taken
+    relative to the empty-at-present baseline. Median-smoothed (real lift effort is noisy), tracks
+    the running peak, and flags the two calibration/real-world failures: a flipped effort sign and
+    the bottle slipping or pouring out."""
 
     def __init__(self, robot, cfg):
         self.robot, self.cfg = robot, cfg
-        self.baseline = cfg.effort_sign * robot.lift_effort()
+        self.raw0 = robot.lift_effort()
+        self.baseline = cfg.effort_sign * self.raw0
+        self.buf = deque(maxlen=max(1, cfg.smooth_samples))
+        self.peak = 0.0
 
     def weight(self):
-        return self.cfg.effort_sign * self.robot.lift_effort() - self.baseline
+        self.buf.append(self.cfg.effort_sign * self.robot.lift_effort() - self.baseline)
+        w = sorted(self.buf)[len(self.buf) // 2]   # median rejects a single-sample spike
+        self.peak = max(self.peak, w)
+        return w
 
     def flowing(self):
         return self.robot.stream_visible()     # True / False / None
 
     def full(self):
         return self.weight() >= self.cfg.full_delta * self.cfg.stop_fraction
+
+    def wrong_sign(self):
+        """The raw effort moved strongly OPPOSITE to effort_sign -> a fuller bottle reads the other
+        way, so --effort-sign is flipped. Only a big move trips it, so noise / no water don't."""
+        raw_move = self.cfg.effort_sign * (self.robot.lift_effort() - self.raw0)
+        return raw_move <= -self.cfg.wrong_sign_delta
+
+    def slipped(self):
+        """Weight collapsed from its peak -> the bottle slipped in the gripper or poured out."""
+        return self.peak >= self.cfg.rising_delta and self.weight() <= self.peak - self.cfg.slip_drop
 
 
 def fill(robot, cfg=None, res=None):
@@ -140,6 +174,13 @@ def fill(robot, cfg=None, res=None):
     # ---- CONFIRM: is water going in? (flowing AND the bottle getting heavier) ----
     phase("CONFIRM", "checking water is going IN the bottle (weight rising)")
     going_in = yield from _weight_rising(robot, clk, cfg, cfg.confirm_time)
+    if not going_in and clk.wrong_sign():
+        phase("ABORT", "lift effort moved the OPPOSITE way to --effort-sign")
+        yield from _retract(robot, cfg, arm0, lift0, phase, settle)
+        res.ok, res.reason = False, ("lift effort moved the opposite way while filling: the bottle is "
+                                     "probably getting heavier but --effort-sign is flipped. Rerun with "
+                                     "the other --effort-sign.")
+        return res
     if not going_in:
         seen = clk.flowing()
         note = ("a stream is visible but the bottle isn't filling: it's missing the mouth" if seen
@@ -155,11 +196,21 @@ def fill(robot, cfg=None, res=None):
     # ---- FILL: hold until full, re-searching if the weight stalls ----
     phase("FILL", "holding under the spout until full")
     t_end = robot.now() + cfg.fill_timeout
+    abort = None
     while robot.now() < t_end:
         if clk.full():
             break
+        if clk.slipped():
+            abort = "weight dropped sharply mid-fill: the bottle may have slipped or poured out"
+            break
+        if not _holding(robot):
+            abort = "dropped the bottle while filling"
+            break
         stalled = yield from _stalled(robot, clk, cfg)
         if stalled:
+            if clk.slipped():
+                abort = "weight dropped sharply mid-fill: the bottle may have slipped or poured out"
+                break
             if clk.full():
                 break
             phase("ADJUST", "the weight stalled; re-centring the mouth under the stream")
@@ -167,14 +218,17 @@ def fill(robot, cfg=None, res=None):
             if not got:
                 break
             phase("FILL", "holding under the spout until full")
-        if not _holding(robot):
-            res.ok, res.reason = False, "dropped the bottle while filling"
-            return res
         yield
     filled = clk.full()
 
     # ---- RETRACT: out of the alcove (stops the hands-free flow), back to travel pose, upright ----
+    # always back out, even on an abort, so the arm never stays in the basin
     yield from _retract(robot, cfg, arm0, lift0, phase, settle)
+
+    if abort:
+        res.ok, res.reason = False, abort
+        res.log.append(("WEIGHT", f"{clk.weight():.2f}, peak {clk.peak:.2f}"))
+        return res
 
     # ---- VERIFY: still held, and heavier than empty => it got water ----
     phase("VERIFY", "")
@@ -202,12 +256,15 @@ def _weight_rising(robot, clk, cfg, timeout):
 
 
 def _stalled(robot, clk, cfg):
-    """Yield while the weight keeps climbing; return True if it goes flat for stall_time."""
+    """Yield while the weight keeps climbing; return True if it goes flat for stall_time or the
+    bottle slips (so a mid-fill pour isn't hidden for stall_time seconds)."""
     w0, t0 = clk.weight(), robot.now()
     while True:
         w = clk.weight()
         if w - w0 >= cfg.rising_delta:
             return False                            # still filling
+        if clk.slipped():
+            return True                             # weight collapsed: the FILL loop turns this into an abort
         if robot.now() - t0 >= cfg.stall_time:
             return True                             # flat too long
         if clk.full():
