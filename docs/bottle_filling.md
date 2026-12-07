@@ -48,25 +48,65 @@ arm side toward the fountain, and the bottle **mouth** is aligned under the spou
    alcove directly under the spout, inside the IR sensor zone. Keep the bottle upright (wrist
    holds the grasp orientation). Move slowly (≤ 3 cm/s) and stop the instant the mouth is at the
    target — no bumping the basin.
-2. **CONFIRM FLOW.** Hands-free, so water should start on its own. Confirm it actually did, don't
-   assume:
-   - primary: **lift effort rising** over the next ~2 s as water adds weight;
-   - backup: the gripper D405 sees the stream, or the head sees the bottle, still green-banded and
-     upright, not knocked.
-   If no weight gain after ~4 s, the mouth is probably not in the sensor zone → back off 2 cm,
-   nudge, re-present once, then abort if still nothing.
-3. **WAIT / fill.** Hold position. Finish on the **first** of:
+2. **CONFIRM FLOW — and that it's going IN the bottle, not past it.** Don't assume the sensor
+   triggered, and don't confuse "water is flowing" with "water is landing in the bottle" — those
+   are two different checks, and the second is the one that matters:
+   - **Is it flowing?** The gripper D405 sees a stream (a vertical, moving bright band under the
+     spout), or you hear it. This alone is *not* enough — water can flow and miss the mouth.
+   - **Is it going in?** **Lift effort rising** over ~2 s. Weight only increases if water is
+     actually collecting in the bottle, so a rising weight is proof it's going in, and a flat
+     weight *while a stream is visible* means the water is **missing the mouth and spilling** →
+     go to ADJUST, don't just wait.
+   This is the whole answer to "make sure it's flowing and not going everywhere": the stream check
+   says flow started, the weight check says it's landing inside.
+3. **ADJUST — move the bottle around a little to catch the stream.** If flow hasn't started (no
+   stream, no weight) the mouth is likely outside the IR sensor zone; if flow is visible but the
+   weight is flat, the mouth is just off the stream. Either way, **jog the mouth in a small search**
+   and watch for the weight to start rising:
+   - a small raster/spiral, roughly ±1.5 cm, in the two directions that move the mouth in the
+     alcove — **base translate** along the wall (left/right) and **lift** (up/down a cm) — keeping
+     the bottle upright and not pushing deeper into the basin;
+   - step ~5 mm at a time, pause ~1 s, keep the step that makes the weight climb (hill-climb toward
+     "going in"), and once weight is rising steadily, stop searching and hold there;
+   - give up after ~4 cm of search with no weight gain → back out and abort the fill (don't keep
+     water running past the bottle).
+4. **WAIT / fill.** Hold the spot that's filling. Finish on the **first** of:
    - **weight**: lift effort reaches the empty-grip effort + the expected full-water weight (from
-     `bottle.yaml` volume), i.e. the bottle is full;
-   - **timeout**: a cap (e.g. 30 s) so a missed weight signal can't run forever;
+     `bottle.yaml` volume), i.e. the bottle is full — **stop before the brim** so it doesn't
+     overflow as it's pulled out;
+   - **weight stalls**: if the weight stops climbing while a stream is still visible, the stream has
+     drifted off the mouth (or the bottle shifted) → back to ADJUST;
+   - **timeout**: a cap (e.g. 30 s) so a missed signal can't run forever;
    - **overflow seen**: the D405 sees water at the bottle lip.
    (A fixed timer is the crude fallback if effort proves too noisy on the real arm — measure it
    first; the pickup's effort logs show how noisy it is.)
-4. **RETRACT.** Pull the bottle straight back out, the reverse of PRESENT. Leaving the sensor zone
+5. **RETRACT.** Pull the bottle straight back out, the reverse of PRESENT. Leaving the sensor zone
    stops the hands-free flow by itself. Then go to the travel pose (wrist straight, arm in, lift at
    carry height), keeping the **bottle upright** the whole way so it doesn't pour.
-5. **VERIFY.** Head camera: the bottle is still held and green-band upright. Lift effort: heavier
+6. **VERIFY.** Head camera: the bottle is still held and green-band upright. Lift effort: heavier
    than an empty bottle → it really got water. Log both. Then the trip's drive-back takes over.
+
+## Fitting the mouth under the spout (not spilling)
+
+"Make sure it fits through the hole and doesn't go everywhere" is really three requirements, in
+order:
+
+1. **The bottle has to physically fit into the alcove.** The Elkay's filling area is a recessed
+   arch; the bottle (4.7 cm wide, 27 cm tall) goes in mouth-up. Approach **straight and upright**,
+   centered in the opening — a tilted or off-center insertion clips the arch edges or the splash
+   guard. Check the clearance once against the real unit (alcove width/height and spout depth vs the
+   bottle) and store it; if the bottle is too tall to clear the spout, lower the lift to enter, then
+   raise under the spout. The docking yaw/centering (research step 8, < 5 mm) is what keeps the
+   insertion square.
+2. **The mouth has to be under the stream, not just the bottle in the alcove.** The opening is only
+   ~2.5–3 cm across and the stream is narrow, so the *mouth* — found from the bottle's ArUco ring,
+   not the gripper — must sit on the spout axis to within ~1 cm. That's the D405 close-up check
+   before PRESENT and the ADJUST hill-climb during.
+3. **Proof it's going in, not around.** Spillage *is* "flow with no weight gain", so the weight
+   signal (step 2) is also the anti-spill check: if the bottle isn't getting heavier, water is going
+   somewhere other than inside, and the robot adjusts or stops rather than running the fountain into
+   the basin. Stop filling a bit **before** the brim (weight target below full) so the last bit
+   doesn't slosh out on retract.
 
 In the trip this slots in where `go_to_fountain` currently just `--wait`s at the fountain: the wait
 becomes dock → fill → retract before the drive back.
@@ -83,8 +123,9 @@ at the carry pose.
 
 | What goes wrong | Why | Handling |
 |---|---|---|
-| Water misses the mouth, spills | mouth-to-spout misalignment > bottle-mouth radius (~1.5 cm) | The D405 close-up check (research step 8) must pass before PRESENT; abort the fill if it can't reach < 5 mm in 3 tries. |
-| Flow never starts | mouth outside the IR sensor zone | step 2's re-present-once-then-abort. |
+| Water misses the mouth, spills | mouth-to-spout misalignment > bottle-mouth radius (~1.5 cm) | Caught live by a flat weight while a stream is visible (step 2) → ADJUST hill-climb; the D405 close-up check must also pass before PRESENT; abort if neither recovers it. |
+| Flow never starts | mouth outside the IR sensor zone | ADJUST search (step 3) to find the sensor beam; abort after ~4 cm of search with no weight gain. |
+| Bottle won't fit / clips the alcove | tilted or off-center insertion, or too tall for the spout | approach straight and upright, centered (docking < 5 mm); lower the lift to enter, then raise under the spout; store the measured clearance. |
 | Bottle overflows | weight/overflow signal missed | the WAIT timeout caps it; auto shut-off is the backstop. |
 | Bottle slips in the gripper as it fills | ~0.5 kg of water added | monitor grip; a full bottle is still within the gripper's hold, but check grip effort and abort to a safe stow if it drops. |
 | Bottle tilts and pours during retract | wrist not holding upright | keep the grasp orientation locked through RETRACT; move the lift before the arm. |
@@ -92,13 +133,14 @@ at the carry pose.
 ## What needs building
 
 1. **`manipulation/fill_task.py`** — a generator in the same style as `pickup_task.py`
-   (`PRESENT → CONFIRM → WAIT → RETRACT → VERIFY`, each a phase, aborts on effort/vision checks),
-   driven on the real robot by a thin `fill_ros` wrapper, and testable in MuJoCo with a mock
-   fountain. Config in `bottle.yaml` / a new `fountain.yaml`: spout offset from the tag, present
-   depth, full-water weight, timeout.
+   (`PRESENT → CONFIRM → ADJUST → WAIT → RETRACT → VERIFY`, each a phase, aborts on effort/vision
+   checks), driven on the real robot by a thin `fill_ros` wrapper, and testable in MuJoCo with a
+   mock fountain. Config in `bottle.yaml` / a new `fountain.yaml`: spout offset from the tag, present
+   depth, alcove clearance, full-water weight (stop-before-brim target), timeout, search extent/step.
 2. **The MuJoCo mock fountain** — a wall + basin + spout cylinder + the tag plane, the way
-   `pickup_scene.py` adds marked bottles, plus a crude "weight rises while the mouth is under the
-   spout" so the effort-based finish can be unit-tested without real water.
+   `pickup_scene.py` adds marked bottles, plus a **stream model that adds weight to the bottle only
+   while the mouth is actually under the spout axis** (and spills otherwise) so both the
+   going-in/weight finish *and* the ADJUST search can be unit-tested without real water.
 3. **The weight calibration** — empty vs full lift effort at the carry pose, logged on the robot.
 4. **Wire it into the trip** — `fountain_trip` / `go_to_fountain` call fill between arriving and
    driving back, behind a flag (default off until proven).
