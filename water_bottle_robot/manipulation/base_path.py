@@ -108,15 +108,37 @@ def path_clear(grid, path, start_yaw, margin=0.04, occ=None):
     return grid.free_footprint(gx, gy, gyaw, margin=margin, occ=occ)
 
 
+def curves_to(robot_pose, goal, scales=(0.6, 0.9, 1.3), min_radius=0.30, turn_cost=0.15, spin_cost=0.4,
+              detours=()):
+    """Candidate curves from robot_pose to one goal pose, cheapest first, as (cost, Path).
+    Forward or reversing; leaving along the base's heading, after turning to the chord, or (detours,
+    rad) after turning that far off the chord, so the curve bows around something on the way;
+    arriving at the goal's yaw or along the chord (then turning in place: with both turns
+    that's turn-drive-turn, for short sideways shifts no curve this tight can make). Turning
+    costs `turn_cost` per rad along the curve, `spin_cost` per rad in place."""
+    rx, ry, ryaw = robot_pose
+    chord = math.atan2(goal[1] - ry, goal[0] - rx)
+    cands = []
+    for rev in (False, True):
+        along = _wrap(chord + (math.pi if rev else 0.0))       # base yaw driving along the chord
+        for turn0 in {0.0, round(_wrap(along - ryaw), 6)} | {round(_wrap(along + d - ryaw), 6) for d in detours}:
+            for end in {round(goal[2], 6), round(along, 6)}:
+                for sc in scales:
+                    p = hermite(robot_pose, goal, sc, rev, turn0, end)
+                    if p.max_curv > 1.0 / min_radius:
+                        continue
+                    cost = p.length + turn_cost * p.turning + spin_cost * (abs(p.turn0) + abs(p.turn1))
+                    cands.append((cost, len(cands), p))
+                    if p.length == 0.0:
+                        return [(cost, p)]
+    return [(c, p) for c, _, p in sorted(cands, key=lambda c: (c[0], c[1]))]
+
+
 def plan_smooth_path(grid, bottle_xy, robot_pose, reaches, step_deg=15, scales=(0.6, 0.9, 1.3),
                      min_radius=0.30, reach_cost=1.0, turn_cost=0.15, spin_cost=0.4):
     """The cheapest clear curve to any grasp pose around the bottle, or None. `reaches`: base
     center -> bottle distances (m), preferred first; each extra meter costs `reach_cost`.
-    Turning costs `turn_cost` per rad along the curve, `spin_cost` per rad in place, so it
-    curves when it can; turning in place at both ends (a straight line between) is the
-    candidate for short sideways shifts that no curve this tight can make.
     grid=None plans without obstacles (only the curvature limit)."""
-    rx, ry, ryaw = robot_pose
     reaches = [reaches] if np.isscalar(reaches) else list(reaches)
     occ = None if grid is None else grid.occupied()
     cands = []
@@ -125,26 +147,46 @@ def plan_smooth_path(grid, bottle_xy, robot_pose, reaches, step_deg=15, scales=(
             goal = grasp_pose_for(bottle_xy, math.radians(k * step_deg), rc)
             if occ is not None and not grid.free_footprint(*goal, occ=occ):
                 continue
-            chord = math.atan2(goal[1] - ry, goal[0] - rx)
-            for rev in (False, True):
-                along = _wrap(chord + (math.pi if rev else 0.0))       # base yaw driving along the chord
-                # leave along the base's own heading or turn to the chord first; arrive at the
-                # goal's yaw or along the chord (then turn in place)
-                for turn0 in {0.0, round(_wrap(along - ryaw), 6)}:
-                    for end in {round(goal[2], 6), round(along, 6)}:
-                        for sc in scales:
-                            p = hermite(robot_pose, goal, sc, rev, turn0, end)
-                            if p.max_curv > 1.0 / min_radius:
-                                continue
-                            cost = (p.length + turn_cost * p.turning + spin_cost * (abs(p.turn0) + abs(p.turn1))
-                                    + reach_cost * abs(rc - reaches[0]))
-                            cands.append((cost, len(cands), p))
-                            if p.length == 0.0:
-                                break
+            for cost, p in curves_to(robot_pose, goal, scales, min_radius, turn_cost, spin_cost):
+                cands.append((cost + reach_cost * abs(rc - reaches[0]), len(cands), p))
     for cost, _, p in sorted(cands, key=lambda c: (c[0], c[1])):
-        if occ is None or path_clear(grid, p, ryaw, occ=occ):
+        if occ is None or path_clear(grid, p, robot_pose[2], occ=occ):
             return p
     return None
+
+
+def _box_has(pts, box, x, y, yaw, margin):
+    """Any of the (N x 2) points inside the base-frame box (+ margin) at pose (x, y, yaw)?"""
+    if pts is None or not len(pts):
+        return False
+    c, s = math.cos(yaw), math.sin(yaw)
+    dx, dy = pts[:, 0] - x, pts[:, 1] - y
+    bx, by = c * dx + s * dy, -s * dx + c * dy
+    x0, x1, y0, y1 = box
+    return bool(((bx >= x0 - margin) & (bx <= x1 + margin) & (by >= y0 - margin) & (by <= y1 + margin)).any())
+
+
+def path_clear_of_points(pts, path, start_yaw, box, margin=0.05, step=math.radians(5)):
+    """The base-frame box (the footprint) clear of the obstacle points (odom N x 2, e.g. a lidar
+    scan) all along the path: through the turn in place at its start, every ~3 cm of the curve,
+    and the turn in place at its end."""
+    if pts is None or not len(pts):
+        return True
+    x0, y0 = (float(v) for v in path.pts[0])
+    for k in range(int(abs(path.turn0) / step) + 1):
+        if _box_has(pts, box, x0, y0, start_yaw + math.copysign(k * step, path.turn0), margin):
+            return False
+    every = max(1, int(round(0.03 / (path.length / (len(path.pts) - 1))))) if path.length > 0 else 1
+    for i in range(1, len(path.pts), every):
+        if _box_has(pts, box, float(path.pts[i, 0]), float(path.pts[i, 1]), float(path.heading[i]), margin):
+            return False
+    gx, gy, gyaw = path.goal
+    y1 = path.end_yaw
+    for k in range(int(abs(path.turn1) / step) + 2):
+        a = y1 + math.copysign(min(k * step, abs(path.turn1)), path.turn1)
+        if _box_has(pts, box, gx, gy, a, margin):
+            return False
+    return True
 
 
 def _rotate_to(robot, target, w_max, tol, timeout):

@@ -39,6 +39,7 @@ setup(
             "gripper_bottle_detector = water_bottle_robot.perception.gripper_bottle_detector:main",
             "bottle_localizer = water_bottle_robot.perception.bottle_localizer:main",
             "pickup_ros = water_bottle_robot.manipulation.pickup_ros:main",
+            "fill_ros = water_bottle_robot.manipulation.fill_ros:main",
             "pickup_sim = water_bottle_robot.sim.pickup_sim:main",
             "export_detector = water_bottle_robot.tools.export_detector:main",
             "collect_bottle_data = water_bottle_robot.tools.collect_bottle_data:main",

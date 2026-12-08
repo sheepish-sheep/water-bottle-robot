@@ -16,8 +16,11 @@ def test_default_file_loads_and_is_sane():
     assert p.problems() == []
     params = p.localizer_params()
     assert params["head.detector"].startswith("color:") and params["gripper.detector"].startswith("aruco:")
-    for cam in ("head", "gripper"):
+    for cam in ("head", "gripper", "head_markers"):
         make_detector(params[f"{cam}.detector"], p.radius)       # the specs parse
+    # the head tracks the band, so it also reads the markers (confirmation up close)
+    assert params["head_markers.detector"] == params["gripper.detector"]
+    assert params["head_markers.feature_height"] == params["gripper.feature_height"]
 
 
 def test_default_file_matches_the_sim_bottle():

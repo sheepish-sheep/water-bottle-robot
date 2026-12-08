@@ -236,6 +236,10 @@ class SimStretch(PickupRobot):
     def now(self):
         return float(self.d.time)
 
+    def marker_cameras(self):
+        from water_bottle_robot.perception.detection import ArucoDetector
+        return tuple(c.spec.name for c in self.cameras if isinstance(c.spec.detector, ArucoDetector))
+
     def camera_points(self, camera, since):
         x, y, yaw = self.base_pose()
         c, s_ = math.cos(yaw), math.sin(yaw)
@@ -276,6 +280,35 @@ class SimStretch(PickupRobot):
     def set_gripper(self, opening):
         self.grip_cmd = opening
         self.d.ctrl[self.m.actuator("gripper").id] = self.GRIPPER[opening]
+
+    drives_velocity = True
+
+    def drive_velocity(self, v, w):
+        self.base_goal = ("vel", float(v), float(w))
+
+    def stop_base(self):
+        if self.base_goal is not None and self.base_goal[0] == "vel":
+            self.base_goal = None
+
+    def scan_points(self, n=180, z=None, max_range=3.0, start=0.33):
+        """A simulated base lidar: n rays in a horizontal plane at the laser's height, each starting
+        `start` m out from it (past the robot's own body). Odom (x, y) of the hits."""
+        import mujoco
+        m, d = self.m, self.d
+        o = d.xpos[m.body("laser").id].copy()
+        if z is not None:
+            o[2] = z
+        x, y, yaw = self.base_pose()
+        out = []
+        geomid = np.zeros(1, np.int32)
+        for k in range(n):
+            a = yaw + 2 * math.pi * k / n
+            u = np.array([math.cos(a), math.sin(a), 0.0])
+            dist = mujoco.mj_ray(m, d, o + start * u, u, None, 1, -1, geomid)
+            if 0 <= dist < max_range - start and geomid[0] not in self.bottle_geoms:
+                p = o + (start + dist) * u
+                out.append(p[:2])
+        return np.asarray(out).reshape(-1, 2)
 
     def turn_base(self, angle, speed):
         x, y, yaw = self.base_pose()
@@ -329,7 +362,9 @@ class SimStretch(PickupRobot):
         v = w = 0.0
         if self.base_goal is not None:
             x, y, yaw = self.base_pose()
-            if self.base_goal[0] == "turn":
+            if self.base_goal[0] == "vel":
+                v, w = self.base_goal[1], self.base_goal[2]
+            elif self.base_goal[0] == "turn":
                 err = (self.base_goal[1] - yaw + math.pi) % (2 * math.pi) - math.pi
                 w = max(-self.base_speed, min(self.base_speed, 2.5 * err)) if abs(err) > 0.003 else 0.0
             else:
@@ -350,7 +385,7 @@ class SimStretch(PickupRobot):
             c.step(self.d.time, self.tracker)
 
     def _base_done(self):
-        if self.base_goal is None:
+        if self.base_goal is None or self.base_goal[0] == "vel":
             return True
         x, y, yaw = self.base_pose()
         dof = self.m.jnt_dofadr[self.m.body_jntadr[self.base]]

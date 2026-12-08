@@ -32,7 +32,7 @@ from water_bottle_robot.manipulation.handoff_real import Abort, new_log, step_ta
 from water_bottle_robot.manipulation.handoff_ros import RosRobot, make_node, preflight, shutdown_ros
 from water_bottle_robot.manipulation.pickup_task import PickupConfig, give, pickup, release_open, release_stow
 from water_bottle_robot.manipulation.robot_api import BottleView, PickupRobot
-from water_bottle_robot.manipulation.robot_defaults import CLOSE_PCT, GRIPPER_HOLDING_PCT, TUG_FORCE, real_robot_limits
+from water_bottle_robot.manipulation.robot_defaults import CLOSE_PCT, TUG_FORCE, real_robot_limits
 
 
 def yaw_of(q):
@@ -70,8 +70,10 @@ class RosPickupRobot(RosRobot, PickupRobot):
         self.node.create_subscription(OccupancyGrid, "/bottle/obstacles", self.on_map, 1)
         self.reset_client = self.node.create_client(Trigger, "/bottle/reset")
         self.clear_map_client = self.node.create_client(Trigger, "/bottle/clear_map")
+        from std_srvs.srv import SetBool
+        self.gripper_empty_client = self.node.create_client(SetBool, "/bottle/gripper_empty")
 
-    # --- the base lidar (turn checks) ---
+    # --- the base lidar (parking checks its way is clear) ---
     SCAN_MAX_AGE = 0.5           # s: an older scan isn't used (the head's map is, instead)
 
     def enable_lidar(self, topic="/scan_filtered"):
@@ -154,7 +156,9 @@ class RosPickupRobot(RosRobot, PickupRobot):
                                f"{self.joint('head_pan'):.3f}", f"{self.joint('head_tilt'):.3f}",
                                int(seen), "+".join(sorted((s.get("sources") or {}).keys())) if seen else "",
                                *(f"{c:.3f}" for c in (pos or (float("nan"),) * 3)),
-                               s.get("n", ""), s.get("generation", "")])
+                               s.get("n", ""), s.get("generation", ""),
+                               *(((s.get("cameras") or {}).get(cam) or {}).get(k, "")
+                                 for cam in ("head", "gripper") for k in ("frame_age", "cands"))])
 
     def on_map_high(self, msg):
         with self._lock:
@@ -201,6 +205,28 @@ class RosPickupRobot(RosRobot, PickupRobot):
             cli.call_async(Trigger.Request())
             with self._lock:
                 self.grid = None            # the old copy is stale; the localizer republishes every second
+
+    def marker_cameras(self):
+        with self._lock:
+            cams = (self.state or {}).get("cameras") or {}
+        return tuple(k for k, v in cams.items() if str(v.get("detector", "")).startswith("aruco"))
+
+    def camera_frame_age(self, camera):
+        with self._lock:
+            st, st_t = self.state, self.state_t
+        if not st:
+            return None
+        info = (st.get("cameras") or {}).get(camera)
+        if info is None or "frame_age" not in info:
+            return None                     # the camera is disabled, or an older localizer
+        age = info["frame_age"]
+        return float("inf") if age is None else age + (time.time() - st_t)
+
+    def gripper_empty(self, empty):
+        from std_srvs.srv import SetBool
+        cli = getattr(self, "gripper_empty_client", None)
+        if cli is not None and cli.service_is_ready():
+            cli.call_async(SetBool.Request(data=bool(empty)))
 
     def localizer_alive(self):
         return self.state is not None and time.time() - self.state_t < 2.0
@@ -311,63 +337,7 @@ class RosPickupRobot(RosRobot, PickupRobot):
             self._nav_mode = False
             self._switch_mode("position")
 
-    # --- base, by Nav2 (navigation stage: around a table to where the curve can start) ---
-    nav = None                   # navigation.nav2_client.Nav2Client, from enable_navigation
-
-    def enable_navigation(self, action="/local_nav/navigate_to_pose", wait=3.0):
-        """Use the Nav2 server from launch/local_nav.launch.py for navigate_to. Returns True if it's up."""
-        from water_bottle_robot.navigation.nav2_client import Nav2Client
-        self.nav = Nav2Client(self.node, action, frame="odom")
-        return self.nav.wait_ready(wait)
-
-    @property
-    def navigates(self):
-        return self.nav is not None and self.nav.client.server_is_ready()
-
-    def navigate_to(self, x, y, yaw, xy_tol=0.15, yaw_tol=0.30, timeout=120.0):
-        """Nav2 NavigateToPose in odom, the driver in navigation mode (Nav2's controller publishes
-        /stretch/cmd_vel). Cancels the goal and goes back to position mode on the way out: done,
-        timeout, stale odom, or the generator closed (Abort / Ctrl-C in the main loop: halt()
-        cancels too). Nav2 only gets it near (local_nav.launch.py doesn't enforce the heading), then
-        it turns in place to `yaw` by velocity. Returns (ok, reason); ok also needs the pose within
-        ~2x the tolerances."""
-        from water_bottle_robot.navigation.nav2_client import DONE
-        self.flush()
-        t0 = time.time()
-        try:
-            if not self._nav_mode:
-                self._nav_mode = True
-                self._switch_mode("navigation")
-            self.nav.start(x, y, yaw)
-            while self.nav.status() not in DONE:
-                if time.time() - t0 > timeout:
-                    return False, f"Nav2 didn't arrive in {timeout:.0f} s"
-                age = self.odom_age()
-                if age > 1.0:
-                    raise Abort(f"odom is {age:.2f} s old while Nav2 drives: stopped the base")
-                yield
-            if self.nav.status() != "succeeded":
-                return False, self.nav.reason()
-            # local_nav doesn't enforce the heading (Humble's RPP spins short of the goal if it
-            # does): turn in place here, by velocity (the staging pose has room for a full turn)
-            if abs(math.remainder(yaw - self.base_pose()[2], 2 * math.pi)) > yaw_tol / 2:
-                from water_bottle_robot.manipulation.base_path import PathAborted, _rotate_to
-                try:
-                    yield from _rotate_to(self, yaw, 0.4, yaw_tol / 2, 30.0)
-                except PathAborted as e:
-                    return False, str(e)
-            px, py, pyaw = self.base_pose()
-            dxy, dyaw = math.hypot(x - px, y - py), abs(math.remainder(yaw - pyaw, 2 * math.pi))
-            if dxy > 2 * xy_tol or dyaw > 2 * yaw_tol:
-                return False, f"Nav2 says arrived, but {dxy * 100:.0f} cm / {math.degrees(dyaw):.0f} deg off"
-            return True, ""
-        finally:
-            self.nav.cancel()
-            self.stop_base()
-
     def halt(self):
-        if self.nav is not None:
-            self.nav.cancel()
         try:
             self.stop_base()
         except Exception as e:
@@ -575,10 +545,6 @@ def main(argv=None):
     ap.add_argument("--holding-pct", type=float, default=None,
                     help="gripper pct above which closed = holding. Default: none (checked with the cameras)")
     ap.add_argument("--no-drive", action="store_true", help="never drive the base, only turn in place")
-    ap.add_argument("--nav-action", default="/local_nav/navigate_to_pose",
-                    help="Nav2 NavigateToPose action for the navigation stage (launch/local_nav.launch.py). "
-                         "Used when no clear curve reaches the bottle; without the server: turn-drive-turn")
-    ap.add_argument("--no-nav", action="store_true", help="never use Nav2 for the navigation stage")
     ap.add_argument("--stop-after", choices=["search", "place", "reach"],
                     help="first tests: stop after finding the bottle / placing the base / reaching (no grasp)")
     ap.add_argument("--handover", action="store_true",
@@ -604,22 +570,12 @@ def main(argv=None):
                     help="if neither the cameras nor the gripper effort can confirm the grasp, treat it as a "
                          "MISS (retry, then abort) instead of going on as if held. Use for the full trip so "
                          "it never drives to the fountain empty-handed")
-    ap.add_argument("--grasp-check", choices=["camera", "gripper"], default="camera",
-                    help="how to tell the grasp worked. camera (default): the head watches the bottle rise. "
-                         "gripper: only the finger position (closed above --holding-pct = holding, default "
-                         f"{GRIPPER_HOLDING_PCT:g} with this)")
     ap.add_argument("--yes", action="store_true")
     args = ap.parse_args(argv)
-    if args.release or args.give:
-        args.no_nav = True
-    if args.grasp_check == "gripper" and args.holding_pct is None:
-        args.holding_pct = GRIPPER_HOLDING_PCT
-
     import dataclasses
     cfg = PickupConfig(scenario=args.scenario, hand_top_above_bottom=args.hand_top, stop_after=args.stop_after,
                        handover=args.handover, handover_timeout=args.handover_timeout, carry=args.carry,
-                       grasp_if_unsure=not args.strict_grasp,
-                       grasp_check_vision=args.grasp_check == "camera")
+                       grasp_if_unsure=not args.strict_grasp)
     if args.bottle:
         from water_bottle_robot import bottle_profile
         bottle = bottle_profile.load(args.bottle)
@@ -643,15 +599,12 @@ def main(argv=None):
     node, Bool = make_node()
     log_path, log_file, log = new_log(["t", "phase", "lift", "arm", "wrist_yaw", "finger_rad", "arm_effort_pct",
                                          "gripper_effort", "head_pan", "head_tilt", "bottle_seen", "bottle_by",
-                                         "bottle_x_odom", "bottle_y_odom", "bottle_z", "bottle_n", "bottle_gen"])
+                                         "bottle_x_odom", "bottle_y_odom", "bottle_z", "bottle_n", "bottle_gen",
+                                         "head_frame_age", "head_cands", "gripper_frame_age", "gripper_cands"])
     robot = RosPickupRobot(node, args.close_pct, args.holding_pct, log, tug_sign=args.tug_sign)
     if not (args.release or args.give):
         robot.enable_localizer()
         robot.enable_lidar()
-    if not args.no_drive and not args.no_nav:
-        up = robot.enable_navigation(args.nav_action)
-        print(f"navigation stage: Nav2 at {args.nav_action}" if up else
-              f"navigation stage off: no Nav2 at {args.nav_action} (start local_nav.launch.py to use it)")
     homed = []
     node.create_subscription(Bool, "/is_runstopped", lambda m: setattr(robot, "runstopped", bool(m.data)), 1)
     node.create_subscription(Bool, "/is_homed", lambda m: homed.append(bool(m.data)), 1)
@@ -685,9 +638,14 @@ def main(argv=None):
         except Exception:
             print("no odom -> base_link transform: start the driver with broadcast_odom_tf:=True")
             return 1
-        print("lidar:", "ok (the search's turn checks use it)" if robot.scan_points() is not None else
-              "no fresh /scan_filtered: turn checks use the head's map only (pickup_robot.launch.py starts "
+        print("lidar:", "ok (parking checks its way is clear on it)" if robot.scan_points() is not None else
+              "no fresh /scan_filtered: parking WON'T check its way is clear (pickup_robot.launch.py starts "
               "the lidar; lidar:=false turns it off)")
+        for cam, info in sorted((robot.state.get("cameras") or {}).items()):
+            age = info.get("frame_age")
+            if age is None or age > 2.0:
+                print(f"WARNING: the {cam} camera has sent no image " +
+                      ("at all" if age is None else f"for {age:.0f} s") + ": is its driver running?")
         if robot.state.get("frame") != "odom":
             print(f"the localizer is tracking in '{robot.state.get('frame')}', not odom: restart it after the "
                   "driver is publishing odom (broadcast_odom_tf:=True)")
@@ -697,12 +655,10 @@ def main(argv=None):
         if not args.no_self_collision:
             enable_self_collision(node)
         if not args.yes:
-            print("\nThe robot will look around, TURN and DRIVE its base (short moves), raise the lift and")
-            print("reach out to its right. Clear ~1.5 m around it; keep a hand on the run-stop.")
+            print("\nThe robot will look all the way round (head only), then DRIVE its base to park beside the")
+            print("table, raise the lift and reach out to its right. Keep a hand on the run-stop.")
             if cfg.handover:
                 print("Then it holds the bottle out to its RIGHT: take it with a gentle pull and it lets go.")
-            if robot.navigates:
-                print("If the bottle is across a table, Nav2 may drive it AROUND the table (a few meters).")
             if input("Type 'go' to start: ").strip().lower() != "go":
                 print("cancelled; nothing moved.")
                 return 0
@@ -720,8 +676,6 @@ def main(argv=None):
         return 4
     finally:
         try:
-            if robot.nav is not None:
-                robot.nav.cancel()
             robot.stop_base()            # never leave the driver in navigation mode with a twist pending
         except Exception as e:
             print("stopping the base:", e)

@@ -98,7 +98,9 @@ If a stage fails, the trip stops and prints how to rerun from that stage
 - The pickup's travel pose holds the wrist **straight out**: the trip runs `go_to_fountain
   --no-stow` (the normal stow would fold the wrist in and could knock the bottle) at 0.15 m/s.
   That wrist sticks out past the 0.27 m circle Nav2 plans with: watch the corners.
-- The trip runs the pickup with `--no-nav` (the class launch's Nav2 is the only Nav2 running).
+- Filling the bottle at the fountain is a separate, experimental step, not in the trip yet: once
+  docked, `ros2 run water_bottle_robot fill_ros --present-only` (no water) and the staged plan in
+  [`bottle_filling.md`](bottle_filling.md). The trip still just `--wait`s at the fountain.
 - Not yet tried on the real robot: the finish step, the drive back, the camera version, the
   pickup with the class launch's driver. Tested in a 2D WVH simulator (perfect localization) and
   unit tests only.

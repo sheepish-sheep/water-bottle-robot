@@ -64,8 +64,9 @@ class BottleProfile:
         return self.grasp_height if self.grasp_height is not None else 0.40 * self.height
 
     def detector(self, cam):
-        """Detector spec (perception/detection.py) for camera 'head' or 'gripper'."""
-        f = getattr(self, cam)
+        """Detector spec (perception/detection.py) for camera 'head', 'gripper' or 'head_markers'
+        (the head's image, read for the markers)."""
+        f = "markers" if cam == "head_markers" else getattr(self, cam)
         if f == "band":
             b = self.band
             val = "" if int(b.min_value) == 60 else f",{int(b.min_value)}"
@@ -79,7 +80,7 @@ class BottleProfile:
 
     def feature_height(self, cam):
         """Height of what that camera detects above the bottle's bottom (m); -1 = the whole bottle."""
-        f = getattr(self, cam)
+        f = "markers" if cam == "head_markers" else getattr(self, cam)
         return {"band": self.band.center if self.band else -1.0,
                 "markers": self.markers.center if self.markers else -1.0}.get(f, -1.0)
 
@@ -88,6 +89,10 @@ class BottleProfile:
         for cam in ("head", "gripper"):
             p[f"{cam}.detector"] = self.detector(cam)
             p[f"{cam}.feature_height"] = float(self.feature_height(cam))
+        if self.markers is not None and self.head != "markers":
+            # the head also reads the markers: up close (~1.2 m) they confirm a band sighting
+            p["head_markers.detector"] = self.detector("head_markers")
+            p["head_markers.feature_height"] = float(self.feature_height("head_markers"))
         return p
 
     def problems(self):

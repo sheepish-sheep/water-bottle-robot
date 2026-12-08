@@ -130,14 +130,14 @@ Record a bag of the cameras for offline tuning:
 
 ## What it does, and what to expect
 
-`STOW` (travel pose: wrist straight, arm in, fingertips 0.85 m up) → `SEARCH` (still looks, then a body turn) →
-`SURVEY` (six still looks around the bottle to map the table) → `PATH` (one curve beside the table; else `ROUTE`: turn, drive,
-turn, with at most one waypoint around it) →
+`STOW` (travel pose: wrist straight, arm in, fingertips 0.85 m up) → `SCAN` (head only, still looks all the
+way round; the base doesn't move) → `FIX` (the bottle's spot and the table's edge) → `PARK` (one lidar-checked
+curve to alongside the edge) →
 `PREPARE` (gripper opens, lift goes to the grasp height; the wrist is already straight) → `REACH` (one smooth extension, re-aimed by the cameras) →
 `FINAL` (gripper camera confirms) → `GRASP` → `VERIFY` (lift 4 cm with the head held still on
 the bottle; held if the head's own measurements rose with the gripper and the gripper's
 effort is above its effort closed on nothing) → `LIFT` → `RETRACT` → `CARRY` (travel pose
-with the bottle's bottom 0.85 m up). A miss backs off and retries, up to 3 times.
+with the bottle's bottom 0.85 m up). A miss backs off and retries, up to 3 times; a reach that ends up off the arm's line parks again (never a new search).
 In the sim, a pickup takes about 80 s.
 
 ## Safety and if something goes wrong

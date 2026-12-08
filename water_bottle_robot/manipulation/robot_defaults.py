@@ -11,11 +11,6 @@ import dataclasses
 # ~-12 and the lift still held, so a light squeeze is enough.
 CLOSE_PCT = -20.0
 
-# pickup_ros --grasp-check gripper: closed and the fingers stopped above this (pct) = holding.
-# From the same run: the fingers meet the bottle at ~0.6 rad (~160 pct); empty, they close to the
-# -20 target. 50 (~0.19 rad) is between, with room for the bottle squashing a little.
-GRIPPER_HOLDING_PCT = 50.0
-
 # Gripper open target for the ROS driver (pct). Past the joint's limit: the driver clamps it, so
 # this means "fully open". (stretch_body knows the limit itself.)
 OPEN_PCT = 1000.0

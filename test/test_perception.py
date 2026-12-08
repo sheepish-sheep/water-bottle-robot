@@ -212,57 +212,6 @@ def test_grasp_pose_puts_the_bottle_on_the_arm_line():
         assert bx == pytest.approx(-0.021, abs=1e-9) and by == pytest.approx(-0.665, abs=1e-9)
 
 
-def test_planner_approaches_from_the_open_side_of_the_table():
-    from water_bottle_robot.perception.occupancy import LocalMap, plan_base_pose
-    grid = LocalMap(center=(1.0, 0.0))
-    # table 0.8 x 0.5 m centered at (1.6, 0); the bottle stands near its FAR edge (x = 1.9)
-    grid.add_points(_table_points(1.6, 0.0, 0.8, 0.5, 0.74), ignore=[(1.9, 0.0)])
-    pose = plan_base_pose(grid, (1.9, 0.0), (0.0, 0.0, 0.0), reach=0.665)
-    assert pose is not None
-    x, y, yaw = pose
-    assert x > 2.0 + 0.1 or abs(y) > 0.25 + 0.15      # not on the table: behind it or off to a side
-    assert grid.free_footprint(x, y, yaw)
-    from water_bottle_robot.perception.occupancy import plan_base_route
-    wps, final = plan_base_route(grid, (1.9, 0.0), (0.0, 0.0, 0.0), reach=0.665)
-    assert final == pose
-    pts = [(0.0, 0.0)] + wps + [final[:2]]
-    for p, q in zip(pts, pts[1:]):                    # every leg of the route is clear
-        assert grid.free_path((p[0], p[1], 0.0), q)
-    # bottle on the NEAR edge: approach straight from our side, no detour
-    grid2 = LocalMap(center=(1.0, 0.0))
-    grid2.add_points(_table_points(1.6, 0.0, 0.8, 0.5, 0.74), ignore=[(1.3, 0.0)])
-    x2, y2, _ = plan_base_pose(grid2, (1.3, 0.0), (0.0, 0.0, 0.0), reach=0.665)
-    assert x2 < 1.2 and math.hypot(x2, y2) < 1.0
-
-
-def test_planner_needs_room_only_for_the_turn_it_makes():
-    """A long table with the bottle 25 cm in from the edge (the real robot's first runs): at
-    the grasp pose there's no room for a full 360 deg turn, but the quarter turn the base
-    actually makes fits. Planning used to demand the full circle and found nothing."""
-    from water_bottle_robot.perception.occupancy import LocalMap, plan_base_route
-    grid = LocalMap(center=(1.0, 0.0))
-    grid.add_points(_table_points(1.95, 0.0, 0.8, 2.4, 0.74), ignore=[(1.80, 0.0)])   # edge at x = 1.55
-    edge, bottle = 1.55, (1.80, 0.0)
-    occ = grid.occupied()
-    route = plan_base_route(grid, bottle, (0.0, 0.0, 0.0), reach=0.665)
-    assert route is not None
-    wps, (x, y, yaw) = route
-    assert grid.free_footprint(x, y, yaw) and not grid.free_turn(x, y, occ=occ)   # couldn't spin all the way
-    assert x < edge
-    # several arm extensions, preferred first: still the preferred one when it fits
-    route2 = plan_base_route(grid, bottle, (0.0, 0.0, 0.0), reach=[0.665, 0.705, 0.735])
-    assert route2 is not None and route2[1] == route[1]
-
-
-def test_planner_gives_up_when_boxed_in():
-    from water_bottle_robot.perception.occupancy import LocalMap, plan_base_pose
-    grid = LocalMap(center=(1.0, 0.0))
-    for r in np.linspace(0.3, 1.2, 20):                # a ring of clutter all around the bottle
-        a = np.linspace(0, 2 * math.pi, 120)
-        grid.add_points(np.stack([1.5 + r * np.cos(a), r * np.sin(a), np.full(a.size, 0.5)], 1))
-    assert plan_base_pose(grid, (1.5, 0.0), (0.0, 0.0, 0.0), reach=0.665) is None
-
-
 def test_feature_height_shift_moves_measurements_to_the_bottles_middle():
     truth = np.array([0.0, 0.05, 0.5])            # the band's center, level camera (image down = +y)
     box = cylinder_box(K, truth, 0.0235)
