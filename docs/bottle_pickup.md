@@ -82,11 +82,15 @@ The stages (`manipulation/pickup_task.py`):
    camera blurs above ~0.2 rad/s). The pan range (330°) plus the camera's ~42° view covers the
    whole circle, so **the base never turns to search**. Every head measurement at a plausible
    height (the table band; not on the floor, not on the robot, not too high or too far) goes
-   into one pile in odom; the spot with the most measurements within 12 cm wins (6 agreeing
-   stops the sweep early; after a whole sweep 3 are enough). There's no first-sighting confirm
-   and no rejected spots: with one bottle, the densest spot *is* the bottle, and one-off false
-   detections elsewhere just lose. Nothing sure: one slower sweep (1.8 s looks), then give up
-   (~75 s in all with nothing there).
+   into one pile in odom (heights get 5 cm of slack for depth noise). **Nothing is rejected on
+   one look (debouncing):** a look goes on while new hits keep coming (up to 2.5 s); a spot seen
+   on most frames of one look (6 in 0.8 s) ends the sweep at once. Otherwise, after the sweep,
+   every candidate spot (the best 3) gets a still look centred on it (3 s, up to 5 s while hits
+   keep coming), and the candidates are **compared, not judged alone**: the one seen on the most
+   frames per second wins, if it has at least 3. So a far bottle the detector only catches now
+   and then still wins when there's nothing better, and something that flickers on 1 frame in 25
+   loses to it. With nothing at all: one slower sweep (1.8 s looks), the same checks, then it
+   gives up (~75 s in all).
 2. **FIX:** 2 s looking straight at it; the median of the head's measurements there is **the
    spot** (`ctx.lock`, odom) from here on. The head aims at it through every turn and drive.
    Losing sight of it (driving, the stowed gripper between the head and the bottle at the

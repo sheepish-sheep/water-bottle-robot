@@ -72,6 +72,13 @@ class PickupConfig:
     rescan_tilts: tuple = (-0.45,)               # the slower second sweep: the same row (the camera is ~69 deg
                                                  # tall: it already spans every table height)...
     rescan_dwell: float = 1.8                    # ...with longer looks (a far bottle detected on few frames)
+    # debouncing: a weak positive gets more time before it's passed over, never dropped on one look
+    look_stretch: float = 2.5                    # s: a look goes on while new hits keep coming (each gives
+                                                 # look_dwell more), up to this long
+    check_time: float = 3.0                      # s: before giving up (or the second sweep), a still look
+    check_max: float = 5.0                       # centred on every spot with any hits, stretched up to this
+    check_spots: int = 3                         # while hits keep coming; the best this many spots
+    z_slack: float = 0.05                        # m: the height band is this much wider (depth noise)
     agree_dist: float = 0.12                     # m: head measurements this close together are the same spot
     found_hits: int = 6                          # this many agreeing: the bottle (stop scanning)
     min_hits: int = 3                            # after a whole sweep, the best spot needs at least this many
@@ -302,7 +309,8 @@ def _plausible(c, p):
     too far, not on the robot itself (the floor, the robot and the walls were the false
     sightings on robot 3061)."""
     lo, hi = _z_band(c)
-    return lo <= p[2] <= hi and math.hypot(p[0], p[1]) <= c.scan_range and not on_robot(p)
+    return lo - c.z_slack <= p[2] <= hi + c.z_slack and math.hypot(p[0], p[1]) <= c.scan_range \
+        and not on_robot(p)
 
 
 def _collect(ctx, since, into):
@@ -325,10 +333,60 @@ def _densest(pts, dist):
     return np.median(a[near[k]], axis=0), int(near[k].sum())
 
 
+def _spots(pts, dist, k):
+    """Up to k (spot, n) groups, most measurements first, each at least 2 * dist from the others."""
+    out, rest = [], list(pts)
+    while rest and len(out) < k:
+        spot, n = _densest(rest, dist)
+        out.append((spot, n))
+        rest = [p for p in rest if np.linalg.norm(p - spot) >= 2 * dist]
+    return out
+
+
+def _look(ctx, since, pts, base, stretch, enough=None):
+    """Keep looking (the head still) while new hits keep coming: each one gives `base` s more, up to
+    `stretch` s in all. Debounce: a bottle the detector only catches on some frames (far, or side-on)
+    gets the time it needs instead of being left after one short look. Stops as soon as one spot
+    has `enough` hits. Adds what it saw to pts; returns (this look's own points, seconds looked)."""
+    t, deadline, seen = 0.0, base, 0
+    while t < deadline - 1e-9:
+        yield from ctx.pause(0.2)
+        t += 0.2
+        new = []
+        _collect(ctx, since, new)
+        if enough is not None and _densest(new, ctx.cfg.agree_dist)[1] >= enough:
+            break                                # plenty: no need to look longer
+        if len(new) > seen:
+            seen = len(new)
+            deadline = min(max(deadline, t + base), stretch)
+    new = []
+    _collect(ctx, since, new)
+    pts.extend(new)
+    return new, t
+
+
+def _check_spot(ctx, spot, pts):
+    """A still look centred on a candidate spot (check_time, stretched while hits keep coming).
+    Returns (spot refined, hits near it in this look, seconds looked)."""
+    r, c = ctx.robot, ctx.cfg
+    r.look_at(_base3(r, spot), c.saccade_speed)
+    yield from ctx.settle(8.0)
+    new, t = yield from _look(ctx, r.now(), pts, c.check_time, c.check_max)
+    near = [p for p in new if np.linalg.norm(p - spot) < c.agree_dist]
+    return (np.median(np.asarray(near), axis=0) if near else spot), len(near), t
+
+
 def scan(ctx: Ctx):
     """SCAN: the head sweeps all the way round (no base turns: the head's pan range and view cover
-    360 deg). Returns the bottle's spot (odom x, y, z) or None. A slower, two-row second sweep if
-    the first one isn't sure."""
+    360 deg). Returns the bottle's spot (odom x, y, z) or None.
+
+    Nothing is ever rejected on one look (debouncing): every plausible head measurement stays in
+    the pile, a look goes on while hits keep coming, and before it gives up (or sweeps again)
+    every candidate spot gets a centred look. It stops early only on a strong look (found_hits in
+    one look, at least found_hits per look_dwell: the bottle on about half the frames). Otherwise the candidates are
+    compared, not judged alone: the one seen on the most frames in its centred look wins (a far
+    bottle seen now and then still wins when there's nothing better; something that flickers
+    loses to the real bottle)."""
     r, c = ctx.robot, ctx.cfg
     ctx.phase("SCAN", f"one sweep all the way round ({len(c.scan_pans)} views, tilt {c.scan_tilt:.2f})")
     ctx.track = False
@@ -348,16 +406,24 @@ def scan(ctx: Ctx):
                     r.move("head_tilt", tilt, c.saccade_speed)
                     yield from ctx.settle(8.0)
                     t0 = r.now()                 # frames from here on: the head is still
-                    yield from ctx.pause(dwell)
-                    _collect(ctx, t0, pts)
-                    spot, n = _densest(pts, c.agree_dist)
-                    if n >= c.found_hits:
-                        ctx.note("FOUND", f"at {np.round(spot, 2).tolist()} (odom): {n} views agree")
+                    new, t = yield from _look(ctx, t0, pts, dwell, max(dwell, c.look_stretch), c.found_hits)
+                    spot, m = _densest(new, c.agree_dist)
+                    if m >= c.found_hits and m / t >= c.found_hits / dwell:   # strong: on most frames
+                        ctx.note("FOUND", f"at {np.round(spot, 2).tolist()} (odom): {m} views in one look")
                         return spot
-            spot, n = _densest(pts, c.agree_dist)
-            if n >= c.min_hits:
-                ctx.note("FOUND", f"at {np.round(spot, 2).tolist()} (odom): {n} views agree (after the sweep)")
-                return spot
+            best = None
+            for spot, m in _spots(pts, c.agree_dist, c.check_spots):
+                spot, n, t = yield from _check_spot(ctx, spot, pts)
+                rate = n / max(t, 1e-3)
+                ctx.note("CHECK", f"spot {np.round(spot, 2).tolist()} (odom): {m} views in the sweep, "
+                                  f"{n} in a {t:.1f} s centred look")
+                if n >= c.min_hits and (best is None or rate > best[1]):
+                    best = (spot, rate, n)
+            if best is not None:
+                ctx.note("FOUND", f"at {np.round(best[0], 2).tolist()} (odom): {best[2]} views in a centred look"
+                                  f" ({best[1]:.1f}/s, the best of the candidates)")
+                return best[0]
+            n = max([m for _, m in _spots(pts, c.agree_dist, 1)] or [0])
         ctx.note("NOT_FOUND", f"{len(pts)} head views at a plausible height, the best spot only {n}")
         return None
     finally:

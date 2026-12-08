@@ -105,7 +105,7 @@ def test_the_scan_finds_the_bottle_in_any_direction_without_turning(deg):
     spot, t, res = _scan(r)
     assert spot is not None, res.log
     assert np.linalg.norm(spot[:2] - np.array(_at(deg)[:2])) < 0.03
-    assert r.base_moves == [] and t < 30, t
+    assert r.base_moves == [] and t < 45, t
     assert r.max_cam_rate_at_detection <= BLUR             # it only used still frames
 
 
@@ -211,3 +211,37 @@ def test_a_chair_in_front_of_the_table_doesnt_bend_the_edge():
 def test_no_table_on_the_map_gives_no_edge():
     g = LocalMap(center=(1.0, 0.0))
     assert table_edge(g, (1.6, 0.0, 0.88), (0.0, 0.0)) == (None, None)
+
+
+class FlakyWithGhost(Flaky):
+    """A far bottle seen on 1 frame in 8, and something else that flickers on 1 frame in 25."""
+    every = 8
+    ghost = np.array([0.4, 1.6, 0.9])
+
+    def _update_seen(self):
+        super()._update_seen()
+        pb = self.to_base(self.ghost)
+        d = (math.atan2(pb[1], pb[0]) - self.j["head_pan"] + math.pi) % (2 * math.pi) - math.pi
+        self._g = getattr(self, "_g", 0) + 1
+        if abs(d) < self.head_fov and self._g % 25 == 0:
+            self.meas = getattr(self, "meas", []) + [(self.t, pb)]
+
+
+def test_a_weak_bottle_isnt_dropped_and_beats_a_weaker_flicker():
+    b = _at(-60, dist=2.4)
+    r = FlakyWithGhost(b)
+    spot, _, res = _scan(r)
+    assert spot is not None, res.log
+    assert np.linalg.norm(spot[:2] - np.array(b[:2])) < 0.05, res.log
+    names = [n for n, _ in res.log]
+    assert "CHECK" in names                                   # chosen after a centred look, not on the sweep
+
+
+def test_a_bottle_caught_on_only_a_few_frames_gets_a_longer_look():
+    # the look stretches while hits keep coming: more than the bare 0.8 s per view
+    r = Flaky(_at(20, dist=2.5))
+    r.every = 10
+    spot, t, res = _scan(r)
+    assert spot is not None, res.log
+    checks = [s for n, s in res.log if n == "CHECK"]
+    assert checks and any(" s centred look" in s for s in checks)
