@@ -656,3 +656,27 @@ def test_loose_grasp_is_still_the_default():
     r = FakeRobot((1.0, 0.2, 0.88), senses=False, slips=True)
     res = run_with_blind_verify(r)
     assert res.ok and any(n == "UNVERIFIED" for n, _ in res.log)
+
+
+class StepLog(FakeRobot):
+    """Records (phase, lift, head pan) at every step (some steps happen inside the fake's waits)."""
+    res = None
+
+    def _step(self):
+        super()._step()
+        self.steps = getattr(self, "steps", []) + [(self.res.phase if self.res else "", self.j["lift"],
+                                                   self.j["head_pan"])]
+
+
+def test_the_arm_folds_into_the_travel_pose_while_the_head_scans():
+    # the scan only needs the head: the lift and arm move at the same time instead of first
+    r = StepLog((1.2, 0.3, 0.88))
+    r.res = res = Result()
+    for i, _ in enumerate(pickup(r, PickupConfig(bottle_height=0.27), res)):
+        r._step()
+        assert i < 20000
+    assert res.ok, res.log
+    scan = [(lift, pan) for ph, lift, pan in r.steps if ph == "SCAN"]
+    lifts = [lift for lift, _ in scan]
+    assert min(lifts) < 0.3 and max(lifts) > 0.7               # the lift went up during the scan...
+    assert len({round(pan, 2) for lift, pan in scan if lift < 0.3}) > 1   # ...while the head was already panning

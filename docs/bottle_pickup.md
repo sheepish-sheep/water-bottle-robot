@@ -77,7 +77,7 @@ assumption when it doesn't hold:
 
 The stages (`manipulation/pickup_task.py`):
 
-1. **SCAN:** the head alone sweeps **all the way round**: 11 still looks 0.57 rad apart from
+1. **SCAN** (while the arm and lift fold into the travel pose: the scan only needs the head): the head alone sweeps **all the way round**: 11 still looks 0.57 rad apart from
    pan +1.70 to −4.00 (its limits), at tilt −0.45, 0.8 s each, with slow moves between them (the
    camera blurs above ~0.2 rad/s). The pan range (330°) plus the camera's ~42° view covers the
    whole circle, so **the base never turns to search**. Every head measurement at a plausible
@@ -91,7 +91,7 @@ The stages (`manipulation/pickup_task.py`):
    and then still wins when there's nothing better, and something that flickers on 1 frame in 25
    loses to it. With nothing at all: one slower sweep (1.8 s looks), the same checks, then it
    gives up (~75 s in all).
-2. **FIX:** 2 s looking straight at it; the median of the head's measurements there is **the
+2. **FIX:** 1 s looking straight at it; the median of the head's measurements there is **the
    spot** (`ctx.lock`, odom) from here on. The head aims at it through every turn and drive.
    Losing sight of it (driving, the stowed gripper between the head and the bottle at the
    table) is expected and harmless: nothing ever searches again. Fresh looks refine it; the
@@ -106,7 +106,8 @@ The stages (`manipulation/pickup_task.py`):
    table. If the bottle is already on the arm's line within reach, it only turns. **How it
    gets there (`manipulation/base_path.py`):** one smooth curve, a cubic spline that leaves along
    the base's heading (or after turning in place) and arrives along the edge, driving forward
-   or in reverse. Candidates are tried cheapest first and each must be clear of the **live base
+   or in reverse, at up to 0.30 m/s and 1.0 rad/s. Candidates are tried fastest first (estimated
+   drive time: a long turn in place costs what it takes) and each must be clear of the **live base
    lidar** (`/scan_filtered`): the footprint + 5 cm checked every 3 cm along the curve and
    through the turns in place at either end. If the direct curves are blocked (a chair on the
    way), curves that leave 20–60° off and bow around it. Nothing clear: it stops and says what

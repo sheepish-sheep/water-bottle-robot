@@ -82,15 +82,15 @@ class PickupConfig:
     agree_dist: float = 0.12                     # m: head measurements this close together are the same spot
     found_hits: int = 6                          # this many agreeing: the bottle (stop scanning)
     min_hits: int = 3                            # after a whole sweep, the best spot needs at least this many
-    fix_time: float = 2.0                        # s looking straight at it (also maps the table under it)
+    fix_time: float = 1.0                        # s looking straight at it (also maps the table under it)
     # PARK
     reach_arm: float = 0.30                      # m: arm extension we park for (0.155..0.48)...
     park_arms: tuple = (0.30, 0.34, 0.26, 0.38)  # ...or these, in order, if that pose isn't clear
     reach_band: tuple = (0.22, 0.38)             # m: handoff: no base move if the grasp arm falls in here
     edge_clearance: float = 0.06                 # m: the parked base this far from the table's edge at least
     lidar_margin: float = 0.05                   # m around the base that must be free of lidar points
-    turn_speed: float = 0.6                      # rad/s
-    drive_speed: float = 0.16                    # m/s
+    turn_speed: float = 1.0                      # rad/s (Hello Robot's own default is about this)
+    drive_speed: float = 0.30                    # m/s (the lidar checks the way first)
     parks: int = 4                               # re-parks allowed in all (a reach that ends up off the line)
     # reach (closed loop)
     side_tol: float = 0.01                       # m off the arm's line that we accept (before extending)
@@ -343,6 +343,36 @@ def _spots(pts, dist, k):
     return out
 
 
+def _head_still(ctx, timeout=8.0):
+    """Wait for the HEAD alone to stop (pan and tilt), not for every joint: the scan runs while the
+    arm and lift fold into the travel pose."""
+    r = ctx.robot
+    r.send()
+    prev, still, t = (r.joint("head_pan"), r.joint("head_tilt")), 0, 0.0
+    while (still < 3 or t < 0.2) and t < timeout:
+        yield
+        t += r.dt
+        cur = (r.joint("head_pan"), r.joint("head_tilt"))
+        still = still + 1 if max(abs(cur[0] - prev[0]), abs(cur[1] - prev[1])) < 0.004 else 0
+        prev = cur
+
+
+def _together(*gens):
+    """Run generators side by side, one tick each per tick, until all are done. Returns their values."""
+    gens, out = list(gens), [None] * len(gens)
+    live = set(range(len(gens)))
+    while live:
+        for i in sorted(live):
+            try:
+                next(gens[i])
+            except StopIteration as e:
+                out[i] = e.value
+                live.discard(i)
+        if live:
+            yield
+    return out
+
+
 def _look(ctx, since, pts, base, stretch, enough=None):
     """Keep looking (the head still) while new hits keep coming: each one gives `base` s more, up to
     `stretch` s in all. Debounce: a bottle the detector only catches on some frames (far, or side-on)
@@ -370,7 +400,7 @@ def _check_spot(ctx, spot, pts):
     Returns (spot refined, hits near it in this look, seconds looked)."""
     r, c = ctx.robot, ctx.cfg
     r.look_at(_base3(r, spot), c.saccade_speed)
-    yield from ctx.settle(8.0)
+    yield from _head_still(ctx)
     new, t = yield from _look(ctx, r.now(), pts, c.check_time, c.check_max)
     near = [p for p in new if np.linalg.norm(p - spot) < c.agree_dist]
     return (np.median(np.asarray(near), axis=0) if near else spot), len(near), t
@@ -404,7 +434,7 @@ def scan(ctx: Ctx):
                 for pan in order:
                     r.move("head_pan", pan, c.saccade_speed)
                     r.move("head_tilt", tilt, c.saccade_speed)
-                    yield from ctx.settle(8.0)
+                    yield from _head_still(ctx)
                     t0 = r.now()                 # frames from here on: the head is still
                     new, t = yield from _look(ctx, t0, pts, dwell, max(dwell, c.look_stretch), c.found_hits)
                     spot, m = _densest(new, c.agree_dist)
@@ -607,7 +637,7 @@ def park(ctx: Ctx):
             break
         path = None
         for detours in ((), DETOURS):          # the direct curves first; then ones that bow around
-            cands = curves_to(pose, goal, detours=detours)
+            cands = sorted(curves_to(pose, goal, detours=detours), key=lambda kp: _drive_time(kp[1], c))
             if not r.drives_velocity:            # turn-drive-turn only: the straight candidates
                 cands = [(k, p) for k, p in cands if p.turning < 1e-3 and not p.reverse]
             path = next((p for _, p in cands
@@ -635,6 +665,13 @@ def park(ctx: Ctx):
     yield from _face_arm(ctx)
     n = yield from fix(ctx, ctx.lock, seconds=1.0, tag="LOOK")
     ctx.ref_remembered = n < c.min_hits and ctx.spot_by != "gripper"
+
+
+def _drive_time(path, c):
+    """Rough seconds to follow a path: driving (turning along the curve as it goes, at most
+    turn_speed), the turns in place at either end, and ~1 s settling."""
+    return (max(path.length / c.drive_speed, path.turning / c.turn_speed)
+            + (abs(path.turn0) + abs(path.turn1)) / c.turn_speed + (1.0 if path.length > 0 else 0.0))
 
 
 def _parked_already(ctx):
@@ -1101,10 +1138,13 @@ def pickup(robot, cfg: PickupConfig = PickupConfig(), res: Result = None):
     # a bottle the localizer remembers from an earlier run doesn't count: it must be seen now
     # (on the robot a stale false sighting made a full run skip the search altogether)
     robot.forget_bottle()
-    yield from stow_for_driving(ctx)          # travel pose first: not searching with the gripper at the floor
-    if ctx.grip_empty_effort is None and robot.joint("arm") < 0.05:
-        yield from close_empty(ctx)           # already stowed: still measure the empty close once
-    spot = yield from scan(ctx)
+    def travel_pose():
+        yield from stow_for_driving(ctx)
+        if ctx.grip_empty_effort is None and robot.joint("arm") < 0.05:
+            yield from close_empty(ctx)       # already stowed: still measure the empty close once
+
+    # the arm and lift fold into the travel pose WHILE the head scans (the scan only needs the head)
+    _, spot = yield from _together(travel_pose(), scan(ctx))
     if spot is None:
         where = "held out near the robot" if cfg.scenario == "handoff" else \
             f"on a table ({cfg.table_top[0]:.2f}-{cfg.table_top[1]:.2f} m high) within {cfg.scan_range:.1f} m"
