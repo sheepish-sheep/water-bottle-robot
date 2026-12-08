@@ -72,16 +72,13 @@ class PickupConfig:
     rescan_tilts: tuple = (-0.45,)               # the slower second sweep: the same row (the camera is ~69 deg
                                                  # tall: it already spans every table height)...
     rescan_dwell: float = 1.8                    # ...with longer looks (a far bottle detected on few frames)
-    # debouncing: a weak positive gets more time before it's passed over, never dropped on one look
+    # debouncing: a look at a weak positive goes on while hits keep coming
     look_stretch: float = 2.5                    # s: a look goes on while new hits keep coming (each gives
                                                  # look_dwell more), up to this long
-    check_time: float = 3.0                      # s: before giving up (or the second sweep), a still look
-    check_max: float = 5.0                       # centred on every spot with any hits, stretched up to this
-    check_spots: int = 3                         # while hits keep coming; the best this many spots
     z_slack: float = 0.05                        # m: the height band is this much wider (depth noise)
     agree_dist: float = 0.12                     # m: head measurements this close together are the same spot
-    found_hits: int = 6                          # this many agreeing: the bottle (stop scanning)
-    min_hits: int = 3                            # after a whole sweep, the best spot needs at least this many
+    min_hits: int = 3                            # this many agreeing views in one look (or over a sweep): the
+                                                 # bottle; the scan goes for it straight away
     fix_time: float = 1.0                        # s looking straight at it (also maps the table under it)
     # PARK
     reach_arm: float = 0.30                      # m: arm extension we park for (0.155..0.48)...
@@ -349,16 +346,6 @@ def _densest(pts, dist):
     return np.median(a[near[k]], axis=0), int(near[k].sum())
 
 
-def _spots(pts, dist, k):
-    """Up to k (spot, n) groups, most measurements first, each at least 2 * dist from the others."""
-    out, rest = [], list(pts)
-    while rest and len(out) < k:
-        spot, n = _densest(rest, dist)
-        out.append((spot, n))
-        rest = [p for p in rest if np.linalg.norm(p - spot) >= 2 * dist]
-    return out
-
-
 def _head_still(ctx, timeout=8.0):
     """Wait for the HEAD alone to stop (pan and tilt), not for every joint: the scan runs while the
     arm and lift fold into the travel pose."""
@@ -411,30 +398,15 @@ def _look(ctx, since, pts, base, stretch, enough=None):
     return new, t
 
 
-def _check_spot(ctx, spot, pts):
-    """A still look centred on a candidate spot (check_time, stretched while hits keep coming).
-    Returns (spot refined, hits near it in this look, seconds looked)."""
-    r, c = ctx.robot, ctx.cfg
-    r.look_at(_base3(r, spot), c.saccade_speed)
-    yield from _head_still(ctx)
-    new, t = yield from _look(ctx, r.now(), pts, c.check_time, c.check_max)
-    near = [p for p in new if np.linalg.norm(p - spot) < c.agree_dist]
-    return (np.median(np.asarray(near), axis=0) if near else spot), len(near), t
-
-
 def scan(ctx: Ctx):
     """SCAN: the head sweeps all the way round (no base turns: the head's pan range and view cover
     360 deg). Returns the bottle's spot (odom x, y, z) or None.
 
-    Nothing is ever rejected on one look (debouncing): every plausible head measurement stays in
-    the pile, a look goes on while hits keep coming, and before it gives up (or sweeps again)
-    every candidate spot gets a centred look. It stops early on a strong look (found_hits in
-    one look, at least found_hits per look_dwell: the bottle on about half the frames), and after
-    the sweep it takes a spot seen found_hits times with nothing else close (half as many or
-    fewer) without looking again. Otherwise the candidates are
-    compared, not judged alone: the one seen on the most frames in its centred look wins (a far
-    bottle seen now and then still wins when there's nothing better; something that flickers
-    loses to the real bottle)."""
+    It goes for the bottle the first time it's seen: the first look with min_hits views on one
+    spot ends the scan (no centred re-checks: on robot 3061 they only cost time). A look goes on
+    while hits keep coming (up to look_stretch), so a bottle caught on only some frames still
+    gets its views. Views that agree across looks count too: after a sweep the densest spot with
+    min_hits wins. Nothing at all: one slower sweep, then it gives up."""
     r, c = ctx.robot, ctx.cfg
     ctx.phase("SCAN", f"one sweep all the way round ({len(c.scan_pans)} views, tilt {c.scan_tilt:.2f})")
     ctx.track = False
@@ -443,8 +415,7 @@ def scan(ctx: Ctx):
     try:
         for k, (tilts, pans, dwell) in enumerate(passes):
             if k:
-                ctx.note("RESCAN", f"not sure yet (best spot: {n} views): slower, "
-                                   f"{len(tilts)} rows of {len(pans)}")
+                ctx.note("RESCAN", f"nothing yet (best spot: {n} views): slower, {len(tilts)} rows of {len(pans)}")
             for tilt in tilts:
                 order = list(pans)              # a snake from the end nearest the head
                 if abs(order[-1] - r.joint("head_pan")) < abs(order[0] - r.joint("head_pan")):
@@ -454,36 +425,19 @@ def scan(ctx: Ctx):
                     r.move("head_tilt", tilt, c.saccade_speed)
                     yield from _head_still(ctx)
                     t0 = r.now()                 # frames from here on: the head is still
-                    new, t = yield from _look(ctx, t0, pts, dwell, max(dwell, c.look_stretch), c.found_hits)
+                    new, t = yield from _look(ctx, t0, pts, dwell, max(dwell, c.look_stretch), c.min_hits)
                     spot, m = _densest(new, c.agree_dist)
-                    if m >= c.found_hits and m / t >= c.found_hits / dwell:   # strong: on most frames
+                    if m >= c.min_hits:
                         ctx.note("FOUND", f"at {np.round(spot, 2).tolist()} (odom): {m} views in one look")
                         return spot
-            cands = _spots(pts, c.agree_dist, c.check_spots)
-            if cands and cands[0][1] >= c.found_hits and (len(cands) == 1 or cands[1][1] * 2 <= cands[0][1]):
-                # seen plenty in the sweep and nothing else comes close: no need to look again
-                spot, m = cands[0]
-                ctx.note("FOUND", f"at {np.round(spot, 2).tolist()} (odom): {m} views in the sweep"
-                                  + (f", the next spot only {cands[1][1]}" if len(cands) > 1 else ""))
+            spot, n = _densest(pts, c.agree_dist) if pts else (None, 0)
+            if n >= c.min_hits:
+                ctx.note("FOUND", f"at {np.round(spot, 2).tolist()} (odom): {n} views over the sweep")
                 return spot
-            best = None
-            for spot, m in cands:
-                spot, n, t = yield from _check_spot(ctx, spot, pts)
-                rate = n / max(t, 1e-3)
-                ctx.note("CHECK", f"spot {np.round(spot, 2).tolist()} (odom): {m} views in the sweep, "
-                                  f"{n} in a {t:.1f} s centred look")
-                if n >= c.min_hits and (best is None or rate > best[1]):
-                    best = (spot, rate, n)
-            if best is not None:
-                ctx.note("FOUND", f"at {np.round(best[0], 2).tolist()} (odom): {best[2]} views in a centred look"
-                                  f" ({best[1]:.1f}/s, the best of the candidates)")
-                return best[0]
-            n = max([m for _, m in _spots(pts, c.agree_dist, 1)] or [0])
-        ctx.note("NOT_FOUND", f"{len(pts)} head views at a plausible height, the best spot only {n}")
+        ctx.note("NOT_FOUND", f"{len(pts)} views at a plausible height, the best spot only {n}")
         return None
     finally:
         ctx.track = True
-
 
 def fix(ctx: Ctx, spot, seconds=None, tag="FIX"):
     """Look straight at the spot and take the median of the head's views near it: THE bottle's
