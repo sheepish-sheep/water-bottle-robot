@@ -190,3 +190,50 @@ def test_backs_off_the_wall_if_it_ends_up_touching_one():
     final = (1.0, 0.0, 0.0)
     (x, y, _), state = drive(FinishController(final), (0.0, 0.0, 0.0), world_points([(0.95, 0.0)]))
     assert state.startswith("blocked") and x < 0.9      # never drove into it
+
+
+def drive_signed(ctrl, pose, points_fn, steps=3000, dt=0.05):
+    """Like drive(), also recording whether it ever drove forward / backward."""
+    x, y, yaw = pose
+    state, fwd, back = "", False, False
+    for _ in range(steps):
+        v, w, state = ctrl.step((x, y, yaw), points_fn(x, y, yaw))
+        if state == "done" or state.startswith("blocked"):
+            break
+        fwd, back = fwd or v > 1e-6, back or v < -1e-6
+        yaw = wrap(yaw + w * dt)
+        x += v * math.cos(yaw) * dt
+        y += v * math.sin(yaw) * dt
+    return (x, y, yaw), state, fwd, back
+
+
+def test_reverses_out_of_the_nook_without_turning_round_in_it():
+    """Facing into the nook (final spot), the staging spot is behind: with reverse it backs straight
+    out, so the nook's side walls inside the turning circle don't stop it."""
+    final, staging = (35.223, 17.149, 2.244), (34.15, 18.23)
+    out = math.atan2(staging[1] - final[1], staging[0] - final[0])
+    # robot facing AWAY from the staging spot, the way it parks in the nook
+    start = (final[0], final[1], wrap(out + math.pi))
+    side = [(start[0] + 0.3 * math.cos(start[2] + s * math.pi / 2), start[1] + 0.3 * math.sin(start[2] + s * math.pi / 2))
+            for s in (1, -1)]                                   # walls 0.3 m to each side: no room to turn
+    (x, y, _), state, fwd, back = drive_signed(FinishController((staging[0], staging[1], out), reverse=True),
+                                               start, world_points(side))
+    assert back and not fwd
+    assert math.hypot(x - staging[0], y - staging[1]) < 0.06
+    # without reverse it has to turn round first, and the side walls stop that
+    _, state, _, _ = drive_signed(FinishController((staging[0], staging[1], out)), start, world_points(side))
+    assert state.startswith("blocked")
+
+
+def test_reverse_stops_for_something_behind():
+    start, target = (0.0, 0.0, 0.0), (-1.0, 0.0, 0.0)
+    (x, y, _), state, _, back = drive_signed(FinishController(target, reverse=True), start,
+                                             world_points([(-0.6, 0.0)]))
+    assert state.startswith("blocked") and "behind" in state
+    assert x > -0.4 and abs(y) < 0.01
+
+
+def test_reverse_still_drives_forward_to_a_target_ahead():
+    (x, _, _), state, fwd, back = drive_signed(FinishController((1.0, 0.0, 0.0), reverse=True), (0.0, 0.0, 0.0),
+                                               world_points([]))
+    assert state == "done" and fwd and not back and abs(x - 1.0) < 0.06

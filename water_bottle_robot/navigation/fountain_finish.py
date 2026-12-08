@@ -110,9 +110,14 @@ class FinishController:
     """step(pose, points) -> (v, w, state). state: 'turn', 'drive', 'face', 'blocked: ...', 'done'.
     pose: (x, y, yaw) of base_link in the map; points: lidar points in base_link (Nx2)."""
 
-    def __init__(self, target, params=None):
+    def __init__(self, target, params=None, reverse=False):
+        """reverse: drive BACKWARD to the target when it's behind the robot (backing out of the
+        fountain nook) instead of turning round in place first, which needs the whole turning
+        circle clear."""
         self.target = tuple(target)
         self.p = params or FinishParams()
+        self.reverse = reverse
+        self.backing = None       # decided once, on the first step: drive the whole way backward?
         self.reached = False      # within xy_tol once: from then on only turn to the final heading
 
     def step(self, pose, points):
@@ -122,18 +127,22 @@ class FinishController:
         if d <= p.xy_tol:
             self.reached = True
         if not self.reached:
-            err = wrap(math.atan2(ty - y, tx - x) - yaw)
+            bearing = wrap(math.atan2(ty - y, tx - x) - yaw)      # where the target is, from the front
+            if self.backing is None:
+                self.backing = self.reverse and abs(bearing) > math.pi / 2
+            # backing: steer the robot's REAR onto the target; err is then measured from the rear
+            err = wrap(bearing - math.pi) if self.backing else bearing
             if abs(err) > p.turn_first:                       # line up first, in place
                 near = blocked_turning(points, p)
                 if near is not None:
                     return 0.0, 0.0, f"blocked: something {near:.2f} m away, too close to turn"
                 return 0.0, _turn_cmd(err, p), "turn"
-            near = blocked_ahead(points, d, p, err)
+            near = blocked_ahead(points, d, p, bearing)       # the corridor it's about to drive through
             if near is not None:
-                return 0.0, 0.0, f"blocked: something {near:.2f} m ahead, in the way"
+                return 0.0, 0.0, f"blocked: something {near:.2f} m {'behind' if self.backing else 'ahead'}, in the way"
             v = max(p.v_min, min(p.v_max, 0.6 * d))
             w = max(-p.w_max, min(p.w_max, 1.5 * err))
-            return v, w, "drive"
+            return (-v, w, "back") if self.backing else (v, w, "drive")
         err = wrap(tyaw - yaw)
         if abs(err) <= p.yaw_tol:
             return 0.0, 0.0, "done"

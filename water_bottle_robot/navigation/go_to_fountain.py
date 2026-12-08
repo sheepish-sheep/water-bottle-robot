@@ -890,6 +890,11 @@ def main():
                 sys.exit("AMCL didn't converge. Set '2D Pose Estimate' in RViz and rerun with --localize manual.")
             p = amcl["msg"].pose.pose
             log.info(f"localized at ({p.position.x:.2f}, {p.position.y:.2f})")
+            # Long, similar hallways can make AMCL confidently pick the wrong one: show it, ask first.
+            print(f"\nAMCL found the robot at ({p.position.x:.2f}, {p.position.y:.2f}) facing "
+                  f"{math.degrees(yaw_of(p.orientation)):.0f} deg.")
+            if not ask("Is that where the robot really is? Drive now?"):
+                sys.exit("Not driving. Set the robot's pose (2D Pose Estimate), then rerun with --localize manual.")
         elif args.localize == "manual":
             log.info("waiting for a pose from AMCL (set '2D Pose Estimate' in RViz)...")
             while "msg" not in amcl:
@@ -983,14 +988,16 @@ def main():
                             log.info(f"marker {mk['id']} seen ({got[2]} sightings): final spot corrected by "
                                      f"{d * 100:.0f} cm / {math.degrees(a):.1f} deg")
                             target = corr
-            log.info(f"finish: from the staging spot to ({target[0]:.2f}, {target[1]:.2f}), "
-                     f"{math.hypot(target[0] - robot_pose()[0], target[1] - robot_pose()[1]):.2f} m, without Nav2")
+            cur = robot_pose()
+            gap = f"{math.hypot(target[0] - cur[0], target[1] - cur[1]):.2f} m, " if cur else ""
+            log.info(f"finish: from the staging spot to ({target[0]:.2f}, {target[1]:.2f}), {gap}without Nav2")
             straight_to(target, "finish")
 
-        def straight_to(target, what):
+        def straight_to(target, what, reverse=False):
             """Turn toward `target` (x, y, yaw), drive straight to it slowly, turn to its yaw (fountain_finish's
-            FinishController). Never swerves: stops and exits if something stays in the way for 10 s."""
-            ctrl = ff.FinishController(target, ff.FinishParams(v_max=args.finish_speed))
+            FinishController). reverse: if the target is behind, back straight to it instead of turning round
+            first. Never swerves: stops and exits if something stays in the way for 10 s."""
+            ctrl = ff.FinishController(target, ff.FinishParams(v_max=args.finish_speed), reverse=reverse)
             t0, blocked_since = time.monotonic(), None
             while True:
                 rclpy.spin_once(nav, timeout_sec=0.05)
@@ -1132,8 +1139,9 @@ def main():
                 cur = robot_pose()
                 if cur is not None:
                     out = math.atan2(goal["y"] - cur[1], goal["x"] - cur[0])
-                    log.info("backing out of the nook to the staging spot, without Nav2")
-                    straight_to((goal["x"], goal["y"], out), "backing out")
+                    log.info("backing out of the nook to the staging spot, without Nav2 (in reverse: no turning "
+                             "round in the nook)")
+                    straight_to((goal["x"], goal["y"], out), "backing out", reverse=True)
             hx, hy, hyaw = args.return_to
             home = {"name": "start", "x": hx, "y": hy, "yaw": hyaw}
             route = plan_to(home)

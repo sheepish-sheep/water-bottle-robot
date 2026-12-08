@@ -1,7 +1,14 @@
 # Fountain spots on the WVH class map (frame: map; yaw in radians).
-# Recorded on the robot with `go_to_fountain --add-here fountain` on 2026-12-05.
-# Caveats from that recording: AMCL was unsure (about +-0.6 m), and Nav2's costmap was down, so
-# the reachability check didn't run. Re-record if the robot stops in the wrong place.
+#
+# The fountain is in a nook behind a keep-out strip, so Nav2 can never plan into it:
+#   x, y, yaw  = the STAGING spot just outside the nook, which Nav2 can reach (0.5 m clear of walls
+#                and keep-out on the class map, connected to the hallways; checked against
+#                WVH_edit + WVH_keepout on 2026-12-08). It faces the nook.
+#   final      = the spot in the nook, recorded with `go_to_fountain --add-here fountain` on
+#                2026-12-05. The finish step drives there from the staging spot without Nav2,
+#                and on the way back reverses out to the staging spot.
+# Caveat from that recording: AMCL was unsure (about +-0.6 m). If the robot stops in the wrong
+# place in the nook, park it there by hand and run `go_to_fountain --add-final fountain`.
 #
 # go_to_fountain reads ~/.ros/water_bottle_robot/fountains.yaml by default. To use this copy:
 #   cp config/fountains.yaml ~/.ros/water_bottle_robot/fountains.yaml
@@ -9,6 +16,10 @@
 #   export WBR_FOUNTAINS_FILE=~/ament_ws/src/water-bottle-robot/config/fountains.yaml
 fountains:
 - name: fountain
-  x: 35.223
-  y: 17.149
-  yaw: 2.244
+  x: 34.15
+  y: 18.23
+  yaw: -0.789
+  final:
+    x: 35.223
+    y: 17.149
+    yaw: 2.244

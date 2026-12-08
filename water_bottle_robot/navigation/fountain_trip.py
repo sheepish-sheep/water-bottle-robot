@@ -66,7 +66,8 @@ def commands(args, start):
         pick += ["--bottle", args.bottle]
     go = ["ros2", "run", "water_bottle_robot", "go_to_fountain", "--localize", "none", "--no-stow",
           "--max-v", str(args.max_v), "--finish", args.finish, "--wait", str(args.wait),
-          "--return-to", ",".join(f"{v:.3f}" for v in start), "--controller", args.controller]
+          "--return-to=" + ",".join(f"{v:.3f}" for v in start),    # '=': a negative x isn't read as an option
+          "--controller", args.controller]
     give = ["ros2", "run", "water_bottle_robot", "pickup_ros", "--give",
             "--handover-timeout", str(args.handover_timeout)]
     if args.yes:
