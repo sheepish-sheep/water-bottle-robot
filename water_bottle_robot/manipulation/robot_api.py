@@ -74,16 +74,6 @@ class PickupRobot(RobotInterface):
         any time, more than once."""
         return None
 
-    navigates = False         # has navigate_to (a planner that drives AROUND obstacles, e.g. Nav2)
-
-    def navigate_to(self, x, y, yaw, xy_tol=0.15, yaw_tol=0.30, timeout=120.0):
-        """Optional, a GENERATOR (one yield = one tick, like the wait_* ones): drive the base to the
-        odom pose (x, y, yaw) with a navigation stack that plans around obstacles (Nav2 from
-        launch/local_nav.launch.py on the ROS robot). For getting NEAR a goal (navigation/approach.py);
-        a precise controller does the rest. Returns (ok, reason). Always stops the base (cancels
-        the goal) on the way out, also when the generator is closed early."""
-        raise NotImplementedError
-
     def look_at(self, point_base, speed=1.0):
         """Point the head camera at a point in the base frame."""
         raise NotImplementedError
@@ -103,6 +93,11 @@ class PickupRobot(RobotInterface):
 
     def clear_obstacle_map(self):
         """Optional: start the obstacle map over (before surveying around the bottle)."""
+        return None
+
+    def scan_points(self):
+        """Optional: the latest base lidar scan as odom (x, y) points (N x 2), or None if there's
+        no fresh one. Parking checks its way is clear on it."""
         return None
 
     def lift_effort(self):

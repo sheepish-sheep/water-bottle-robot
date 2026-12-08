@@ -3,7 +3,7 @@
 #   ros2 launch water_bottle_robot pickup_robot.launch.py        (driver, cameras, localizer)
 #
 #   scripts/robot_pickup.sh check     # read-only: is everything up? where's the bottle? (nothing moves)
-#   scripts/robot_pickup.sh search    # MOVES: travel pose, head scan (and base turns) until it finds it
+#   scripts/robot_pickup.sh search    # MOVES: travel pose, then a head-only scan all the way round
 #   scripts/robot_pickup.sh place     # MOVES: + drives the base next to the bottle, then stops
 #   scripts/robot_pickup.sh reach     # MOVES: + reaches with the gripper open, pulls back, no grasp
 #   scripts/robot_pickup.sh full      # MOVES: the whole pickup

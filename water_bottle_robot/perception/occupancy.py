@@ -1,15 +1,10 @@
 """
-A small local obstacle map from the head camera's depth, and a planner that picks
-WHERE to put the base to grasp the bottle without driving into the table.
-
-Without this, the robot approaches the bottle from wherever it happens to be: fine
-when the bottle is on the near edge of a table, a collision when it's on the far
-side. With it, the robot tries approach directions all around the bottle and takes
-the cheapest one whose base footprint, and straight path there, are clear.
+A small local obstacle map from the head camera's depth (the pickup finds the table's
+edge on it: pickup_task.table_edge), and the robot's footprint / grasp-pose geometry.
 
     grid = LocalMap()
     grid.add_depth(depth_m, K, R_cam, t_cam, ignore=[bottle_xy])      # every head frame
-    pose = plan_base_pose(grid, bottle_xy, robot_pose, reach=0.665)    # (x, y, yaw) or None
+    grid.free_footprint(x, y, yaw)                                     # is the base clear there?
 
 Pure numpy, no ROS. Units: m, rad, a fixed frame (odom / the sim's world).
 """
@@ -249,66 +244,6 @@ def grasp_pose_for(bottle_xy, approach, reach, gx=-0.021):
     off = np.array([c * gx - s * (-reach), s * gx + c * (-reach)])    # bottle's offset from base, in the world
     p = np.asarray(bottle_xy, float) - off
     return float(p[0]), float(p[1]), yaw
-
-
-def _turn_cost(a, b):
-    return abs((b - a + math.pi) % (2 * math.pi) - math.pi)
-
-
-def plan_base_route(grid, bottle_xy, robot_pose, reach, step_deg=15, via_radii=(0.9, 1.3, 1.7), via_step_deg=20,
-                    reach_cost=1.0):
-    """Where to put the base, and how to get there: a list of waypoints (x, y) to drive
-    through (turn to face each, drive straight) ending at the grasp pose (x, y, yaw).
-    Tries every approach direction around the bottle; if the straight drive there is
-    blocked (the bottle is across the table), one waypoint around the obstacle.
-    `reach` (m, base center to the bottle) is one value or several, preferred first: a longer
-    one stands the base further back, for a bottle further onto the table. Each extra meter
-    costs `reach_cost`. Returns (waypoints, final_pose) or None. Cost: driving distance + turning."""
-    occ = grid.occupied()
-    rx, ry, ryaw = robot_pose
-    bx, by = bottle_xy
-    reaches = [reach] if np.isscalar(reach) else list(reach)
-    vias = [(bx + r * math.cos(math.radians(a)), by + r * math.sin(math.radians(a)))
-            for r in via_radii for a in range(0, 360, via_step_deg)]
-    vias = [v for v in vias if grid.free_turn(v[0], v[1], occ=occ)]
-    best, best_cost = None, float("inf")
-    for rc in reaches:
-        for k in range(int(360 / step_deg)):
-            a = math.radians(k * step_deg)
-            x, y, yaw = grasp_pose_for(bottle_xy, a, rc)
-            if not grid.free_footprint(x, y, yaw, occ=occ):
-                continue
-            routes = []
-            if math.hypot(x - rx, y - ry) < 0.03 or grid.free_path((rx, ry, ryaw), (x, y), occ=occ):
-                routes.append([])
-            else:
-                for v in vias:
-                    if grid.free_path((rx, ry, ryaw), v, occ=occ) and \
-                            grid.free_path((v[0], v[1], 0.0), (x, y), occ=occ):
-                        routes.append([v])
-            for wps in routes:
-                pts = [(rx, ry)] + list(wps) + [(x, y)]
-                dist = sum(math.hypot(q[0] - p[0], q[1] - p[1]) for p, q in zip(pts, pts[1:]))
-                heading, turns = ryaw, 0.0
-                for p, q in zip(pts, pts[1:]):
-                    if math.hypot(q[0] - p[0], q[1] - p[1]) > 0.03:
-                        h = math.atan2(q[1] - p[1], q[0] - p[0])
-                        turns += _turn_cost(heading, h)
-                        heading = h
-                # the last turn, at the grasp pose next to the table: only the arc it sweeps
-                if not grid.free_rotation(x, y, heading, yaw, occ=occ):
-                    continue
-                turns += _turn_cost(heading, yaw)
-                cost = dist + 0.15 * turns + reach_cost * abs(rc - reaches[0])
-                if cost < best_cost:
-                    best, best_cost = (list(wps), (x, y, yaw)), cost
-    return best
-
-
-def plan_base_pose(grid, bottle_xy, robot_pose, reach, **kw):
-    """Just the final grasp pose of plan_base_route (None if there's no clear route)."""
-    r = plan_base_route(grid, bottle_xy, robot_pose, reach, **kw)
-    return None if r is None else r[1]
 
 
 def map_to_msg(m: LocalMap, frame, stamp=None, high=False):

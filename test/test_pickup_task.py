@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from water_bottle_robot.manipulation.handoff_controller import Kinematics, Limits, Result
-from water_bottle_robot.manipulation.pickup_task import Ctx, PickupConfig, give, pickup, release_open, release_stow, search
+from water_bottle_robot.manipulation.pickup_task import Ctx, PickupConfig, give, pickup, release_open, release_stow, scan
 from water_bottle_robot.manipulation.robot_api import BottleView, PickupRobot
 
 KIN, LIM = Kinematics(), Limits()
@@ -56,12 +56,14 @@ class FakeRobot(PickupRobot):
         pb = self.to_base(self.bottle_w)
         ang = math.atan2(pb[1], pb[0])
         d = (ang - self.j["head_pan"] + math.pi) % (2 * math.pi) - math.pi
-        if abs(d) < self.head_fov and np.linalg.norm(pb[:2]) < 3.0 and not getattr(self, "head_blind", False):
+        if abs(d) < self.head_fov and np.linalg.norm(pb[:2]) < 3.5 and not getattr(self, "head_blind", False):
             self.seen_t["head"] = self.t
             self.hits = getattr(self, "hits", 0) + 1          # measurements, like the tracker's n
             # the head's own measurement: with the fingers closed around the bottle they hide part
             # of the band, which biases the width-based distance and the height (seen on the robot)
             z = pb + np.random.default_rng(int(self.t * 1000)).normal(0, 0.004, 3)
+            if self.grasps < self.bias_until:
+                z = z + self.bias
             if self.grip == "closed" and self.grasps and np.linalg.norm(pb[:2] - self.grasp_point_base()[:2]) < 0.1:
                 z = z + np.asarray(getattr(self, "gripped_head_bias", (0.0, 0.0, 0.0)))
             self.meas = getattr(self, "meas", []) + [(self.t, z)]
@@ -77,6 +79,11 @@ class FakeRobot(PickupRobot):
 
     def camera_points(self, camera, since):
         return [z for t, z in getattr(self, "meas", []) if t > since] if camera == "head" else []
+
+    def scan_points(self):
+        """A lidar: the obstacle points (odom N x 2) given as `lidar` (none = no lidar)."""
+        pts = getattr(self, "lidar", None)
+        return None if pts is None else np.asarray(pts, float)
 
     def arm_effort(self):
         """Arm motor effort (pct): a little jitter; a person pulling on the held bottle after tug_at
@@ -164,6 +171,8 @@ class FakeRobot(PickupRobot):
         self.gen += 1
 
     def _step(self):
+        self.trace = getattr(self, "trace", []) + [tuple(self.pose)]
+        self.trace_pans = getattr(self, "trace_pans", []) + [self.j["head_pan"]]
         self.t += self.dt
         v, w = self.vel
         self.pose[0] += v * self.dt * math.cos(self.pose[2])
@@ -211,29 +220,55 @@ def run(robot, **cfg):
     return res
 
 
-@pytest.mark.parametrize("xy", [(0.0, -0.66), (1.2, 0.3), (-0.8, 0.9), (0.4, 1.5), (-1.3, -0.4), (0.3, -0.35)])
-def test_finds_and_picks_up_the_bottle_from_anywhere(xy):
+# anywhere around the robot, at table height: in front, to the sides, behind
+AROUND = [(1.2, 0.3), (1.0, -0.5), (0.7, 0.7), (-1.2, 0.2), (-0.6, -1.1), (0.2, 1.4), (-1.0, 1.0), (0.1, -1.5)]
+@pytest.mark.parametrize("xy", AROUND)
+def test_finds_and_picks_up_the_bottle_anywhere_around(xy):
     r = FakeRobot((xy[0], xy[1], 0.88))
     res = run(r)
     assert res.ok, res.log
     assert r.holding
     names = [n for n, _ in res.log]
-    assert names.index("PLACE_BASE") < names.index("REACH") < names.index("GRASP")
+    assert names.index("SCAN") < names.index("FIX") < names.index("PARK") < names.index("REACH") \
+        < names.index("GRASP")
+    assert names.count("SCAN") == 1
+    assert names.index("PARK") > names.index("FOUND") and not any(n == "SEARCH_TURN" for n in names)
+
+
+def test_the_scan_never_turns_the_base_and_covers_the_whole_circle():
+    r = FakeRobot((1.0, 0.2, 0.88), visible=False, head_fov=0.36)     # the real camera's half-width
+    covered = set()
+    res = Result()
+    ctx = Ctx(r, PickupConfig(), res)
+    gen = scan(ctx)
+    try:
+        while True:
+            next(gen)
+            r._step()
+            for k in range(-180, 180, 2):          # which directions the camera saw this step
+                if abs((math.radians(k) - r.j["head_pan"] + math.pi) % (2 * math.pi) - math.pi) < r.head_fov:
+                    covered.add(k)
+    except StopIteration as e:
+        assert e.value is None
+    assert len(covered) == 180, sorted(set(range(-180, 180, 2)) - covered)
+    assert r.base_moves == [] and r.velocity_drives == 0
+    assert min(r.trace_pans) >= -4.04 and max(r.trace_pans) <= 1.73
 
 
 def test_needs_no_base_move_when_already_on_the_arm_line():
     r = FakeRobot((KIN.gx, KIN.gy0 - 0.30 + LIM.grasp_depth, 0.88))
-    r.j["head_pan"] = -math.pi / 2
     res = run(r)
-    assert res.ok and r.base_moves == []
+    assert res.ok and r.base_moves == [] and r.velocity_drives == 0, res.log
 
 
-def test_a_missed_first_grasp_is_retried():
+def test_a_missed_first_grasp_is_retried_without_scanning_again():
     # the first approach is aimed 4 cm short (a bad estimate); after the miss it's right
     r = FakeRobot((1.0, 0.2, 0.88), bias=(0, 0.04, 0), bias_until_grasp=1)
     res = run(r)
     assert res.ok, res.log
-    assert [n for n, _ in res.log].count("MISS") == 1 and r.grasps >= 2
+    names = [n for n, _ in res.log]
+    assert names.count("MISS") == 1 and r.grasps >= 2
+    assert names.count("SCAN") == 1                    # the bottle didn't move: no new search
 
 
 def test_vision_checks_the_grasp_when_the_gripper_cant_tell():
@@ -289,8 +324,17 @@ def test_vision_catches_a_grasp_that_didnt_hold():
 def test_gives_up_cleanly_when_there_is_no_bottle():
     r = FakeRobot((1.0, 0.2, 0.88), visible=False)
     res = run(r)
-    assert not res.ok and "didn't find" in res.reason
+    assert not res.ok and "didn't find" in res.reason and "on a table" in res.reason
     assert r.j["arm"] == 0.0 and r.grasps == 0
+    assert r.base_moves == [] and r.velocity_drives == 0     # the scan never moves the base
+    assert "RESCAN" in [n for n, _ in res.log]
+
+
+def test_a_bottle_beyond_scan_range_is_outside_the_assumptions():
+    r = FakeRobot((2.9, 0.4, 0.88))
+    res = run(r)
+    assert not res.ok and "within 2.8 m" in res.reason
+    assert r.base_moves == [] and r.velocity_drives == 0
 
 
 @pytest.mark.parametrize("stage, moved_arm", [("search", False), ("place", False), ("reach", True)])
@@ -312,154 +356,64 @@ def test_handoff_grasps_above_the_hand_and_waits_for_the_release():
     assert lift + KIN.gz0 == pytest.approx(0.88 - 0.27 / 2 + 0.09 + 0.07, abs=0.02)
 
 
-def test_no_clear_way_fails_cleanly():
-    from water_bottle_robot.perception.occupancy import LocalMap
-    r = FakeRobot((1.5, 0.0, 0.88))
-    grid = LocalMap(center=(1.0, 0.0))
-    for rad in np.linspace(0.3, 1.2, 20):              # clutter all around the bottle
-        a = np.linspace(0, 2 * math.pi, 120)
-        grid.add_points(np.stack([1.5 + rad * np.cos(a), rad * np.sin(a), np.full(a.size, 0.5)], 1))
-    r.obstacle_map = lambda: grid
+def _wall(x0, y0, x1, y1, n=60):
+    return np.stack([np.linspace(x0, x1, n), np.linspace(y0, y1, n)], 1)
+
+
+def test_parks_on_a_way_the_lidar_shows_clear():
+    # a box on the floor on the left of the way there: it takes a way around it
+    r = FakeRobot((1.8, 0.0, 0.88))
+    box = np.array([(x, y) for x in np.linspace(0.5, 0.6, 4) for y in np.linspace(0.0, 0.3, 8)])
+    r.lidar = box
     res = run(r)
-    assert not res.ok and "no clear way" in res.reason
-    assert r.base_moves == [] and r.j["arm"] == 0.0
+    assert res.ok, res.log
+    from water_bottle_robot.perception.occupancy import FOOTPRINT
+    from water_bottle_robot.manipulation.base_path import _box_has
+    assert not any(_box_has(box, FOOTPRINT, x, y, yaw, 0.0) for x, y, yaw in r.trace), "drove through the box"
 
 
-def _search_time(r, mode, **cfg_kw):
-    import dataclasses
-    cfg = dataclasses.replace(PickupConfig(), search_mode=mode, **cfg_kw)
-    res = Result()
-    ctx = Ctx(r, cfg, res)
-    gen = search(ctx)
-    t0 = r.t
-    try:
-        while True:
-            next(gen)
-            r._step()
-            r._update_seen()
-    except StopIteration as e:
-        return e.value, r.t - t0, res
+def test_no_clear_place_beside_the_table_fails_cleanly():
+    # the lidar sees something all along the near side of the table: nowhere to park
+    r = FakeRobot((1.4, 0.0, 0.88))
+    r.lidar = np.concatenate([_wall(0.9, -1.5, 0.9, 1.5), _wall(0.5, -1.5, 0.5, 1.5)])
+    res = run(r)
+    assert not res.ok and "no clear place beside the table" in res.reason, res.log[-3:]
+    assert r.velocity_drives == 0 and r.j["arm"] == 0.0
 
 
-def test_sweep_finds_the_bottle_faster_than_the_grid():
-    # bottle behind-left: neither search starts facing it
-    sweep_found, sweep_t, res = _search_time(FakeRobot((-0.3, 1.2, 0.88)), "sweep")
-    grid_found, grid_t, _ = _search_time(FakeRobot((-0.3, 1.2, 0.88)), "grid")
-    assert sweep_found and grid_found
-    assert any(n == "FOUND" and "sweep" in s for n, s in res.log)
-    assert sweep_t < 12.0, sweep_t
-    assert sweep_t < grid_t, (sweep_t, grid_t)      # the fake has no settling: the grid costs far more on the robot
-
-
-def test_sweep_stops_the_head_on_the_bottle():
-    r = FakeRobot((0.2, 1.0, 0.88))
-    found, _, _ = _search_time(r, "sweep")
-    assert found
-    ang = math.atan2(1.0, 0.2)
-    for _ in range(20):                       # the head was told to stop: it stays near the bottle
-        r._step()
-    d = (ang - r.j["head_pan"] + math.pi) % (2 * math.pi) - math.pi
-    assert abs(d) < r.head_fov
-
-
-def test_sweep_turns_the_base_and_gives_up_when_nothing_is_there():
-    r = FakeRobot((1.0, 0.2, 0.88), visible=False)
-    found, t, res = _search_time(r, "sweep")
-    assert not found
-    assert [m for m in r.base_moves if m[0] == "turn"] and t < 120
-
-
-class LateReports(FakeRobot):
-    """The localizer only reports what the head sees after `delay` s (it was just started)."""
-    delay = 0.4
-
-    def bottle(self):
-        return None if self.t < self.delay else super().bottle()
-
-
-def test_sweep_first_looks_where_the_head_points():
-    # the head already faces the bottle, but the first report comes late: don't sweep away
-    r = LateReports((1.0, -0.1, 0.88))
-    r._update_seen()
-    found, t, _ = _search_time(r, "sweep")
-    assert found and t < 1.0
-    assert abs(r.j["head_pan"] - math.atan2(-0.1, 1.0)) < 0.05     # it stayed on the bottle (centered it)
-
-
-class PanLog(FakeRobot):
-    def _step(self):
-        super()._step()
-        self.pans = getattr(self, "pans", []) + [self.j["head_pan"]]
-
-
-def test_sweep_never_winds_the_head_past_its_cable_limits():
-    # nothing to find: the sweep goes back and forth across the range and never wraps around
-    r = PanLog((1.0, 0.2, 0.88), visible=False)
-    _search_time(r, "sweep")
-    pans = np.array(r.pans)
-    assert pans.min() >= -4.04 and pans.max() <= 1.73
-    assert np.abs(np.diff(pans)).max() < 0.1          # no jumps: every move is a sweep, both ways
-    assert pans.min() < -3.3 and pans.max() > 1.5
-
-
-class Ghosts(FakeRobot):
-    """Something green flashes in view for ONE frame when the head pans past `ghost_pan`
-    (what stopped the first real sweep), as the localizer would report it: a fresh track."""
-    ghost_pan, ghost_at = 1.2, np.array([0.5, 1.2, -1.8])
-
-    def _update_seen(self):
-        super()._update_seen()
-        prev = getattr(self, "_prev_pan", self.j["head_pan"])
-        if min(prev, self.j["head_pan"]) <= self.ghost_pan <= max(prev, self.j["head_pan"]):
-            self.ghost_t = self.t
-        self._prev_pan = self.j["head_pan"]
-
-    def bottle(self):
-        if self.t - getattr(self, "ghost_t", -9) < 0.3:        # reported until the next frames say otherwise
-            return BottleView(self.ghost_at.copy(), np.eye(3) * 0.05 ** 2, 0.0, {"head": 0.0}, 1, self.gen + 100)
-        return super().bottle()
-
-    def forget_bottle(self):
-        super().forget_bottle()
-        self.ghost_t = -9
-
-
-def test_sweep_ignores_a_one_frame_false_sighting():
-    # head starts at pan 0 and sweeps left first (to +1.6) past the ghost at +1.2; the bottle
-    # is to the right (pan ~ -1.2): only reached on the way back
-    r = Ghosts((0.4, -1.0, 0.88))
-    found, t, res = _search_time(r, "sweep")
-    assert found
-    assert any(n == "REJECT" for n, _ in res.log)
-    v = r.bottle()
-    assert np.linalg.norm(v.position[:2] - np.array([0.4, -1.0])) < 0.05     # the real one
-    assert t < 40, t
-
-
-def test_a_real_bottle_is_confirmed_quickly():
-    r = FakeRobot((0.2, 1.0, 0.88))
-    found, t, res = _search_time(r, "sweep")
-    assert found and not any(n == "REJECT" for n, _ in res.log)
-
-
-def test_places_the_base_with_one_smooth_curve_next_to_a_table():
-    """With an obstacle map and a velocity-driven base: survey, one curve to a clear grasp pose
-    beside the table (no turn-drive-turn), then the pickup."""
-    from water_bottle_robot.perception.occupancy import LocalMap
+def test_parks_beside_a_table_it_maps_with_one_smooth_curve():
+    """The table's edge comes from the head's map (here turned 20 deg from the robot's heading):
+    the base parks alongside it, out of the table, the bottle on the arm's line."""
+    from water_bottle_robot.perception.occupancy import FOOTPRINT, LocalMap
     import sys
     sys.path.insert(0, __file__.rsplit("/", 1)[0])
     from test_perception import _table_points
-    r = FakeRobot((1.40, 0.6, 0.88))
+    a = math.radians(20)
+    R = np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]])
+    c = np.array([1.75, 0.3])
+    pts = _table_points(0.0, 0.0, 0.8, 2.0, 0.74)          # near edge 0.4 m in front of its center
+    pts[:, :2] = pts[:, :2] @ R.T + c
+    b = c + R @ np.array([-0.4 + 0.10, 0.2])               # 10 cm in from the near edge
     grid = LocalMap(center=(1.0, 0.0))
-    grid.add_points(_table_points(1.75, 0.6, 0.8, 2.0, 0.74), ignore=[(1.40, 0.6)])     # near edge x = 1.35
+    grid.add_points(pts, ignore=[tuple(b)])
+    r = FakeRobot((b[0], b[1], 0.88))
     r.obstacle_map = lambda: grid
     res = run(r)
     assert res.ok, res.log[-6:]
+    edge = [s for n, s in res.log if n == "EDGE"][0]
+    depth = int(edge.split(" cm in front")[0].split()[-1])
+    facing = int(edge.split("facing ")[1].split()[0])
+    assert 8 <= depth <= 12 and abs(facing + 160) <= 3, edge
     names = [n for n, _ in res.log]
-    assert "PATH" in names and "ROUTE" not in names
-    assert r.velocity_drives >= 1 and not [m for m in r.base_moves if m[0] == "drive"]
+    assert "PATH" in names and r.velocity_drives >= 1 and not [m for m in r.base_moves if m[0] == "drive"]
     x, y, yaw = r.pose
-    assert x < 1.35 and grid.free_footprint(x, y, yaw)            # stopped beside the table, not in it
+    n = R @ np.array([-1.0, 0.0])
+    edge_pt = c + R @ np.array([-0.4, 0.0])
+    corners = [np.array([x, y]) + np.array([[math.cos(yaw), -math.sin(yaw)], [math.sin(yaw), math.cos(yaw)]]) @ (u, v)
+               for u in FOOTPRINT[:2] for v in FOOTPRINT[2:]]
+    assert min((q - edge_pt) @ n for q in corners) > 0.05      # out of the table
+    assert abs(((yaw - (a + math.pi / 2)) + math.pi) % math.pi) < math.radians(4) or \
+        abs(((yaw - (a + math.pi / 2)) + math.pi) % math.pi - math.pi) < math.radians(4)   # along the edge
 
 
 class WristLog(FakeRobot):
@@ -475,7 +429,7 @@ class WristLog(FakeRobot):
 def test_the_wrist_only_swings_with_the_arm_out(stop):
     # at arm 0 the gripper's swing hits the lift's rail (real robot): every fold and unfold,
     # including the travel pose at the start and the unfold before the reach, has the arm out
-    r = WristLog((0.4, 1.5, 0.88))
+    r = WristLog((1.4, 0.8, 0.88))
     res = run(r, stop_after=stop)
     assert res.ok, res.log[-6:]
     assert r.swings and min(r.swings) >= 0.089, r.swings
@@ -484,84 +438,13 @@ def test_the_wrist_only_swings_with_the_arm_out(stop):
 def test_the_wrist_swings_once_at_most_and_stays_straight():
     # the travel pose keeps the wrist straight: a run that starts folded (Hello Robot's stow) swings
     # it out once, with the arm out; one that starts straight never swings it
-    r = WristLog((0.4, 1.5, 0.88))
+    r = WristLog((1.4, 0.8, 0.88))
     res = run(r)
     assert res.ok and len(r.swings) <= 2, r.swings      # one swing (2 steps at most in the fake)
-    r2 = WristLog((0.4, 1.5, 0.88))
+    r2 = WristLog((1.4, 0.8, 0.88))
     r2.j["wrist_yaw"] = 0.0
     res2 = run(r2)
     assert res2.ok and not getattr(r2, "swings", []), r2.swings
-
-
-class NavFakeRobot(FakeRobot):
-    """A FakeRobot with a navigation stack: navigate_to follows the shortest path on the obstacle
-    map (for a 0.30 m disk, as local_nav.launch.py's planner), at 0.25 m/s, and records it."""
-    navigates = True
-
-    def __init__(self, *a, grid=None, **kw):
-        super().__init__(*a, **kw)
-        self.grid, self.nav_goals, self.nav_trace = grid, [], []
-
-    def navigate_to(self, x, y, yaw, xy_tol=0.15, yaw_tol=0.30, timeout=120.0):
-        from water_bottle_robot.navigation.approach import travel_field
-        self.nav_goals.append((x, y, yaw))
-        g = self.grid
-        field = travel_field(g, (x, y))                       # distance TO the goal: walk downhill
-        i, j = g.cell(*self.pose[:2])
-        assert np.isfinite(field[i, j]), "fake Nav2: no path"
-        while field[i, j] > 0:
-            nb = [(field[i + di, j + dj], i + di, j + dj) for di in (-1, 0, 1) for dj in (-1, 0, 1) if di or dj]
-            _, i2, j2 = min(nb)
-            tx, ty = g.origin + (np.array([i2, j2]) + 0.5) * g.res
-            self.pose[2] = math.atan2(ty - self.pose[1], tx - self.pose[0])
-            self.pose[:2] = tx, ty
-            self.nav_trace.append(tuple(self.pose))
-            i, j = i2, j2
-            for _ in range(max(1, int(g.res / 0.25 / self.dt))):
-                self._step()
-                yield
-        self.pose[:] = x, y, yaw
-        yield
-        return True, ""
-
-
-def test_bottle_across_a_table_navigates_to_a_staging_pose_then_curves_in():
-    """The bottle is on the FAR side of a wide table: no clear curve from the start, so the task
-    has the robot navigate around the table to a staging pose, re-surveys, and curves in."""
-    from water_bottle_robot.perception.occupancy import LocalMap
-    import sys
-    sys.path.insert(0, __file__.rsplit("/", 1)[0])
-    from test_perception import _table_points
-    grid = LocalMap(center=(1.0, 0.0))
-    grid.add_points(_table_points(1.75, 0.0, 0.8, 2.0, 0.74), ignore=[(2.0, 0.0)])   # x 1.35..2.15, y -1..1
-    r = NavFakeRobot((2.0, 0.0, 0.88), grid=grid)
-    r.obstacle_map = lambda: grid
-    res = run(r)
-    assert res.ok, res.log[-8:]
-    names = [n for n, _ in res.log]
-    assert len(r.nav_goals) == 1
-    assert names.index("NAVIGATE") < names.index("STAGED") < names.index("PATH") < names.index("REACH")
-    assert "ROUTE" not in names and not [m for m in r.base_moves if m[0] == "drive"]
-    assert r.velocity_drives >= 1
-    occ = grid.inflated(0.2)                       # the navigation went AROUND the table
-    assert not any(occ[grid.cell(x, y)] for x, y, _ in r.nav_trace)
-    x, y, yaw = r.pose
-    assert grid.free_footprint(x, y, yaw) and (x > 2.15 or abs(y) > 1.0)
-    assert r.holding
-
-
-def test_without_navigation_the_old_route_still_runs():
-    from water_bottle_robot.perception.occupancy import LocalMap
-    import sys
-    sys.path.insert(0, __file__.rsplit("/", 1)[0])
-    from test_perception import _table_points
-    grid = LocalMap(center=(1.0, 0.0))
-    grid.add_points(_table_points(1.75, 0.0, 0.8, 2.0, 0.74), ignore=[(2.0, 0.0)])
-    r = FakeRobot((2.0, 0.0, 0.88))
-    r.obstacle_map = lambda: grid
-    res = run(r)
-    names = [n for n, _ in res.log]
-    assert "NAVIGATE" not in names and "NO_PATH" in names
 
 
 def test_a_bottle_remembered_from_an_earlier_run_doesnt_skip_the_search():
@@ -578,15 +461,9 @@ def test_a_bottle_remembered_from_an_earlier_run_doesnt_skip_the_search():
 
 def test_a_sighting_on_the_robot_itself_is_never_the_bottle():
     r = FakeRobot((-0.08, 0.0, 0.90))                  # where the real robot "found" it: its own mast
-    res = Result()
-    gen = pickup(r, PickupConfig(), res)
-    for i, _ in enumerate(gen):
-        r._step()
-        if i > 3000:
-            break
-    assert not res.ok
-    assert any(n == "REJECT" and "on the robot itself" in s for n, s in res.log)
-    assert not any(n in ("PLACE_BASE", "PATH") for n, _ in res.log)
+    res = run(r)
+    assert not res.ok and "didn't find" in res.reason
+    assert not any(n in ("PARK", "PATH") for n, _ in res.log)
 
 
 def _drive(robot, gen, res):
@@ -671,12 +548,13 @@ class HeadBiasRobot(FakeRobot):
         return v
 
 
-@pytest.mark.parametrize("xy", [(1.0, -0.9), (0.3, -1.1), (-0.6, -0.9)])
+@pytest.mark.parametrize("xy", [(1.0, -0.9), (1.3, 0.3), (0.8, 0.6)])
 def test_the_head_losing_the_bottle_at_the_grasp_pose_doesnt_stop_the_pickup(xy):
     r = OccludedRobot((xy[0], xy[1], 0.88))
     res = run(r)
     assert res.ok and r.holding, res.log
-    assert "REMEMBERED" in [n for n, _ in res.log]
+    assert any(n == "LOOK" and "keeping the spot" in s for n, s in res.log)
+    assert [n for n, _ in res.log].count("SCAN") == 1
 
 
 def test_a_head_estimate_that_slides_close_up_doesnt_derail_the_reach():
@@ -687,18 +565,39 @@ def test_a_head_estimate_that_slides_close_up_doesnt_derail_the_reach():
 
 
 def test_never_grasps_blind_at_a_remembered_spot():
-    # remembered, and the gripper camera never sees it there (it was taken away): no blind grasp
+    # only remembered, and the gripper camera never sees it there (it was taken away): no blind
+    # grasp, and it gives up after a few tries at parking instead of looping
     r = OccludedRobot((1.0, -0.9, 0.88))
-    gen = pickup(r, PickupConfig(bottle_height=0.27), Result())
     res = Result()
     gen = pickup(r, PickupConfig(bottle_height=0.27), res)
     for i, _ in enumerate(gen):
         r._step()
-        if any(n == "REMEMBERED" for n, _ in res.log):
+        if any(n == "LOOK" for n, _ in res.log):
             r.visible = False                 # gone: neither camera will see it
             r.j["wrist_yaw"] = 1.0            # (FakeRobot's gripper camera needs the wrist straight)
         assert i < 30000
     assert not res.ok and r.grasps == 0, res.log
+    assert "tries at parking" in res.reason
+
+
+def test_off_the_arm_line_re_parks_without_using_up_a_grasp():
+    # someone nudges the bottle 9 cm along the table after the robot parked: the gripper camera
+    # sees it off the arm's line, and the robot parks again at the new spot (no new search, and
+    # that doesn't count as a grasp attempt)
+    r = FakeRobot((1.2, -0.4, 0.88))
+    res = Result()
+    gen = pickup(r, PickupConfig(bottle_height=0.27), res)
+    nudged = False
+    for i, _ in enumerate(gen):
+        r._step()
+        if res.phase == "PREPARE" and not nudged:
+            nudged = True
+            _, _, yaw = r.pose
+            r.bottle_w = r.bottle_w + 0.09 * np.array([math.cos(yaw), math.sin(yaw), 0.0])   # along the base's x
+        assert i < 30000
+    assert res.ok and r.holding, res.log
+    names = [n for n, _ in res.log]
+    assert "REPARK" in names and names.count("SCAN") == 1 and r.grasps == 1, res.log
 
 
 def test_handoff_with_carry_ends_in_the_travel_pose():

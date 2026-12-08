@@ -1,5 +1,10 @@
 # Navigation stage: get near with Nav2, then finish precisely
 
+> **2026-12-08: the pickup no longer uses this.** It now assumes the bottle is near the edge of a table
+> it can park beside (docs/bottle_pickup.md), so it never needs to get around a table; `pickup_ros` lost
+> `--nav-action` / `--no-nav`. The pieces below (`navigation/approach.py`, `nav2_client.py`,
+> `local_nav.launch.py`) are kept for the fountain.
+
 Placing the base for a grasp normally takes ONE smooth curve to the grasp pose
 (`manipulation/base_path.py`), followed on odom with base velocities. That only works when the curve
 is clear. If the bottle is around or across a table, no curve is clear. The old fallback, one

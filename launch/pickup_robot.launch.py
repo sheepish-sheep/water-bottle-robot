@@ -7,7 +7,7 @@ Everything the bottle pickup needs on the REAL Stretch, in one launch (nothing m
     needs it, and it's off by default)
   - head D435i at 1280x720 (the default 424x240 makes a bottle ~10 px wide at 1.5 m)
   - gripper D405
-  - base lidar (stretch_core rplidar.launch.py: /scan_filtered, the search's turn checks)
+  - base lidar (stretch_core rplidar.launch.py: /scan_filtered, parking checks its way is clear)
   - bottle_localizer with the bottle file (config/bottle.yaml): fuses both cameras into
     /bottle/state, and maps the obstacles around it
 
@@ -48,7 +48,7 @@ def generate_launch_description():
                               description="Hz cap for the gripper camera's detector (the camera gives 10)"),
         DeclareLaunchArgument("cameras", default_value="true", description="start the head and gripper cameras"),
         DeclareLaunchArgument("lidar", default_value="true",
-                              description="start the base lidar (/scan_filtered: the search's turn checks)"),
+                              description="start the base lidar (/scan_filtered: parking checks its way is clear)"),
         _include("stretch_core", "stretch_driver.launch.py", {"mode": "position", "broadcast_odom_tf": "True"},
                  IfCondition(LC("driver"))),
         _include("stretch_core", "d435i_high_resolution.launch.py", condition=IfCondition(LC("cameras"))),

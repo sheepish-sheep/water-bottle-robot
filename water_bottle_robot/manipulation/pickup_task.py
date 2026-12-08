@@ -5,27 +5,28 @@ PickupRobot (robot_api.py), so the MuJoCo sim and the real robot run the same co
     res = Result()
     for _ in pickup(robot, PickupConfig(scenario="table"), res): ...   # one yield = one control tick
 
-Skills (each a generator; they compose):
+What it assumes (2026-12-08: the general version got stuck too often on the robot; see
+docs/bottle_pickup.md). Outside these it fails with a message saying which one broke:
+  * there is ONE bottle (ours), and it doesn't move by itself
+  * table: it stands on a table whose top is table_top m high, within edge_margin of the edge
+    nearest the robot, within scan_range of the robot (any direction), with clear floor along
+    that edge
+  * handoff: a person holds it out near the robot and keeps it still
 
-  search       head scan (tilt rows x pan sweep), then turn the base and scan again,
-               until the tracker has the bottle
-  localize     keep the head on it until the estimate is good enough to plan with
-  place_base   put the bottle on the arm's line at a comfortable reach: turn in place
-               if that's enough, else one smooth curve to a clear grasp pose on the
-               obstacle map (base_path.py); if no curve is clear (around a table), navigate
-               (Nav2) to a staging pose first (navigation/approach.py); else turn-drive-turn.
-               The head keeps tracking it.
-  reach        raise + unfold, then extend the arm in steps, re-planning from the fused
-               estimate every step (the gripper camera takes over close up): small base
-               moves fix the side error, the arm target follows the distance. Last few
-               cm slow and blind (cameras can't see that close).
-  grasp        close; verify (the gripper stopped on something, and the bottle moves with
-               the gripper when we lift a little); on a miss back off and retry from place_base.
-
-Scenarios differ only in the grasp height and the end:
-  table    bottle stands on a table / floor: grasp at a fixed fraction of its height,
-           lift it clear, pull it in
-  handoff  a person holds it out: grasp above their hand, wait for them to let go
+Stages:
+  SCAN     one head sweep all the way round at table height (no base turns). Every head
+           measurement at a plausible height is kept (odom); the spot with the most agreeing
+           ones is the bottle. Nothing: a slower second sweep, then give up
+  FIX      look straight at it a moment: the bottle's ONE spot in odom from here on. Losing
+           sight of it later (driving, the gripper in the head's way) is expected: the head
+           aims at that spot and fresh views refine it. table: the table's edge near it, from
+           the head's obstacle map (else: taken to face the robot)
+  PARK     table: one smooth curve to the pose alongside the edge with the bottle on the arm's
+           line, checked clear on the lidar. handoff: turn to face it, drive, turn
+  REACH    lift to the grasp height, extend (the gripper camera refines the spot close up),
+           slow final approach
+  GRASP    close; verify by vision / gripper effort. A miss: back off, re-park, try again
+           (attempts), never back to SCAN: the bottle hasn't moved
 """
 import dataclasses
 import math
@@ -54,67 +55,36 @@ class PickupConfig:
     # free-space moves near Hello Robot's own default speeds (the old 0.10 m/s lift at --speed 0.3 made
     # a 0.35 m lift move take 12 s); the last few cm to the bottle stay slow (arm_approach_speed)
     lim: Limits = field(default_factory=lambda: Limits(lift_speed=0.13, arm_speed=0.16, wrist_speed=1.2))
-    # search
-    search_mode: str = "look"                    # look: glance (quick head jumps, still looks), then turn the
-                                                 # body for the back half (search_look). sweep: pan continuously.
-                                                 # grid: the old stop-and-look scan
-    # look: speeds by stage. Jumps between views are fast (frames during them are blurred anyway);
-    # the camera holds still while it looks (motion blur at 15 Hz ruins detection above ~0.15 rad/s)
-    saccade_speed: float = 0.8                   # rad/s, head pan/tilt between views. Slow and smooth: at 2.0
-                                                 # the real robot's frames after each jump were still shaky
-    look_dwell: float = 0.6                      # s holding still at each view (~9 frames at 15 Hz)
-    look_step: float = 0.6                       # rad between views (the head camera is ~0.73 rad wide)
-    look_window: tuple = (-3.2, 0.1)             # rad of head pan the glance covers without turning the body:
-                                                 # ~190 deg on the arm's side (-pi/2 = along the arm), where a
-                                                 # bottle can be reached without turning. The base turns ~180 deg
-                                                 # for the other side. The head starts straight ahead (pan 0, one
-                                                 # end of this), so it sweeps once across
-    look_tilts: tuple = (-0.45,)                 # rad: one row, table tops 0.3 m .. the horizon. Never lower:
-                                                 # down there it saw only the robot and the floor next to it
-                                                 # (false sightings, all rejected, on robot 3061)
-    search_min_tilt: float = -0.6                # rad: the head never tilts below this while searching (a low
-                                                 # sighting is centred as far as this allows: it stays in view)
-    head_z: float = 1.25                         # m: the head camera's height (for that limit)
-    body_turn: str = "discrete"                  # discrete: turn ~180 deg, then glance (simple; the default).
-                                                 # stabilized: the base turns steadily while the head holds its
-                                                 # gaze between jumps (needs drive_velocity; with position goals at
-                                                 # 10 Hz the head steps and most frames blur); auto: stabilized if
-                                                 # the robot can
-    body_turn_speed: float = 0.7                 # rad/s
-    sweep_speed: float = 0.3                     # rad/s: at 15 Hz a frame every 0.02 rad; the view is
-                                                 # ~0.7 rad wide, so a bottle stays in it ~2 s (~35 frames)
-    confirm_time: float = 1.2                    # s: a sighting is held still this long to be confirmed...
-    confirm_hits: int = 3                        # ...by this many more head measurements (a one-frame false
-                                                 # positive gets none; a far bottle on the robot got 2-3 at 4 fps)...
-    confirm_dist: float = 0.12                   # m: ...that stay this close to where it is with the head still on it
-    confirm_max: float = 3.6                     # s: the window stretches up to this while it keeps being seen
-    search_first_look: float = 1.0               # s: look where the head points before sweeping
-    second_look_time: float = 3.0                # s: before giving up, a longer look at each rejected spot (a far
-                                                 # bottle the detector only catches now and then looks like a
-                                                 # one-frame false positive in the 1.2 s confirm window)
-    sweep_tilts: tuple = (-0.45, -0.8)           # rad: -0.45 covers table tops 0.4 m .. the horizon from
-                                                 # the 1.3 m camera (69 deg tall view); -0.8 for near/low
-    search_tilts: tuple = (-0.5, -0.8, -0.25)    # rad, rows of the grid scan
-    search_pan_step: float = 0.55                # rad (~ the head camera's horizontal view)
-    search_pan_range: tuple = (-3.4, 1.6)        # rad, inside the head's range (-4.04 .. 1.73)
-    search_dwell: float = 0.7                    # s per head pose
-    search_base_turns: int = 2                   # turn the base and scan again this many times
-    # localize / plan
-    localize_sigma: float = 0.05                 # m: good enough to drive toward
-    localize_timeout: float = 6.0
-    reach_arm: float = 0.30                      # m: arm extension we place the base for (0.155..0.48)
-    reach_band: tuple = (0.22, 0.38)             # m: no base move if the grasp arm falls in here (narrow:
-                                                 # the head camera's distance can be a few cm off)
-    place_arms: tuple = (0.30, 0.34, 0.37)       # m: arm extensions the base may be placed for, preferred
-                                                 # first (longer stands back: bottle further onto a table)
+    # what it may assume (module docstring)
+    table_top: tuple = (0.55, 0.85)              # m: table heights it expects. Above ~0.8 the travel pose's
+                                                 # gripper (travel_clear_z) would no longer clear the top
+    edge_margin: float = 0.20                    # m: the bottle's middle at most this far in from the edge
+    hand_z: tuple = (0.55, 1.50)                 # m: handoff: where a held-out bottle's middle can be
+    scan_range: float = 2.8                      # m: farthest a sighting may be from the robot
+    # SCAN: the head holds still at each view (motion blur at 15 Hz ruins detection), jumps slowly
+    saccade_speed: float = 0.8                   # rad/s between views (at 2.0 the real robot's frames shook)
+    # all the way round with the head alone: its pan covers 330 deg (-4.04 .. 1.73) and the camera
+    # ~42 deg more, so the base never turns to search (blocked turns stopped most runs on 12-05)
+    scan_pans: tuple = tuple(np.round(np.linspace(1.70, -4.00, 11), 2))   # rad: 0.57 apart, to the limits
+    scan_tilt: float = -0.45                     # rad: from the 1.3 m head, table tops 0.3 m .. the horizon
+    look_dwell: float = 0.8                      # s at each view (~12 frames at 15 Hz)
+    rescan_pans: tuple = tuple(np.round(np.linspace(1.70, -4.00, 11), 2))
+    rescan_tilts: tuple = (-0.45,)               # the slower second sweep: the same row (the camera is ~69 deg
+                                                 # tall: it already spans every table height)...
+    rescan_dwell: float = 1.8                    # ...with longer looks (a far bottle detected on few frames)
+    agree_dist: float = 0.12                     # m: head measurements this close together are the same spot
+    found_hits: int = 6                          # this many agreeing: the bottle (stop scanning)
+    min_hits: int = 3                            # after a whole sweep, the best spot needs at least this many
+    fix_time: float = 2.0                        # s looking straight at it (also maps the table under it)
+    # PARK
+    reach_arm: float = 0.30                      # m: arm extension we park for (0.155..0.48)...
+    park_arms: tuple = (0.30, 0.34, 0.26, 0.38)  # ...or these, in order, if that pose isn't clear
+    reach_band: tuple = (0.22, 0.38)             # m: handoff: no base move if the grasp arm falls in here
+    edge_clearance: float = 0.06                 # m: the parked base this far from the table's edge at least
+    lidar_margin: float = 0.05                   # m around the base that must be free of lidar points
     turn_speed: float = 0.6                      # rad/s
-    use_map: bool = True                         # plan the base route on the robot's obstacle map, if it has one
-    smooth_place: bool = True                    # one curve to the grasp pose, followed on odom (base_path.py),
-                                                 # on robots that drive by velocity; else turn-drive-turn
-    nav_stage: bool = True                       # no clear curve: navigate (Nav2) to a staging pose it can start
-                                                 # from first, on robots that can (navigation/approach.py)
-    survey_dwell: float = 0.35                   # s per head pose when mapping around the bottle
     drive_speed: float = 0.16                    # m/s
+    parks: int = 4                               # re-parks allowed in all (a reach that ends up off the line)
     # reach (closed loop)
     side_tol: float = 0.01                       # m off the arm's line that we accept (before extending)
     final_side_tol: float = 0.015                # m: at the pre-grasp, only fix bigger errors than this
@@ -167,17 +137,18 @@ class PickupConfig:
 class Ctx:
     def __init__(self, robot, cfg, res):
         self.robot, self.cfg, self.res = robot, cfg, res
-        self.track = True          # keep the head locked on the bottle while waiting (off: search, mapping)
-        self.lock = None           # odom (x, y, z) the head is locked on: the bottle's last known spot
-        # the reach works from the estimate taken BEFORE the arm moves (ref, odom) and the gripper
-        # camera: once the gripper is up near the bottle it hides part of it from the head
+        self.track = True          # keep the head aimed at the bottle while waiting (off while scanning)
+        self.lock = None           # odom (x, y, z): THE bottle's spot (it doesn't move), the head aims here
+        self.spot_by = ""          # what last set it: "head" | "gripper"
+        self.edge = None           # table: unit (x, y) normal of the table's edge, out toward the robot...
+        self.edge_depth = None     # ...and how far in from it the bottle stands (m)
+        # the reach works from the spot (ref, odom) and the gripper camera: once the gripper is up near
+        # the bottle it hides part of it from the head
         self.ref = None            # odom (x, y, z)
-        self.ref_view = None       # the BottleView it came from (covariance, sources...)
-        self.ref_remembered = False   # ref is only remembered (nothing saw it after the drive)
+        self.ref_view = None       # a BottleView at the spot (its covariance etc.)
+        self.ref_remembered = False   # no camera saw it since the base last moved (needs the gripper's view)
         self.gripper_saw = False   # the gripper camera saw it during this reach
-        self.rejected_all = []     # odom spots the search rejected (for a second look before giving up)
         self.holding = False       # the bottle is in the gripper (travel pose goes higher, stays open)
-        self.confirmed = None      # the last view the search confirmed (a fallback if it drops out)
         self.grip_empty_effort = None   # gripper effort closed on nothing, this run (grasp check)
 
     def phase(self, name, note=""):
@@ -188,19 +159,13 @@ class Ctx:
         self.res.log.append((name, note))
 
     def aim(self):
-        """Point the head at the bottle: where the localizer sees it, else its last known spot in
-        odom. Held there through turns and drives (it used to follow only while the bottle was
-        reported: on the robot a turn slid it out of view, the head stayed put, and it was lost)."""
+        """Point the head at THE spot (ctx.lock, odom), held there through turns and drives. The
+        spot only changes on purpose (fix / refresh / the gripper camera), never because the
+        tracker drifted or latched onto something else for a moment."""
         r = self.robot
         v = r.bottle()
-        if v is not None:
-            self.lock = _odom3(r, v)
-        if self.lock is None:
-            return v
-        x, y, yaw = r.base_pose()
-        c, s = math.cos(yaw), math.sin(yaw)
-        dx, dy = self.lock[0] - x, self.lock[1] - y
-        r.look_at((c * dx + s * dy, -s * dx + c * dy, self.lock[2]))
+        if self.lock is not None:
+            r.look_at(_base3(r, self.lock))
         return v
 
     # waiting with the head locked on the bottle
@@ -230,408 +195,11 @@ class Ctx:
 
 # ------------------------------------------------------------------ skills
 
-def search(ctx: Ctx):
-    """Find the bottle with the head camera. Returns True if found."""
-    if ctx.cfg.search_mode == "grid":
-        return (yield from search_grid(ctx))
-    if ctx.cfg.search_mode == "sweep":
-        return (yield from search_sweep(ctx))
-    return (yield from search_look(ctx))
-
-
-# ---- search by looking around, the way a person does: glance, then turn around ----
-
 HEAD_PAN = (-4.04, 1.73)      # rad: the head's range. It can't wrap around (its cables)
 
 
 def _wrap(a):
     return (a + math.pi) % (2 * math.pi) - math.pi
-
-
-def _pan_for(world_yaw, base_yaw, near, max_jump=None):
-    """Head pan that looks along world_yaw, inside HEAD_PAN, the solution nearest `near` (or None).
-    max_jump: also None if that solution is farther than this from `near` (while the body turns
-    the head must not swing round the long way to a wrapped-around solution)."""
-    a = _wrap(world_yaw - base_yaw)
-    cands = [a + k * 2 * math.pi for k in (-1, 0, 1) if HEAD_PAN[0] + 0.05 <= a + k * 2 * math.pi <= HEAD_PAN[1] - 0.05]
-    if max_jump is not None:
-        cands = [p for p in cands if abs(p - near) <= max_jump]
-    return min(cands, key=lambda p: abs(p - near)) if cands else None
-
-
-class _Seen:
-    """World yaws the head has looked along (at the current tilt row). A view is covered if one
-    was taken within half a step of it (fixed bins rounded an edge view up to a bin the camera
-    never saw: a bottle there was skipped after the turn)."""
-    def __init__(self, step):
-        self.step, self.yaws = step, []
-
-    def add(self, yaw):
-        self.yaws.append(_wrap(yaw))
-
-    def covered(self, yaw):
-        return any(abs(_wrap(yaw - y)) <= self.step / 2 for y in self.yaws)
-
-    def full(self):
-        return all(self.covered(k * self.step) for k in range(int(math.ceil(2 * math.pi / self.step))))
-
-
-def _stop_and_confirm(ctx, rejected):
-    """There's a sighting: stop the head (and the base) and debounce it. True if confirmed."""
-    r = ctx.robot
-    if getattr(r, "drives_velocity", False):
-        r.stop_base()
-    r.move("head_pan", r.joint("head_pan"), ctx.cfg.saccade_speed)
-    r.send()
-    bad = yield from _confirm(ctx)
-    if bad is None:
-        return True
-    rejected.append(bad)
-    return False
-
-
-def _look(ctx, pan, tilt, rejected, seen):
-    """Jump the head to (pan, tilt), then hold still look_dwell s. True if the bottle is confirmed
-    (a sighting during the jump stops the head right there)."""
-    r, c = ctx.robot, ctx.cfg
-    r.move("head_tilt", float(tilt), c.saccade_speed)
-    r.move("head_pan", float(pan), c.saccade_speed)
-    r.send()
-    t = 0.0
-    while abs(r.joint("head_pan") - pan) > 0.04 or abs(r.joint("head_tilt") - tilt) > 0.05:
-        if _sighting(ctx, rejected) and (yield from _stop_and_confirm(ctx, rejected)):
-            return True
-        yield
-        t += r.dt
-        if t > 4.0:
-            break
-    t = 0.0
-    while t < c.look_dwell:
-        if _sighting(ctx, rejected) and (yield from _stop_and_confirm(ctx, rejected)):
-            return True
-        yield
-        t += r.dt
-    seen.add(r.base_pose()[2] + r.joint("head_pan"))
-    return False
-
-
-def _glance(ctx, tilt, rejected, seen, window=None):
-    """Look across the head's window (default cfg.look_window) without moving the base: from where
-    the head points to the nearer end, then the other side; views already covered (in the world)
-    are skipped."""
-    r, c = ctx.robot, ctx.cfg
-    lo, hi = window or c.look_window
-    n = max(1, int(math.ceil((hi - lo) / c.look_step)))
-    pans = list(np.linspace(lo, hi, n + 1))
-    here = r.joint("head_pan")
-    left = [p for p in pans if p > here]
-    right = [p for p in reversed(pans) if p <= here]
-    order = right + left if here - lo < hi - here else left + right
-    yaw = r.base_pose()[2]
-    for pan in order:
-        if seen.covered(yaw + pan):
-            continue
-        if (yield from _look(ctx, pan, tilt, rejected, seen)):
-            return True
-    return False
-
-
-def _body_turn_stabilized(ctx, total, tilt, rejected, seen):
-    """Turn the base by `total` rad at body_turn_speed while the head keeps its gaze still in the
-    world, jumping ahead by look_step after each look (how a person turns around: the eyes hold,
-    then flick ahead). Every look is still though the base never stops."""
-    r, c = ctx.robot, ctx.cfg
-    sgn = 1.0 if total > 0 else -1.0
-    yaw0 = r.base_pose()[2]
-    turned, yaw_prev = 0.0, yaw0             # summed step by step: a wrapped yaw0 -> yaw difference
-    #                                          flips sign at 180 deg, and a half turn never ended
-    gaze = yaw0 + r.joint("head_pan") + sgn * c.look_step
-    held, t_cmd, t = 0.0, 1e9, 0.0
-    try:
-        while True:
-            yaw = r.base_pose()[2]
-            turned += _wrap(yaw - yaw_prev)
-            yaw_prev = yaw
-            if sgn * turned >= abs(total) - 0.02 or t > abs(total) / c.body_turn_speed + 10.0:
-                break
-            r.drive_velocity(0.0, sgn * c.body_turn_speed)
-            jump = 2 * c.look_step                              # holding, or one jump ahead: never a swing
-            cur = r.joint("head_pan")
-            pan = _pan_for(gaze, yaw, cur, jump)
-            if pan is None or held >= c.look_dwell:
-                if pan is not None:
-                    seen.add(gaze)
-                nxt = _pan_for(gaze + sgn * c.look_step, yaw, cur, jump)
-                if nxt is not None:                             # jump ahead
-                    gaze, pan, held = gaze + sgn * c.look_step, nxt, 0.0
-                elif pan is None:                               # can't even hold it (shouldn't happen):
-                    pan = HEAD_PAN[0] + 0.1 if sgn < 0 else HEAD_PAN[1] - 0.1   # the edge
-                # else: the next view is past the head's limit -- keep holding this one (still
-                # frames) while the base turn carries the head away from the limit
-            on_target = abs(r.joint("head_pan") - pan) < 0.05
-            if t_cmd >= 0.1 or not on_target:                   # head goals at ~10 Hz while it tracks
-                r.move("head_pan", float(pan), c.saccade_speed)
-                r.move("head_tilt", float(tilt), c.saccade_speed)
-                r.send()
-                t_cmd = 0.0
-            if on_target:
-                held += r.dt
-                if _sighting(ctx, rejected) and (yield from _stop_and_confirm(ctx, rejected)):
-                    return True
-            yield
-            t += r.dt
-            t_cmd += r.dt
-    finally:
-        r.stop_base()
-    return False
-
-
-class _TurnObstacles:
-    """What a turn in place can hit, in odom: `low` points against the base footprint, `high`
-    points (above HIGH_Z) against the stowed gripper too, each with its own padding (a map cell's
-    half width; ~1 cm for lidar points). `source` says where the low ones came from (for the log)."""
-
-    def __init__(self, low, low_pad, high, high_pad, source):
-        self.low, self.low_pad = np.asarray(low, float).reshape(-1, 2), low_pad
-        self.high, self.high_pad = np.asarray(high, float).reshape(-1, 2), high_pad
-        self.source = source
-
-
-def _cells(grid, occ):
-    ij = np.argwhere(occ)
-    return grid.origin + (ij + 0.5) * grid.res if len(ij) else np.zeros((0, 2))
-
-
-def _turn_obstacles(r, grid):
-    """What a turn in place is checked against. The base: the lidar when there's a fresh scan (all
-    around, at base height, live; the head's map is blind right behind the base, where the mast
-    hides it, and on robot 3061 specks there refused every turn), else the head's map. The stowed
-    gripper: always the head's high layer (the lidar's one plane at ~0.2 m can't see table tops or
-    anything else up at the arm). None if there's nothing to check against."""
-    scan = r.scan_points() if hasattr(r, "scan_points") else None
-    if grid is None and scan is None:
-        return None
-    high = _cells(grid, grid.occupied_high()) if grid is not None else np.zeros((0, 2))
-    hpad = grid.res / 2 if grid is not None else 0.0
-    if scan is not None:
-        return _TurnObstacles(scan, 0.01, high, hpad, "lidar")
-    return _TurnObstacles(_cells(grid, grid.occupied()), grid.res / 2, high, hpad, "head map")
-
-
-def _box_radius(box):
-    x0, x1, y0, y1 = box
-    return max(math.hypot(a, b) for a in (x0, x1) for b in (y0, y1))
-
-
-def _hits(obs, x, y, yaw, margin=0.04):
-    """Obstacle points (odom x, y, high?) the robot would overlap at pose (x, y, yaw), nearest
-    first: the base footprint against the low ones, the stowed gripper (ARM_BOX) against high ones."""
-    from water_bottle_robot.perception.occupancy import ARM_BOX, FOOTPRINT
-    out = []
-    c, s = math.cos(yaw), math.sin(yaw)
-    for pts, pad, box, high in ((obs.low, obs.low_pad, FOOTPRINT, False), (obs.high, obs.high_pad, ARM_BOX, True)):
-        if not len(pts):
-            continue
-        pad = pad + margin
-        dx, dy = pts[:, 0] - x, pts[:, 1] - y
-        bx, by = c * dx + s * dy, -s * dx + c * dy           # in the frame of the robot at that pose
-        inside = (bx >= box[0] - pad) & (bx <= box[1] + pad) & (by >= box[2] - pad) & (by <= box[3] + pad)
-        out += [(float(px), float(py), high) for px, py in pts[inside]]
-    out.sort(key=lambda q: math.hypot(q[0] - x, q[1] - y))
-    return out
-
-
-def _turn_blockers(obs, x, y, margin=0.04):
-    """Obstacle points (odom) close enough to the base to be hit by some turn in place."""
-    from water_bottle_robot.perception.occupancy import ARM_BOX, FOOTPRINT
-    out = []
-    for pts, pad, box in ((obs.low, obs.low_pad, FOOTPRINT), (obs.high, obs.high_pad, ARM_BOX)):
-        if len(pts):
-            d = np.hypot(pts[:, 0] - x, pts[:, 1] - y)
-            out += [tuple(p) for p in pts[d <= _box_radius(box) + margin + pad]]
-    return out
-
-
-def _clear_angle(obs, x, y, yaw, angle, step=math.radians(5)):
-    """How far (rad, same sign as angle) the robot can turn in place from yaw before its footprint
-    (base, and the stowed gripper against high obstacles) would hit something. Points it already
-    overlaps where it stands don't count: nothing real can be there (it's the robot itself; on
-    robot 3061 specks at the base's corners refused every turn)."""
-    here = {(round(p[0], 3), round(p[1], 3)) for p in _hits(obs, x, y, yaw)}
-    n = int(abs(angle) / step)
-    sgn = 1.0 if angle > 0 else -1.0
-    for k in range(1, n + 1):
-        if any((round(p[0], 3), round(p[1], 3)) not in here for p in _hits(obs, x, y, yaw + sgn * k * step)):
-            return sgn * (k - 1) * step
-    return angle
-
-
-def _clear_turn(ctx, turn, tilt):
-    """The search turn, checked along the arc it sweeps (not the full circle): the base against
-    the lidar (or the head's map without it), the stowed gripper against tall obstacles. If it's
-    blocked, a moment for fresh data (a person walking past), then the clearer direction, as far
-    as it's clear. Returns the turn (rad) or None."""
-    r = ctx.robot
-    obs = _turn_obstacles(r, r.obstacle_map())
-    if obs is None:
-        return turn
-    x, y, yaw = r.base_pose()
-    if abs(_clear_angle(obs, x, y, yaw, turn)) >= abs(turn) - 1e-6:
-        return turn
-    cs, sn = math.cos(yaw), math.sin(yaw)
-
-    def base_xy(q):
-        return cs * (q[0] - x) + sn * (q[1] - y), -sn * (q[0] - x) + cs * (q[1] - y)
-    blk = _turn_blockers(obs, x, y)
-    # no look at the blocker: it's next to the base, so the head would look down (never during the
-    # search). Just a moment for fresh data (a scan is 0.1 s; the map is published at 1 Hz)
-    ctx.note("TURN_CHECK", f"the turn may be blocked: checking fresh data ({obs.source})")
-    yield from ctx.pause(0.5 if obs.source == "lidar" else 1.5)
-    obs = _turn_obstacles(r, r.obstacle_map()) or obs
-    ways = [_clear_angle(obs, x, y, yaw, a) for a in (turn, -turn)]
-    best = max(ways, key=abs)
-    if abs(best) >= abs(turn) - 1e-6:
-        return best
-    # what stops each direction, in the base frame (the 3 nearest points only hid the real blocker)
-    why = []
-    here = {(round(p[0], 3), round(p[1], 3)) for p in _hits(obs, x, y, yaw)}
-    for a, got in zip((turn, -turn), ways):
-        step = math.radians(5) * (1 if a > 0 else -1)
-        hits = [p for p in _hits(obs, x, y, yaw + got + step) if (round(p[0], 3), round(p[1], 3)) not in here]
-        side = "left" if a > 0 else "right"
-        how = f"can't turn {side} at all" if abs(got) < math.radians(1) else f"{side} only {math.degrees(got):+.0f} deg"
-        why.append(f"{how}, stopped by " + (", ".join(
-            "{:+.2f},{:+.2f}{}".format(*base_xy(p), " (high)" if p[2] else "") for p in hits[:3]) or "nothing found"))
-    ctx.note("TURN_BLOCKED", "; ".join(why) + f" (m, base frame now; base checked against the {obs.source})")
-    if hasattr(r, "save_map"):
-        r.save_map("turn_blocked")
-    where = "; ".join("{:+.2f}, {:+.2f}".format(*base_xy(q))
-                      for q in sorted(blk, key=lambda q: math.hypot(q[0] - x, q[1] - y))[:3])
-    if abs(best) >= 0.5:
-        ctx.note("PARTIAL_TURN", f"only {math.degrees(best):+.0f} deg is clear (obstacles at {where} m, base frame)")
-        return best
-    ctx.note("NO_TURN", f"turning either way would hit something at {where} m (base frame): head only")
-    return None
-
-
-def search_look(ctx: Ctx):
-    """Find the bottle the way a person looks around:
-      1. head straight ahead at the search tilt (wherever it was left: a previous run left it
-         looking at the floor or the robot itself), then one still look there
-      2. glance across ~190 deg on the arm's side (look_window) with the head: quick jumps
-         between still looks (_glance), the base still
-      3. turn the body ~180 deg (toward the side the head ended on) for the other side; with
-         velocity control the head holds its gaze while the base turns and jumps ahead between
-         looks; then glance again at the views not covered yet. If the turn is blocked, the head
-         covers the rest of its own range instead
-      4. only then the lower tilt row (near / floor)
-    Every sighting is debounced (_confirm) before it counts."""
-    r, c = ctx.robot, ctx.cfg
-    rejected = []
-    ctx.phase("SEARCH")
-    stabilized = c.body_turn == "stabilized" or (c.body_turn == "auto" and getattr(r, "drives_velocity", False))
-    ctx.track = False
-    try:
-        # a known start: head straight ahead at the first row's tilt, still, then a first look
-        r.move("head_pan", 0.0, c.saccade_speed)
-        r.move("head_tilt", float(c.look_tilts[0]), c.saccade_speed)
-        r.send()
-        yield from ctx.settle(5.0)
-        first = _Seen(c.look_step)
-        t = 0.0
-        while t < c.search_first_look:
-            if _sighting(ctx, rejected):
-                bad = yield from _confirm(ctx)
-                if bad is None:
-                    return _found(ctx, "(straight ahead)")
-                rejected.append(bad)
-            yield
-            t += r.dt
-        first.add(r.base_pose()[2] + r.joint("head_pan"))
-        for row, tilt in enumerate(c.look_tilts):
-            seen = first if row == 0 else _Seen(c.look_step)
-            if (yield from _glance(ctx, tilt, rejected, seen)):
-                return _found(ctx, f"(glance, tilt {tilt:.2f})")
-            # before turning away from them: a longer look at spots rejected so far
-            if (yield from _second_look(ctx)):
-                return _found(ctx, "(second look at a rejected spot)")
-            # the back: turn ~180 deg toward the side the head ended on, so the front window covers it
-            lo, hi = c.look_window
-            sgn = -1.0 if r.joint("head_pan") < (lo + hi) / 2 else 1.0
-            turn = sgn * math.pi
-            turn = yield from _clear_turn(ctx, turn, tilt)
-            if turn is None:
-                # can't turn: the head covers the rest of its own range instead (all but ~30 deg
-                # behind; the lift may hide some of it), better than not looking there at all
-                for win in ((hi, HEAD_PAN[1] - 0.05), (HEAD_PAN[0] + 0.05, lo)):
-                    if win[1] - win[0] > 0.1 and (yield from _glance(ctx, tilt, rejected, seen, win)):
-                        return _found(ctx, f"(head only, tilt {tilt:.2f})")
-                continue
-            ctx.note("SEARCH_TURN", f"turning {math.degrees(turn):+.0f} deg "
-                                    f"({'gaze held while turning' if stabilized else 'then a glance'})")
-            rejected.clear()                    # spots rejected from here may look different from there
-            if stabilized:
-                if (yield from _body_turn_stabilized(ctx, turn, tilt, rejected, seen)):
-                    return _found(ctx, f"(turning, tilt {tilt:.2f})")
-            else:
-                r.turn_base(turn, c.body_turn_speed)
-                yield from ctx.settle()
-            # the front window again, from the new heading: only the views not covered yet
-            if (yield from _glance(ctx, tilt, rejected, seen)):
-                return _found(ctx, f"(after turning, tilt {tilt:.2f})")
-        if (yield from _second_look(ctx)):
-            return _found(ctx, "(second look at a rejected spot)")
-    finally:
-        ctx.track = True
-    return False
-
-
-def _second_look(ctx, max_spots=3):
-    """Before turning away, and before giving up: back to each rejected spot for a longer still
-    look. It counts if the head's own measurements there agree twice more (with the first sighting,
-    the confirm's three; over second_look_time instead of 1.2 s). Sim trial: a bottle 1.9 m away
-    was seen once, rejected, and the search ended."""
-    r, c = ctx.robot, ctx.cfg
-    spots, keep = [], []
-    for q in ctx.rejected_all:
-        if all(np.linalg.norm(q[:2] - s[:2]) > 0.3 for s in spots):
-            spots.append(q)
-    looked = 0
-    for q in spots:
-        pb = _base3(r, q)
-        pan = _pan_for(math.atan2(pb[1], pb[0]) + r.base_pose()[2], r.base_pose()[2], r.joint("head_pan"))
-        if pan is None or looked >= max_spots:
-            keep.append(q)                             # out of the head's range from here: maybe later
-            continue
-        looked += 1
-        ctx.note("SECOND_LOOK", f"a longer look at {np.round(q, 2).tolist()} (odom), rejected earlier")
-        r.forget_bottle()
-        r.look_at(_no_lower_than(pb, c), c.saccade_speed)
-        r.send()
-        yield from ctx.settle(5.0)
-        since, t = r.now(), 0.0
-        while t < c.second_look_time:
-            pts = [p for p in r.camera_points("head", since) if np.linalg.norm(np.asarray(p)[:2] - pb[:2]) < 0.3]
-            v = r.bottle()
-            if v is not None and _agreeing(pts, c.confirm_dist) >= 2:
-                ctx.confirmed = v
-                return True
-            yield
-            t += r.dt
-    ctx.rejected_all = keep                            # each spot gets one second look
-    return False
-
-
-def _found(ctx, how):
-    # the localizer may drop it for a moment right after confirming (seen on the robot: this
-    # crashed the run): fall back to the view that was confirmed
-    v = ctx.robot.bottle() or getattr(ctx, "confirmed", None)
-    if v is None:
-        ctx.note("FOUND", f"(no estimate this instant) {how}")
-    else:
-        ctx.note("FOUND", f"at {np.round(v.position, 2).tolist()} (base frame) by {list(v.sources)} {how}")
-        ctx.lock = _odom3(ctx.robot, v)          # the head stays locked on it from here
-    return True
 
 
 def _agreeing(pts, dist):
@@ -643,35 +211,11 @@ def _agreeing(pts, dist):
     return int((np.linalg.norm(a - med, axis=1) < dist).sum())
 
 
-def _no_lower_than(p, c):
-    """The point to aim the head at to look toward p (base frame) without tilting below
-    search_min_tilt: p itself, or a point above it."""
-    d = math.hypot(p[0], p[1])
-    z = max(p[2], c.head_z + d * math.tan(c.search_min_tilt))
-    return np.array([p[0], p[1], z])
-
-
 def _base3(r, p):
     """An odom (x, y, z) point in the current base frame."""
     x, y, yaw = r.base_pose()
     c, s = math.cos(yaw), math.sin(yaw)
     return np.array([c * (p[0] - x) + s * (p[1] - y), -s * (p[0] - x) + c * (p[1] - y), p[2]])
-
-
-def _remembered(ctx, why):
-    """The bottle where it was last seen (ctx.lock), when nothing sees it right now: at the grasp
-    pose the stowed gripper is between the head and the bottle (robot 3061 gave up on an accurate
-    drive, 0.8 cm from the pose, as 'lost'). The reach then needs the gripper camera to see it
-    before closing. Raises BottleLost if it was never seen."""
-    if ctx.lock is None:
-        raise BottleLost(why)
-    ctx.note("REMEMBERED", f"{why}: going on where it was last seen (the gripper camera must confirm it)")
-    ctx.ref_remembered = True
-    tmpl = ctx.ref_view or ctx.confirmed
-    pos = _base3(ctx.robot, ctx.lock)
-    if tmpl is None:
-        return BottleView(pos, np.eye(3) * 0.02 ** 2, 0.0, {}, 0, 0)
-    return dataclasses.replace(tmpl, position=pos, age=0.0)
 
 
 def _reach_view(ctx, gen):
@@ -680,7 +224,8 @@ def _reach_view(ctx, gen):
     now. Head-only updates during the reach are ignored: the gripper hides part of the bottle from
     the head (robot 3061: the estimate slid 11 cm as the lift came down, and a good reach was
     refused as '8 cm off the arm's line'). A new tracker generation is the same bottle if it's
-    within confirm_dist of the reference."""
+    within agree_dist of the reference. A gripper-camera view also moves THE spot (ctx.lock): it's
+    the most precise, and a miss may have nudged the bottle."""
     r, c = ctx.robot, ctx.cfg
     v = r.bottle()
     tmpl = v if v is not None else ctx.ref_view
@@ -690,10 +235,13 @@ def _reach_view(ctx, gen):
     g = r.camera_points("gripper", r.now() - 0.6)
     if len(g) >= 2:
         ctx.gripper_saw = True
-        return dataclasses.replace(tmpl, position=np.median(np.asarray(g, float), axis=0), age=0.0, generation=gen)
+        pos = np.median(np.asarray(g, float), axis=0)
+        ctx.lock, ctx.spot_by = _odom3p(r, pos), "gripper"
+        return dataclasses.replace(tmpl, position=pos, age=0.0, generation=gen)
     if v is not None and v.seen_by("gripper", 0.6):
         ctx.gripper_saw = True
-        if ref is None or np.linalg.norm(np.asarray(v.position) - ref) < 2 * c.confirm_dist:
+        if ref is None or np.linalg.norm(np.asarray(v.position) - ref) < 2 * c.agree_dist:
+            ctx.lock, ctx.spot_by = _odom3(r, v), "gripper"
             return dataclasses.replace(v, generation=gen)
         return v                                  # far from the reference: _check calls it moved
     if ref is not None:
@@ -701,111 +249,14 @@ def _reach_view(ctx, gen):
     return v
 
 
-def _straight_clear(ctx, p, drive):
-    """With the head's map blocked: is turning to face the bottle (base frame p) and driving
-    `drive` m straight at it clear, by the live lidar for the base and the map's tall obstacles
-    for the stowed gripper? False without a lidar scan."""
-    from water_bottle_robot.perception.occupancy import ARM_BOX, FOOTPRINT
-    r = ctx.robot
-    obs = _turn_obstacles(r, r.obstacle_map())
-    if obs is None or obs.source != "lidar":
-        return False
-    x, y, yaw = r.base_pose()
-    face = math.atan2(p[1], p[0])
-    if abs(_clear_angle(obs, x, y, yaw, face)) < abs(face) - 1e-6:
-        return False
-    h = yaw + face
-    c, s = math.cos(h), math.sin(h)
-
-    def ahead(pts, box, pad):                  # points the box sweeps driving `drive` along h
-        if not len(pts):
-            return False
-        dx, dy = pts[:, 0] - x, pts[:, 1] - y
-        bx, by = c * dx + s * dy, -s * dx + c * dy
-        return bool(((bx >= box[0] - pad) & (bx <= box[1] + drive + pad) &
-                     (by >= box[2] - pad) & (by <= box[3] + pad)).any())
-    return not ahead(obs.low, FOOTPRINT, obs.low_pad + 0.05) and not ahead(obs.high, ARM_BOX, obs.high_pad + 0.04)
-
-
 def _odom3(r, v):
-    x, y = to_odom(r.base_pose(), v.position)
-    return np.array([x, y, v.position[2]])
+    return _odom3p(r, v.position)
 
 
-def _confirm(ctx):
-    """Debounce a sighting: with the head still, the localizer must keep seeing the bottle
-    (confirm_hits more head measurements in the same track, staying within confirm_dist; the
-    window is confirm_time, stretched while sightings keep coming, up to confirm_max), or the
-    head and the gripper camera both seeing it at the same spot. A one-frame false positive fails this. Returns the position (odom) of a
-    rejected sighting, or None if it's confirmed."""
-    r, c = ctx.robot, ctx.cfg
-    v0 = r.bottle()
-    if v0 is None:
-        return None
-    p0, g0 = _odom3(r, v0), v0.generation
-    since = r.now() - 0.3                # the head's own measurements from about the first sighting on
-    # center it (it may be at the edge of the view, or a gripper-camera sighting) and only start
-    # counting once the head has stopped there: frames taken on the way are blurred
-    r.look_at(_no_lower_than(v0.position, c), c.saccade_speed)
-    r.send()
-    # still = pan AND tilt (the tilt is often the one still moving: a reference taken mid-tilt was
-    # an outlier on the robot, and every later estimate looked "too far" from it)
-    prev, still, t = (r.joint("head_pan"), r.joint("head_tilt")), 0, 0.0
-    while still < 3 and t < 2.0:
-        yield
-        t += r.dt
-        cur = (r.joint("head_pan"), r.joint("head_tilt"))
-        still = still + 1 if max(abs(cur[0] - prev[0]), abs(cur[1] - prev[1])) < 0.004 else 0
-        prev = cur
-    v = r.bottle()
-    if v is None or v.generation != g0:
-        v = v0
-    else:
-        # the reference is where it is with the head still on it: the first sighting is often from
-        # a frame taken mid-jump with the bottle at the edge of the view (on the robot 18 cm off,
-        # so a bottle seen 10 more times was rejected as "moving")
-        p0 = _odom3(r, v)
-    # hits count from the first sighting (same track): with the head centring it slowly, a far
-    # bottle the detector only catches in a short burst would otherwise be half over by now
-    n0 = v0.n
-    # the window starts at confirm_time and stretches while sightings keep coming (each one gives
-    # confirm_time more, up to confirm_max): a one-frame false positive is dropped in confirm_time,
-    # while a real bottle seen on only some frames (far away, or a slow detector) still confirms
-    t, deadline, last_n, last_raw = 0.0, c.confirm_time, n0, 0
-    while t < deadline:
-        v = r.bottle()
-        # the head camera's OWN measurements agreeing with each other (the base is still): the fused
-        # estimate can drift though the bottle is seen every frame (on robot 3061 a sighting seen 18
-        # more times in 1.4 s was rejected: the track was still converging / mixing in the gripper
-        # camera's view)
-        raw = _agreeing(r.camera_points("head", since), c.confirm_dist)
-        if raw > c.confirm_hits and v is not None:
-            ctx.confirmed = v
-            return None
-        if raw > last_raw:
-            last_raw = raw
-            deadline = min(max(deadline, t + c.confirm_time), c.confirm_max)
-        if v is not None and v.generation == g0:
-            near = np.linalg.norm(_odom3(r, v) - p0) < c.confirm_dist
-            if v.n - n0 >= c.confirm_hits and near:
-                ctx.confirmed = v
-                return None
-            # both cameras saw it at the same spot (one false positive in each, agreeing, is
-            # unlikely): the head during this window, the gripper camera within confirm_max
-            if near and v.n > n0 and v.seen_by("head", t) and v.seen_by("gripper", c.confirm_max):
-                ctx.confirmed = v
-                return None
-            if v.n > last_n and near:
-                last_n = v.n
-                deadline = min(max(deadline, t + c.confirm_time), c.confirm_max)
-        yield
-        t += r.dt
-    more = 0 if v is None or v.generation != g0 else v.n - n0
-    ctx.rejected_all.append(np.array(p0, float))
-    ctx.note("REJECT", f"a sighting at {np.round(p0, 2).tolist()} (odom) was seen {more} more time(s) "
-                       f"in {t:.1f} s, {last_raw} head measurements agreeing: not the bottle")
-    r.forget_bottle()
-    return p0
+def _odom3p(r, p):
+    """A base-frame (x, y, z) point in odom."""
+    x, y = to_odom(r.base_pose(), p)
+    return np.array([x, y, p[2]])
 
 
 def on_robot(p):
@@ -816,132 +267,12 @@ def on_robot(p):
     return x0 - 0.05 <= p[0] <= x1 + 0.05 and y0 - 0.05 <= p[1] <= y1 + 0.05
 
 
-def _sighting(ctx, rejected):
-    """True if the localizer reports something that isn't at a rejected spot (those it forgets)
-    and isn't on the robot itself."""
-    r, c = ctx.robot, ctx.cfg
-    v = r.bottle()
-    if v is None:
-        return False
-    if on_robot(v.position):
-        ctx.note("REJECT", f"a sighting at {np.round(v.position, 2).tolist()} (base frame) is on the robot itself")
-        r.forget_bottle()
-        return False
-    if any(np.linalg.norm(_odom3(r, v) - q) < 2 * c.confirm_dist for q in rejected):
-        r.forget_bottle()
-        return False
-    return True
-
-
-def _sweep_to(ctx, pan, tilt, timeout, rejected):
-    """Pan the head to `pan` at sweep speed. At a sighting the head stops and it's confirmed
-    (_confirm); a false one is forgotten and the sweep carries on. Returns True when confirmed,
-    False when the head gets there without one."""
-    r, c = ctx.robot, ctx.cfg
-    r.move("head_tilt", float(tilt), c.saccade_speed)
-    r.move("head_pan", float(pan), c.sweep_speed)
-    r.send()
-    t = 0.0
-    while t < timeout:
-        if _sighting(ctx, rejected):
-            r.move("head_pan", r.joint("head_pan"), 2.0)      # stop here: it's in view
-            r.send()
-            bad = yield from _confirm(ctx)
-            if bad is None:
-                return True
-            rejected.append(bad)
-            r.move("head_pan", float(pan), c.sweep_speed)    # carry on to the end
-            r.send()
-        if abs(r.joint("head_pan") - pan) < 0.03 and abs(r.joint("head_tilt") - tilt) < 0.05:
-            return False
-        yield
-        t += r.dt
-    return False
-
-
-def search_sweep(ctx: Ctx):
-    """Continuous search: pan the head steadily across its range while the localizer runs on
-    every frame (~15 Hz); stop at a sighting and confirm it (debounce) before calling it found.
-    Per base heading: from where the head points to the nearer end of the range, then back
-    across all of it (the head can't wrap around: its cables); one row per tilt."""
-    r, c = ctx.robot, ctx.cfg
-    rejected = []
-    # the head may already be looking at it: give the localizer a moment to say so before the
-    # sweep turns the head away (on the robot the first run swept away from a bottle in view)
-    t = 0.0
-    while t < c.search_first_look:
-        if _sighting(ctx, rejected):
-            bad = yield from _confirm(ctx)
-            if bad is None:
-                return True
-            rejected.append(bad)
-        yield
-        t += r.dt
-    ctx.phase("SEARCH")
-    lo, hi = c.search_pan_range
-    full = (hi - lo) / c.sweep_speed + 3.0
-    ctx.track = False
-    try:
-        for turn in range(c.search_base_turns + 1):
-            if turn:
-                ctx.note("SEARCH_TURN", f"turning the base {math.degrees(2 * math.pi / (c.search_base_turns + 1)):.0f} deg")
-                r.turn_base(2 * math.pi / (c.search_base_turns + 1), c.turn_speed)
-                yield from ctx.settle()
-                if _sighting(ctx, rejected):
-                    bad = yield from _confirm(ctx)
-                    if bad is None:
-                        return _found(ctx, "(after the turn)")
-                    rejected.append(bad)
-            for k, tilt in enumerate(c.sweep_tilts):
-                here = min(max(r.joint("head_pan"), lo), hi)
-                ends = (lo, hi) if here - lo < hi - here else (hi, lo)     # nearer end first
-                for end in ends:
-                    if (yield from _sweep_to(ctx, end, tilt, full, rejected)):
-                        return _found(ctx, f"(sweep, tilt {tilt:.2f})")
-                # sweeps go one way at each tilt, so the next row continues from this end
-    finally:
-        ctx.track = True
-    return False
-
-
-def search_grid(ctx: Ctx):
-    """Scan with the head until the bottle is seen (stop and look at each pose). Returns True if found."""
-    r, c = ctx.robot, ctx.cfg
-    if r.bottle() is not None:
-        return True
-    ctx.phase("SEARCH")
-    ctx.track = False
-    try:
-        for turn in range(c.search_base_turns + 1):
-            if turn:
-                ctx.note("SEARCH_TURN", f"turning the base {math.degrees(2 * math.pi / (c.search_base_turns + 1)):.0f} deg")
-                r.turn_base(2 * math.pi / (c.search_base_turns + 1), c.turn_speed)
-                yield from ctx.settle()
-            for i, tilt in enumerate(c.search_tilts):
-                # nearest-first: start where the head points and fan out to both sides
-                pans = np.arange(c.search_pan_range[0], c.search_pan_range[1] + 1e-6, c.search_pan_step)
-                here = r.joint("head_pan")
-                pans = sorted(pans, key=lambda a: abs(a - here))
-                for pan in pans:
-                    r.move("head_pan", float(pan), 2.0)
-                    r.move("head_tilt", float(tilt), c.saccade_speed)
-                    yield from ctx.settle(5.0)
-                    yield from ctx.pause(c.search_dwell)
-                    if r.bottle() is not None:
-                        v = r.bottle()
-                        ctx.note("FOUND", f"at {np.round(v.position, 2).tolist()} (base frame) by {list(v.sources)}")
-                        return True
-    finally:
-        ctx.track = True
-    return False
-
-
 def localize(ctx: Ctx, sigma=None, timeout=None, need=None):
     """Look at the bottle until its estimate is within `sigma` (m, horizontal).
     need: a camera that must have seen it recently. Returns the BottleView or None."""
-    r, c = ctx.robot, ctx.cfg
-    sigma = c.localize_sigma if sigma is None else sigma
-    timeout = c.localize_timeout if timeout is None else timeout
+    r = ctx.robot
+    sigma = 0.05 if sigma is None else sigma
+    timeout = 6.0 if timeout is None else timeout
     t, k = 0.0, 0
     while t < timeout:
         v = r.bottle()
@@ -953,6 +284,346 @@ def localize(ctx: Ctx, sigma=None, timeout=None, need=None):
         yield
         t += r.dt
     return None
+
+
+# ------------------------------------------------------------------ SCAN / FIX
+# One bottle, not moving, in front of the robot: no debouncing of first sightings, no rejected
+# spots. Every head measurement at a plausible height goes into one pile; the densest spot wins.
+
+def _z_band(c):
+    """Heights (m above the floor) the bottle's middle can be at."""
+    if c.scenario == "handoff":
+        return c.hand_z
+    return c.table_top[0] + 0.02, c.table_top[1] + c.bottle_height
+
+
+def _plausible(c, p):
+    """A base-frame head measurement where the bottle could be: at table (or hand) height, not
+    too far, not on the robot itself (the floor, the robot and the walls were the false
+    sightings on robot 3061)."""
+    lo, hi = _z_band(c)
+    return lo <= p[2] <= hi and math.hypot(p[0], p[1]) <= c.scan_range and not on_robot(p)
+
+
+def _collect(ctx, since, into):
+    """Add the head's own plausible measurements since `since` (now()) to `into`, in odom. The
+    base holds still while they're taken (camera_points are in the current base frame)."""
+    r, c = ctx.robot, ctx.cfg
+    for p in r.camera_points("head", since):
+        p = np.asarray(p, float)
+        if _plausible(c, p):
+            into.append(_odom3p(r, p))
+
+
+def _densest(pts, dist):
+    """(spot, n): the median of the largest group of points within `dist` of one of them."""
+    if not len(pts):
+        return None, 0
+    a = np.asarray(pts, float)
+    near = np.linalg.norm(a[:, None, :] - a[None, :, :], axis=2) < dist
+    k = int(near.sum(1).argmax())
+    return np.median(a[near[k]], axis=0), int(near[k].sum())
+
+
+def scan(ctx: Ctx):
+    """SCAN: the head sweeps all the way round (no base turns: the head's pan range and view cover
+    360 deg). Returns the bottle's spot (odom x, y, z) or None. A slower, two-row second sweep if
+    the first one isn't sure."""
+    r, c = ctx.robot, ctx.cfg
+    ctx.phase("SCAN", f"one sweep all the way round ({len(c.scan_pans)} views, tilt {c.scan_tilt:.2f})")
+    ctx.track = False
+    pts, n = [], 0
+    passes = (((c.scan_tilt,), c.scan_pans, c.look_dwell), (c.rescan_tilts, c.rescan_pans, c.rescan_dwell))
+    try:
+        for k, (tilts, pans, dwell) in enumerate(passes):
+            if k:
+                ctx.note("RESCAN", f"not sure yet (best spot: {n} views): slower, "
+                                   f"{len(tilts)} rows of {len(pans)}")
+            for tilt in tilts:
+                order = list(pans)              # a snake from the end nearest the head
+                if abs(order[-1] - r.joint("head_pan")) < abs(order[0] - r.joint("head_pan")):
+                    order.reverse()
+                for pan in order:
+                    r.move("head_pan", pan, c.saccade_speed)
+                    r.move("head_tilt", tilt, c.saccade_speed)
+                    yield from ctx.settle(8.0)
+                    t0 = r.now()                 # frames from here on: the head is still
+                    yield from ctx.pause(dwell)
+                    _collect(ctx, t0, pts)
+                    spot, n = _densest(pts, c.agree_dist)
+                    if n >= c.found_hits:
+                        ctx.note("FOUND", f"at {np.round(spot, 2).tolist()} (odom): {n} views agree")
+                        return spot
+            spot, n = _densest(pts, c.agree_dist)
+            if n >= c.min_hits:
+                ctx.note("FOUND", f"at {np.round(spot, 2).tolist()} (odom): {n} views agree (after the sweep)")
+                return spot
+        ctx.note("NOT_FOUND", f"{len(pts)} head views at a plausible height, the best spot only {n}")
+        return None
+    finally:
+        ctx.track = True
+
+
+def fix(ctx: Ctx, spot, seconds=None, tag="FIX"):
+    """Look straight at the spot and take the median of the head's views near it: THE bottle's
+    spot from here on (ctx.lock). Keeps the old spot if the head can't see it now (the stowed
+    gripper is in its way next to the table) or if the gripper camera set it (more precise
+    than the head up close). Returns the number of views."""
+    r, c = ctx.robot, ctx.cfg
+    ctx.lock = np.asarray(spot, float)
+    yield from ctx.settle(6.0)
+    ctx.aim()
+    yield from ctx.settle(6.0)
+    t0 = r.now()
+    yield from ctx.pause(c.fix_time if seconds is None else seconds)
+    pts = []
+    _collect(ctx, t0, pts)
+    near = [p for p in pts if np.linalg.norm(p - ctx.lock) < 2 * c.agree_dist]
+    if len(near) < c.min_hits:
+        ctx.note(tag, f"{len(near)} head views of it from here: keeping the spot "
+                      f"{np.round(ctx.lock, 3).tolist()} (odom)")
+        return len(near)
+    new = np.median(np.asarray(near), axis=0)
+    if ctx.spot_by == "gripper":
+        ctx.note(tag, f"{len(near)} head views, {np.linalg.norm(new - ctx.lock) * 100:.1f} cm from the gripper "
+                      "camera's spot: keeping that one")
+        return len(near)
+    ctx.note(tag, f"at {np.round(new, 3).tolist()} (odom), {len(near)} head views "
+                  f"({np.linalg.norm(new - ctx.lock) * 100:.1f} cm from before)")
+    ctx.lock, ctx.spot_by = new, "head"
+    return len(near)
+
+
+def _spot_view(ctx):
+    """THE spot as a BottleView in the current base frame (what the reach plans from)."""
+    r = ctx.robot
+    v = r.bottle()
+    sig = 0.01 if ctx.spot_by == "gripper" else 0.02
+    return BottleView(_base3(r, ctx.lock), np.eye(3) * sig ** 2, 0.0, dict(v.sources) if v else {},
+                      max(10, v.n if v else 0), v.generation if v else 0)
+
+
+# ------------------------------------------------------------------ the table's edge
+
+def table_edge(grid, spot, robot_xy, max_in=0.35):
+    """The table's edge in front of the bottle, from the head's obstacle map: (normal, depth) with
+    normal the edge's unit (x, y) normal pointing out toward the robot and depth how far in from
+    the edge the bottle stands (m); (None, None) if the map doesn't show a clear straight edge
+    facing the robot. Marches across the map from the robot's side toward the bottle, in lines
+    side by side; the first occupied cell of each line is on the edge; a line fit (RANSAC) takes
+    out the odd chair or bag."""
+    occ = grid.occupied()
+    b = np.asarray(spot[:2], float)
+    u = b - np.asarray(robot_xy, float)
+    if np.linalg.norm(u) < 0.3:
+        return None, None
+    u /= np.linalg.norm(u)                       # robot -> bottle
+    w = np.array([-u[1], u[0]])
+    edge = []
+    for s in np.arange(-0.40, 0.401, grid.res):
+        for d in np.arange(-(max_in + 0.25), 0.10, grid.res / 2):
+            q = b + u * d + w * s
+            i, j = grid.cell(*q)
+            if 0 <= i < grid.n and 0 <= j < grid.n and occ[i, j]:
+                edge.append(q)
+                break
+    if len(edge) < 8:
+        return None, None
+    E = np.asarray(edge)
+    rng = np.random.default_rng(0)
+    best = None
+    for _ in range(80):
+        i, j = rng.choice(len(E), 2, replace=False)
+        d = E[j] - E[i]
+        if np.linalg.norm(d) < 0.12:
+            continue
+        nrm = np.array([-d[1], d[0]]) / np.linalg.norm(d)
+        inl = np.abs((E - E[i]) @ nrm) < 0.03
+        if best is None or inl.sum() > best.sum():
+            best = inl
+    if best is None or best.sum() < 8:
+        return None, None
+    P = E[best]
+    if np.ptp((P - b) @ w) < 0.25:              # too short to trust its direction
+        return None, None
+    m = P.mean(0)
+    d = np.linalg.svd(P - m)[2][0]
+    nrm = np.array([-d[1], d[0]])
+    if nrm @ -u < 0:
+        nrm = -nrm                               # out of the table, toward the robot
+    if nrm @ -u < math.cos(math.radians(60)):    # an edge not facing the robot: not the one
+        return None, None
+    depth = float((m - b) @ nrm)
+    if not -0.03 <= depth <= max_in:
+        return None, None
+    return nrm, depth
+
+
+# ------------------------------------------------------------------ PARK
+
+def _footprint_corners(pose):
+    from water_bottle_robot.perception.occupancy import FOOTPRINT
+    x, y, yaw = pose
+    c, s = math.cos(yaw), math.sin(yaw)
+    x0, x1, y0, y1 = FOOTPRINT
+    return np.array([(x + c * a - s * b_, y + s * a + c * b_) for a in (x0, x1) for b_ in (y0, y1)])
+
+
+def _lidar_points(ctx):
+    """The lidar scan (odom N x 2) without the robot itself (points inside its footprint now,
+    + 5 cm: its own mast cables, the run-stop...), or None if there's no scan."""
+    from water_bottle_robot.perception.occupancy import FOOTPRINT
+    r = ctx.robot
+    pts = r.scan_points() if hasattr(r, "scan_points") else None
+    if pts is None:
+        return None
+    pts = np.asarray(pts, float).reshape(-1, 2)
+    x, y, yaw = r.base_pose()
+    c, s = math.cos(yaw), math.sin(yaw)
+    dx, dy = pts[:, 0] - x, pts[:, 1] - y
+    bx, by = c * dx + s * dy, -s * dx + c * dy
+    x0, x1, y0, y1 = FOOTPRINT
+    inside = (bx >= x0 - 0.05) & (bx <= x1 + 0.05) & (by >= y0 - 0.05) & (by <= y1 + 0.05)
+    return pts[~inside]
+
+
+def park_goal(ctx, arm):
+    """The table pose for an arm extension: alongside the edge (the arm's line along the edge's
+    normal), the bottle on the arm's line at `arm`. Also how far the base stays out of the table
+    (m; None if the edge is unknown)."""
+    from water_bottle_robot.perception.occupancy import grasp_pose_for
+    r, c, kin, lim = ctx.robot, ctx.cfg, ctx.cfg.kin, ctx.cfg.lim
+    b = ctx.lock[:2]
+    n = ctx.edge
+    if n is None:                                # no edge on the map: take it to face the robot
+        x, y, _ = r.base_pose()
+        n = np.array([x, y]) - b
+        n /= np.linalg.norm(n)
+    reach = -(kin.gy0 - arm + lim.grasp_depth)    # base center -> bottle, along the base's -y
+    goal = grasp_pose_for(b, math.atan2(n[1], n[0]), reach)
+    # the edge: where it was measured, else as close as the assumptions allow (the bottle
+    # edge_margin in): the base's corners must all stay out of the table by edge_clearance
+    depth = ctx.edge_depth if ctx.edge is not None else c.edge_margin
+    edge_pt = b + n * depth
+    out = float(((_footprint_corners(goal) - edge_pt) @ n).min())
+    return goal, out
+
+
+DETOURS = tuple(math.radians(a) for a in (-20, 20, -40, 40, -60, 60))   # leave this far off the chord
+
+
+def park(ctx: Ctx):
+    """PARK (table): to the pose alongside the table's edge, with the bottle on the arm's line, on
+    one smooth curve (turn-drive-turn on robots that can't drive by velocity), checked clear on
+    the lidar. Then a fresh look at the spot. Raises TaskFailed if no pose / way is clear."""
+    from water_bottle_robot.manipulation.base_path import PathAborted, curves_to, path_clear_of_points
+    from water_bottle_robot.perception.occupancy import FOOTPRINT
+    r, c = ctx.robot, ctx.cfg
+    ctx.phase("PARK")
+    pose = r.base_pose()
+    scan_pts = _lidar_points(ctx)
+    if scan_pts is None:
+        ctx.note("NO_LIDAR", "no lidar scan: parking without checking the way is clear")
+    tried = []
+    if _parked_already(ctx):
+        ctx.note("PARKED", "the bottle is already on the arm's line, within reach")
+        yield from _face_arm(ctx)
+        n = yield from fix(ctx, ctx.lock, seconds=1.0, tag="LOOK")
+        ctx.ref_remembered = n < c.min_hits and ctx.spot_by != "gripper"
+        return
+    for arm in [c.reach_arm] + [a for a in c.park_arms if a != c.reach_arm]:
+        goal, out = park_goal(ctx, arm)
+        if out < c.edge_clearance:
+            tried.append(f"arm {arm:.2f}: base {out * 100:.0f} cm from the table's edge")
+            continue
+        if math.hypot(goal[0] - pose[0], goal[1] - pose[1]) < 0.015 and abs(_wrap(goal[2] - pose[2])) < math.radians(1.5):
+            ctx.note("PARKED", "already there")
+            break
+        path = None
+        for detours in ((), DETOURS):          # the direct curves first; then ones that bow around
+            cands = curves_to(pose, goal, detours=detours)
+            if not r.drives_velocity:            # turn-drive-turn only: the straight candidates
+                cands = [(k, p) for k, p in cands if p.turning < 1e-3 and not p.reverse]
+            path = next((p for _, p in cands
+                         if path_clear_of_points(scan_pts, p, pose[2], FOOTPRINT, c.lidar_margin)), None)
+            if path is not None:
+                break
+        if path is None:
+            tried.append(f"arm {arm:.2f}: the lidar sees something in the way")
+            continue
+        ctx.note("PATH", f"arm {arm:.2f}: {path.describe()}"
+                         + ("" if ctx.edge is None else f" (base {out * 100:.0f} cm out from the edge)"))
+        yield from stow_for_driving(ctx)
+        if r.drives_velocity:
+            from water_bottle_robot.manipulation.base_path import follow_path
+            try:
+                err, err_yaw = yield from ctx.wait(follow_path(r, path, c.drive_speed, c.turn_speed))
+            except PathAborted as e:
+                raise TaskFailed(f"stopped on the way to the table: {e}")
+            ctx.note("ARRIVED", f"{err * 100:.1f} cm, {math.degrees(err_yaw):.1f} deg from the pose")
+        else:
+            yield from drive_route(ctx, [], goal)
+        break
+    else:
+        raise TaskFailed("no clear place beside the table to grasp from (" + "; ".join(tried) + ")")
+    yield from _face_arm(ctx)
+    n = yield from fix(ctx, ctx.lock, seconds=1.0, tag="LOOK")
+    ctx.ref_remembered = n < c.min_hits and ctx.spot_by != "gripper"
+
+
+def _parked_already(ctx):
+    """Is the base already where it would park: the spot within 3 cm of the arm's line at an arm
+    extension in reach_band, the base along the edge (within 10 deg, if the edge is known) and
+    out of the table?"""
+    r, c, kin, lim = ctx.robot, ctx.cfg, ctx.cfg.kin, ctx.cfg.lim
+    p = _base3(r, ctx.lock)
+    arm = grasp_arm_for(kin, lim, p)
+    if abs(p[0] - kin.gx) > 0.03 or not c.reach_band[0] <= arm <= c.reach_band[1]:
+        return False
+    if ctx.edge is None:
+        return True
+    pose = r.base_pose()
+    along = math.atan2(-ctx.edge[0], ctx.edge[1])           # the parked yaw (grasp_pose_for)
+    if abs(_wrap(pose[2] - along)) > math.radians(10):
+        return False
+    edge_pt = ctx.lock[:2] + ctx.edge * ctx.edge_depth
+    return float(((_footprint_corners(pose) - edge_pt) @ ctx.edge).min()) >= c.edge_clearance
+
+
+def _face_arm(ctx):
+    """Turn in place (a little) to put the spot on the arm's line."""
+    r, c, kin = ctx.robot, ctx.cfg, ctx.cfg.kin
+    turn = plan_turn(_base3(r, ctx.lock)[:2], kin)
+    if turn is None:
+        raise TaskFailed("the bottle is on top of the robot?")
+    if abs(turn) > math.radians(1.0):
+        ctx.note("TURN", f"{math.degrees(turn):+.1f} deg to put it on the arm's line")
+        if abs(turn) > math.radians(10):
+            yield from stow_for_driving(ctx)
+        r.turn_base(turn, c.turn_speed)
+        yield from ctx.settle()
+
+
+def park_simple(ctx: Ctx):
+    """PARK (handoff): a person holds it out in front: face it, drive to the preferred reach,
+    turn to put it on the arm's line."""
+    r, c, kin, lim = ctx.robot, ctx.cfg, ctx.cfg.kin, ctx.cfg.lim
+    ctx.phase("PARK")
+    p = _base3(r, ctx.lock)
+    rho_for = lambda a: math.hypot(kin.gx, kin.gy0 - a + lim.grasp_depth)   # noqa: E731
+    rho = math.hypot(p[0], p[1])
+    if not rho_for(c.reach_band[0]) <= rho <= rho_for(c.reach_band[1]):
+        face = math.atan2(p[1], p[0])
+        drive = rho - rho_for(c.reach_arm)
+        ctx.note("DRIVE", f"bottle {rho:.2f} m away: face it ({math.degrees(face):+.0f} deg), drive {drive:+.2f} m")
+        yield from stow_for_driving(ctx)
+        r.turn_base(face, c.turn_speed)
+        yield from ctx.settle()
+        r.translate_base(drive, c.drive_speed)
+        yield from ctx.settle(30.0)
+    yield from _face_arm(ctx)
+    n = yield from fix(ctx, ctx.lock, seconds=1.0, tag="LOOK")
+    ctx.ref_remembered = n < c.min_hits and ctx.spot_by != "gripper"
 
 
 def grasp_arm_for(kin, lim, p):
@@ -1110,174 +781,6 @@ def drive_route(ctx: Ctx, waypoints, final):
     if abs(turn) > math.radians(1):
         r.turn_base(turn, c.turn_speed)
         yield from ctx.settle()
-
-
-def survey(ctx: Ctx, v):
-    """Look around the bottle (and down toward the floor in between) so the obstacle map has
-    the table and anything on the way, before planning a route."""
-    r, c = ctx.robot, ctx.cfg
-    ctx.note("SURVEY", "mapping around the bottle")
-    r.clear_obstacle_map()              # fresh: people who walked by earlier aren't still in the way
-    ctx.track = False
-    try:
-        # quick jumps between still looks (depth is blurred while the head moves too): a 3 x 2 grid
-        # around the bottle, in a snake order so no jump is long
-        pan0, tilt0 = r.joint("head_pan"), r.joint("head_tilt")
-        for k, dt in enumerate((0.0, -0.35)):
-            for dp in ((-0.5, 0.0, 0.5) if k == 0 else (0.5, 0.0, -0.5)):
-                pan = min(max(pan0 + dp, HEAD_PAN[0] + 0.05), HEAD_PAN[1] - 0.05)
-                r.move("head_pan", pan, c.saccade_speed)
-                r.move("head_tilt", tilt0 + dt, c.saccade_speed)
-                yield from ctx.settle(4.0)
-                yield from ctx.pause(c.survey_dwell)
-    finally:
-        ctx.track = True
-    r.look_at(v.position)
-    yield from ctx.settle(4.0)
-
-
-def drive_smooth(ctx: Ctx, path):
-    """Follow a base_path.Path with base velocities, the head on the bottle."""
-    from water_bottle_robot.manipulation.base_path import PathAborted, follow_path
-    r, c = ctx.robot, ctx.cfg
-    ctx.note("PATH", path.describe())
-    yield from stow_for_driving(ctx)
-    try:
-        err, err_yaw = yield from ctx.wait(follow_path(r, path, c.drive_speed, c.turn_speed))
-    except PathAborted as e:
-        raise TaskFailed(f"stopped on the way to the bottle: {e}")
-    ctx.note("ARRIVED", f"{err * 100:.1f} cm, {math.degrees(err_yaw):.1f} deg from the grasp pose")
-
-
-def navigate_to_staging(ctx: Ctx, grid, b, pose, reach, z):
-    """No clear curve from here (the bottle is around or across a table): let the robot's
-    navigation stack (Nav2) take it to a staging pose the curve CAN start from
-    (navigation/approach.py), then look back at the bottle. Returns True if the base moved."""
-    from water_bottle_robot.manipulation.base_path import plan_smooth_path
-    from water_bottle_robot.navigation.approach import choose_staging
-    from water_bottle_robot.perception.occupancy import grasp_pose_for
-    r = ctx.robot
-    goals = [g for g in (grasp_pose_for(b, math.radians(k * 15), reach[0]) for k in range(24)) if grid.free_footprint(*g)]
-    st = choose_staging(grid, goals, pose, lambda p: plan_smooth_path(grid, b, p, reach) is not None) if goals else None
-    if st is None:
-        ctx.note("NO_STAGING", "no clear spot to start the curve from that navigation can reach")
-        return False
-    ctx.note("NAVIGATE", st.describe())
-    yield from stow_for_driving(ctx)
-    ok, why = yield from ctx.wait(r.navigate_to(*st.pose))
-    p = r.base_pose()
-    c, s = math.cos(p[2]), math.sin(p[2])
-    r.look_at((c * (b[0] - p[0]) + s * (b[1] - p[1]), -s * (b[0] - p[0]) + c * (b[1] - p[1]), z))  # may be out of view
-    yield from ctx.settle(4.0)
-    moved = math.hypot(p[0] - pose[0], p[1] - pose[1])
-    off = math.hypot(p[0] - st.pose[0], p[1] - st.pose[1])
-    ctx.note("STAGED" if ok else "NAV_FAILED", f"{why or 'arrived'}: {off * 100:.0f} cm from the staging pose, moved {moved:.2f} m")
-    return ok or moved > 0.1
-
-
-def place_base_mapped(ctx: Ctx, v, grid):
-    """Plan a clear way to a grasp pose with the obstacle map (any side of a table): one smooth
-    curve if the robot drives by velocity and one is clear, else turn-drive-turn with at most
-    one waypoint (that also gets AROUND a table). Returns True if it drove, False if there's
-    no clear way (caller falls back)."""
-    from water_bottle_robot.manipulation.base_path import plan_smooth_path
-    from water_bottle_robot.perception.occupancy import plan_base_route
-    r, c, kin, lim = ctx.robot, ctx.cfg, ctx.cfg.kin, ctx.cfg.lim
-    yield from survey(ctx, v)
-    v = r.bottle() or v
-    grid = r.obstacle_map() or grid            # the survey's fresh map, if the robot has one by now
-    pose = r.base_pose()
-    b = to_odom(pose, v.position)
-    arms = [c.reach_arm] + [a for a in c.place_arms if a != c.reach_arm]
-    reach = [-(kin.gy0 - a + lim.grasp_depth) for a in arms]     # base center -> bottle along -y
-    if c.smooth_place and r.drives_velocity:
-        path = plan_smooth_path(grid, b, pose, reach)
-        if path is not None:
-            yield from drive_smooth(ctx, path)
-            return True
-        if c.nav_stage and getattr(r, "navigates", False):
-            if (yield from navigate_to_staging(ctx, grid, b, pose, reach, v.position[2])):
-                return True                      # place_base re-surveys and plans the curve from there
-        ctx.note("NO_PATH", "no clear smooth curve: trying turn-drive-turn")
-    route = plan_base_route(grid, b, pose, reach)
-    if route is None:
-        ctx.note("NO_ROUTE", "the obstacle map shows no clear spot to grasp from: going straight")
-        return False
-    wps, final = route
-    ctx.note("ROUTE", f"{len(wps)} waypoint(s) to ({final[0]:.2f}, {final[1]:.2f}), "
-                      f"heading {math.degrees(final[2]):.0f} deg")
-    yield from drive_route(ctx, wps, final)
-    return True
-
-
-def place_base(ctx: Ctx):
-    """Move the base so the bottle is on the arm's line with the arm needing ~reach_arm."""
-    r, c, kin, lim = ctx.robot, ctx.cfg, ctx.cfg.kin, ctx.cfg.lim
-    ctx.phase("PLACE_BASE")
-    v = yield from localize(ctx)
-    if v is None:
-        v = _remembered(ctx, "couldn't localize the bottle well enough to plan")
-    p = v.position
-    rho_for0 = lambda a: math.hypot(kin.gx, kin.gy0 - a + lim.grasp_depth)   # noqa: E731
-    in_band = rho_for0(c.reach_band[0]) <= math.hypot(p[0], p[1]) <= rho_for0(c.reach_band[1])
-    grid = r.obstacle_map() if c.use_map else None
-    if grid is not None:
-        for _ in range(3):                     # a drive can fall short (blocked, slipping): re-plan
-            if in_band:
-                break
-            drove = yield from place_base_mapped(ctx, v, grid)
-            v = yield from localize(ctx)
-            if v is None:
-                v = _remembered(ctx, "not seen after driving")
-            p = v.position
-            in_band = rho_for0(c.reach_band[0]) <= math.hypot(p[0], p[1]) <= rho_for0(c.reach_band[1])
-            if not drove:
-                break
-        if not in_band:
-            # the map has no clear spot: only drive straight at it if the map says that's clear
-            pose = r.base_pose()
-            b = to_odom(pose, p)
-            face = math.atan2(b[1] - pose[1], b[0] - pose[0])
-            reach = math.hypot(kin.gx, kin.gy0 - c.reach_arm + lim.grasp_depth)
-            goal = (b[0] - reach * math.cos(face), b[1] - reach * math.sin(face))
-            if not grid.free_path(pose, goal):
-                drive = math.hypot(p[0], p[1]) - reach
-                if not _straight_clear(ctx, p, drive):
-                    raise TaskFailed("no clear way to get next to the bottle (the obstacle map is blocked, "
-                                     "and the lidar doesn't show the straight way clear either)")
-                ctx.note("LIDAR_CLEAR", f"the head's map shows no route; the lidar shows the straight "
-                                        f"{drive:.2f} m to the bottle clear: driving straight")
-    rho = math.hypot(p[0], p[1])
-    # radius at which the bottle sits on the arm's line with arm = a
-    rho_for = lambda a: math.hypot(kin.gx, kin.gy0 - a + lim.grasp_depth)   # noqa: E731
-    lo, hi = rho_for(c.reach_band[0]), rho_for(c.reach_band[1])
-    if not (lo <= rho <= hi):
-        # no map: turn to face it, drive so it ends up at the preferred radius, (then turn below)
-        face = math.atan2(p[1], p[0])
-        drive = rho - rho_for(c.reach_arm)
-        ctx.note("DRIVE", f"bottle {rho:.2f} m away: face it ({math.degrees(face):+.0f} deg), drive {drive:+.2f} m")
-        yield from stow_for_driving(ctx)
-        r.turn_base(face, c.turn_speed)
-        yield from ctx.settle()
-        r.translate_base(drive, c.drive_speed)
-        yield from ctx.settle(30.0)
-        v = yield from localize(ctx)
-        if v is None:
-            v = _remembered(ctx, "not seen after driving")
-        p = v.position
-    turn = plan_turn(p[:2], kin)
-    if turn is None:
-        raise TaskFailed("bottle is on top of the robot?")
-    if abs(turn) > math.radians(1.0):
-        ctx.note("TURN", f"{math.degrees(turn):+.0f} deg to put it on the arm's line")
-        if abs(turn) > math.radians(10):
-            yield from stow_for_driving(ctx)          # an unfolded gripper sweeps a ~0.6 m circle
-        r.turn_base(turn, c.turn_speed)
-        yield from ctx.settle()
-    v = yield from localize(ctx)
-    if v is None:
-        v = _remembered(ctx, "not seen after turning")
-    return v
 
 
 def grasp_height(ctx: Ctx, v):
@@ -1457,12 +960,11 @@ def grasp_and_verify(ctx: Ctx, arm_grasp):
     r, c, lim = ctx.robot, ctx.cfg, ctx.cfg.lim
     senses = getattr(r, "senses_holding", True)
     ctx.phase("GRASP")
-    v0 = r.bottle()
     # the head looks at the bottle and holds still for the whole check
     ctx.track = False
     try:
-        if v0 is not None:
-            r.look_at(np.array(v0.position) + np.array([0.0, 0.0, c.verify_lift / 2]))
+        if ctx.lock is not None:
+            r.look_at(_base3(r, ctx.lock) + np.array([0.0, 0.0, c.verify_lift / 2]))
         r.set_gripper("closed")
         yield from ctx.wait(r.wait_gripper())
         yield from ctx.pause(0.3)
@@ -1525,7 +1027,7 @@ def back_off(ctx: Ctx):
 
 
 def pickup(robot, cfg: PickupConfig = PickupConfig(), res: Result = None):
-    """The whole task: search -> place the base -> reach -> grasp (+ retries) -> lift and pull in."""
+    """The whole task: SCAN -> FIX -> (PARK -> REACH -> GRASP) until held -> lift and pull in."""
     res = res if res is not None else Result()
     ctx = Ctx(robot, cfg, res)
     lim = cfg.lim
@@ -1536,27 +1038,44 @@ def pickup(robot, cfg: PickupConfig = PickupConfig(), res: Result = None):
     yield from stow_for_driving(ctx)          # travel pose first: not searching with the gripper at the floor
     if ctx.grip_empty_effort is None and robot.joint("arm") < 0.05:
         yield from close_empty(ctx)           # already stowed: still measure the empty close once
-    found = yield from search(ctx)
-    if not found:
-        res.ok, res.reason = False, "didn't find the bottle"
+    spot = yield from scan(ctx)
+    if spot is None:
+        where = "held out near the robot" if cfg.scenario == "handoff" else \
+            f"on a table ({cfg.table_top[0]:.2f}-{cfg.table_top[1]:.2f} m high) within {cfg.scan_range:.1f} m"
+        res.ok, res.reason = False, f"didn't find the bottle {where}"
         return res
+    ctx.phase("FIX")
+    if cfg.scenario == "table":
+        robot.clear_obstacle_map()            # map the table fresh while looking at the bottle
+    yield from fix(ctx, spot)
+    if cfg.scenario == "table":
+        grid = robot.obstacle_map()
+        if grid is not None:
+            ctx.edge, ctx.edge_depth = table_edge(grid, ctx.lock, robot.base_pose()[:2], cfg.edge_margin + 0.15)
+        if ctx.edge is not None:
+            ctx.note("EDGE", f"the table's edge {ctx.edge_depth * 100:.0f} cm in front of the bottle, facing "
+                             f"{math.degrees(math.atan2(ctx.edge[1], ctx.edge[0])):.0f} deg (odom)")
+        else:
+            ctx.note("EDGE", "no clear table edge on the map: taking it to face the robot")
     if cfg.stop_after == "search":
-        v = yield from localize(ctx)
-        res.ok, res.reason = v is not None, "stopped after search" + ("" if v is not None else " (not localized)")
-        if v is not None:
-            ctx.note("BOTTLE", f"at {np.round(v.position, 3).tolist()} (base frame), +-{max(v.sigma[:2]) * 100:.1f} cm")
+        v = _spot_view(ctx)
+        ctx.note("BOTTLE", f"at {np.round(v.position, 3).tolist()} (base frame)")
+        res.ok, res.reason = True, "stopped after search"
         return res
-    for attempt in range(1, cfg.attempts + 1):
+    grasps = parks = 0
+    while True:
         try:
-            ctx.ref_remembered = False
-            v = yield from place_base(ctx)
+            if parks >= cfg.parks:
+                raise TaskFailed(f"couldn't line up with the bottle ({parks} tries at parking)")
+            parks += 1
+            yield from (park(ctx) if cfg.scenario == "table" else park_simple(ctx))
             if cfg.stop_after == "place":
                 res.ok, res.reason = True, "stopped after placing the base"
                 return res
-            # the reach's reference: this estimate, taken with the arm still in
-            ctx.ref, ctx.ref_view, ctx.gripper_saw = _odom3(robot, v), v, False
-            z = grasp_height(ctx, v)
-            yield from prepare_arm(ctx, z - cfg.kin.gz0)
+            # the reach's reference: THE spot, with the arm still in
+            v = _spot_view(ctx)
+            ctx.ref, ctx.ref_view, ctx.gripper_saw = ctx.lock.copy(), v, False
+            yield from prepare_arm(ctx, grasp_height(ctx, v) - cfg.kin.gz0)
             arm = yield from reach(ctx, v)
             if cfg.stop_after == "reach":
                 ctx.phase("STOPPED", "at the grasp point, gripper open; pulling back without grasping")
@@ -1564,11 +1083,14 @@ def pickup(robot, cfg: PickupConfig = PickupConfig(), res: Result = None):
                 yield from stow_for_driving(ctx)
                 res.ok, res.reason = True, "stopped after the reach"
                 return res
+            grasps += 1
             ok, why = yield from grasp_and_verify(ctx, arm)
             if ok:
                 break
-            ctx.note("MISS", f"attempt {attempt}: {why}")
+            ctx.note("MISS", f"attempt {grasps}: {why}")
             yield from back_off(ctx)
+            if grasps >= cfg.attempts:
+                raise TaskFailed(f"no grasp after {grasps} attempts")
         except TaskFailed as e:
             ctx.note("FAIL", str(e))
             robot.set_gripper("open")
@@ -1577,23 +1099,11 @@ def pickup(robot, cfg: PickupConfig = PickupConfig(), res: Result = None):
             res.ok, res.reason = False, str(e)
             return res
         except BottleLost as e:
-            ctx.note("REPLAN", f"attempt {attempt}: {e}")
+            # the bottle hasn't moved: only the line-up was off. Arm in, park again from the
+            # (refined) spot
+            ctx.note("REPARK", f"{e}")
             robot.move("arm", 0.0, lim.arm_speed)
-            ctx.track = True
             yield from ctx.settle()
-            if robot.bottle() is None and ctx.lock is not None:
-                yield from ctx.pause(2.0)            # the head on its last known spot: see it again there
-            if robot.bottle() is None:
-                found = yield from search(ctx)
-                if not found:
-                    res.ok, res.reason = False, "lost the bottle and couldn't find it again"
-                    return res
-    else:
-        res.ok, res.reason = False, f"no grasp after {cfg.attempts} attempts"
-        robot.set_gripper("open")
-        robot.move("arm", 0.0, lim.arm_speed)
-        yield from ctx.settle()
-        return res
     # got it
     if cfg.scenario == "handoff":
         ctx.phase("TAKE")

@@ -11,9 +11,10 @@ robot, and the task (manipulation/pickup_task.py) only sees the fused estimate.
     # perfect detector + pixel noise (checks the task logic alone)
     python3 -m water_bottle_robot.sim.pickup_sim --trials 20 --detector oracle
 
-Each trial randomizes where the table is (any direction, 1-2 m away, turned any
-way), where the bottle stands on it, and the robot's starting heading, so the
-robot has to search, drive, and line up every time.
+Each trial randomizes the table (1-1.8 m away, 0.6-0.8 m high, turned up to
++-17 deg), where the bottle stands along its near edge (5-18 cm in), and the
+robot's heading (any: the table may be behind it): the pickup's assumptions
+(manipulation/pickup_task.py), varied over their whole range.
 """
 import argparse
 import json
@@ -51,18 +52,19 @@ class Trial:
 
 
 def random_trial(rng: random.Random, seed, look, head_detector, gripper_detector="", depth="opaque",
-                 senses_holding=True, any_side=False):
+                 senses_holding=True):
+    table_dir = rng.uniform(-math.pi, math.pi)
     return Trial(look=look, head_detector=head_detector, gripper_detector=gripper_detector,
-                 senses_holding=senses_holding, bottle_side=rng.randrange(4) if any_side else 0,
-                 table_dist=rng.uniform(1.0, 2.0), table_dir=rng.uniform(-math.pi, math.pi),
-                 table_yaw=rng.uniform(-0.5, 0.5), bottle_edge=rng.uniform(0.08, 0.18),
-                 bottle_slide=rng.uniform(-0.2, 0.2), table_height=rng.uniform(0.6, 0.8),
+                 senses_holding=senses_holding,
+                 table_dist=rng.uniform(1.0, 1.8), table_dir=table_dir,
+                 table_yaw=rng.uniform(-0.3, 0.3), bottle_edge=rng.uniform(0.05, 0.18),
+                 bottle_slide=rng.uniform(-0.3, 0.3), table_height=rng.uniform(0.6, 0.8),
                  start_yaw=rng.uniform(-math.pi, math.pi), depth=depth, seed=seed)
 
 
 def scene_for(t: Trial):
     from water_bottle_robot.sim.pickup_scene import PickupScene, TableSpec
-    size = (0.8, 0.5)
+    size = (0.6, 1.0)                    # depth x the near edge's length (a small desk)
     c = (t.table_dist * math.cos(t.table_dir), t.table_dist * math.sin(t.table_dir))
     # the table's edge facing the robot: turn the table so its -x side faces the robot (+ table_yaw);
     # bottle_side picks which edge the bottle is at (0 = that near edge, 2 = the far one, 1/3 = the ends)
@@ -206,7 +208,7 @@ def run_trial(t: Trial, video=None, verbose=False, cfg=None):
     if video:
         _plot_trace(trace, os.path.splitext(video)[0] + "_motion.png")
     out = {"passed": all(checks.values()), "checks": checks, "reason": res.reason, "sim_time": round(d.time, 1),
-           "wall_s": round(time.time() - wall0, 1), "attempts": sum(1 for n, _ in res.log if n in ("MISS", "REPLAN")) + 1,
+           "wall_s": round(time.time() - wall0, 1), "attempts": sum(1 for n, _ in res.log if n in ("MISS", "REPARK")) + 1,
            "table_hits": sorted(hits), "log": res.log, "trial": asdict(t)}
     if verbose:
         print(json.dumps({k: out[k] for k in ("passed", "checks", "reason", "sim_time", "wall_s", "attempts", "table_hits")}))
@@ -331,7 +333,6 @@ def main(argv=None):
     ap.add_argument("--detector", default="aruco:10@0.05", help="head camera detector spec (or 'oracle')")
     ap.add_argument("--gripper-detector", default="", help="gripper camera detector spec (default: same)")
     ap.add_argument("--depth", default="opaque", choices=["opaque", "clear"])
-    ap.add_argument("--any-side", action="store_true", help="table: the bottle at any edge (incl. the far side)")
     ap.add_argument("--no-holding-sense", action="store_true",
                     help="like our real gripper: the grasp is checked by vision only")
     ap.add_argument("--trials", type=int, default=0)
@@ -344,7 +345,7 @@ def main(argv=None):
         results = []
         for i in range(args.trials):
             t = random_trial(rng, args.seed * 1000 + i, args.look, args.detector, args.gripper_detector, args.depth,
-                             not args.no_holding_sense, args.any_side)
+                             not args.no_holding_sense)
             r = run_trial(t)
             results.append(r)
             bad = [k for k, v in r["checks"].items() if not v]
@@ -357,7 +358,7 @@ def main(argv=None):
         print(f"\n{n}/{len(results)} passed  (details: {args.out})")
         return 0 if n == len(results) else 1
     t = random_trial(random.Random(args.seed), args.seed, args.look, args.detector, args.gripper_detector, args.depth,
-                     not args.no_holding_sense, args.any_side)
+                     not args.no_holding_sense)
     r = run_trial(t, video=args.video, verbose=True)
     return 0 if r["passed"] else 1
 

@@ -4,7 +4,7 @@ The whole water-bottle trip, one stage after another:
 
   1. remember where the robot starts (map pose, from AMCL)
   2. PICKUP   find the bottle (on a table, or held out by a person) and grab it, ending in the
-              travel pose                          -> pickup_ros --scenario table|handoff --no-nav
+              travel pose                          -> pickup_ros --scenario table|handoff
   3. FOUNTAIN drive there with the bottle (Nav2 + our avoidance, then the finish step into the
               nook), stay --wait s (standing in for filling it), and drive back to the start
                                                    -> go_to_fountain --no-stow --wait 5 --return-to ...
@@ -56,7 +56,7 @@ def start_pose(timeout=15.0):
 
 def commands(args, start):
     """The stages: (name, what moves, command)."""
-    pick = ["ros2", "run", "water_bottle_robot", "pickup_ros", "--scenario", args.scenario, "--no-nav",
+    pick = ["ros2", "run", "water_bottle_robot", "pickup_ros", "--scenario", args.scenario,
             "--speed", str(args.speed)]
     if not args.loose_grasp:
         pick.append("--strict-grasp")               # don't drive to the fountain if the grasp is unconfirmed
