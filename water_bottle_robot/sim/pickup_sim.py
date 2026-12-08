@@ -35,6 +35,7 @@ class Trial:
     look: str = "clear,tag"
     head_detector: str = "aruco:10@0.05"
     gripper_detector: str = ""           # "" = same as head
+    head_markers: bool = False           # the head's image also read with the gripper's (marker) detector
     table_dist: float = 1.4              # m from the robot to the table's center
     table_dir: float = 0.0               # rad, direction of the table from the robot
     table_yaw: float = 0.0               # rad, how the table is turned
@@ -116,7 +117,8 @@ def run_trial(t: Trial, video=None, verbose=False, cfg=None):
     # detectors FIRST (they crash if loaded after MuJoCo's EGL renderer)
     hd = _detector(t.head_detector, sc.bottle.radius, sc)
     gd = _detector(t.gripper_detector or t.head_detector, sc.bottle.radius, sc)
-    for det in (hd, gd):
+    hm = _detector(t.gripper_detector or t.head_detector, sc.bottle.radius, sc) if t.head_markers else None
+    for det in (hd, gd) + ((hm,) if hm is not None else ()):
         if det != "oracle":
             det.detect(np.zeros((480, 640, 3), np.uint8))
     m, info = build_pickup_model(sc)
@@ -133,6 +135,9 @@ def run_trial(t: Trial, video=None, verbose=False, cfg=None):
                           "up_shift": _feature_shift(t.head_detector, sc)}),
             CameraSpec(**{**GRIPPER, "detector": gd, "oracle_miss": t.oracle_miss,
                           "up_shift": _feature_shift(t.gripper_detector or t.head_detector, sc)})]
+    if hm is not None:
+        cams.append(CameraSpec(**{**HEAD, "name": "head_markers", "depth": False, "detector": hm,
+                                  "up_shift": _feature_shift(t.gripper_detector or t.head_detector, sc)}))
     robot = SimStretch(m, d, info["bottle_geoms"], cams, diameter=2 * sc.bottle.radius, rng=rng,
                        tracker_cfg=TrackerConfig(q=0.01), depth_mode=t.depth,
                        senses_holding=t.senses_holding, use_map=t.use_map)
@@ -303,13 +308,19 @@ def _video_frame(writer, r, m, d, robot, res):
     frame = r.render()[:, :, ::-1].copy()
     # camera insets: what the robot sees, with its detections
     y = 10
+    # the head's marker stream reads the head's own image: its detections go on the head's inset (cyan)
+    hm = next((c for c in robot.cameras if c.spec.name == "head_markers"), None)
     for c in robot.cameras:
-        if c.last_bgr is None:
+        if c.last_bgr is None or c is hm:
             continue
         img = c.last_bgr.copy()
         if c.last is not None:
             x1, y1, x2, y2 = (int(v) for v in c.last.box_raw)
             cv2.rectangle(img, (x1, y1), (x2, y2), (0, 0, 255), 3)
+        if c.spec.name == "head" and hm is not None and hm.last is not None:
+            x1, y1, x2, y2 = (int(v) for v in hm.last.box_raw)
+            cv2.rectangle(img, (x1 - 6, y1 - 6), (x2 + 6, y2 + 6), (255, 255, 0), 3)
+            cv2.putText(img, "markers", (x1 - 6, max(20, y1 - 14)), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 0), 2)
         img = np.ascontiguousarray(np.rot90(img, c.view_k))
         h = 200 if c.spec.name == "gripper" else 260
         img = cv2.resize(img, (int(img.shape[1] * h / img.shape[0]), h))
@@ -335,6 +346,8 @@ def main(argv=None):
     ap.add_argument("--depth", default="opaque", choices=["opaque", "clear"])
     ap.add_argument("--no-holding-sense", action="store_true",
                     help="like our real gripper: the grasp is checked by vision only")
+    ap.add_argument("--head-markers", action="store_true",
+                    help="the head's image is also read with the gripper detector (marker confirmation)")
     ap.add_argument("--trials", type=int, default=0)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--video")
@@ -346,6 +359,7 @@ def main(argv=None):
         for i in range(args.trials):
             t = random_trial(rng, args.seed * 1000 + i, args.look, args.detector, args.gripper_detector, args.depth,
                              not args.no_holding_sense)
+            t.head_markers = args.head_markers
             r = run_trial(t)
             results.append(r)
             bad = [k for k, v in r["checks"].items() if not v]
@@ -359,6 +373,7 @@ def main(argv=None):
         return 0 if n == len(results) else 1
     t = random_trial(random.Random(args.seed), args.seed, args.look, args.detector, args.gripper_detector, args.depth,
                      not args.no_holding_sense)
+    t.head_markers = args.head_markers
     r = run_trial(t, video=args.video, verbose=True)
     return 0 if r["passed"] else 1
 

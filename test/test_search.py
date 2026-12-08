@@ -261,3 +261,59 @@ def test_the_robots_own_gripper_is_never_the_bottle():
     r.extra = [(gripper, 1)]
     spot, _, res = _scan(r)
     assert spot is not None and np.linalg.norm(spot[:2] - np.array(_at(150)[:2])) < 0.03, res.log
+
+
+class MarkerEyes(Extra):
+    """The head also reads the bottle's markers (head_markers): every `marker_every`-th frame the
+    real bottle is in view and within `marker_range` m. The `extra` points (green things) never
+    have markers."""
+    marker_every, marker_range = 3, 1.2
+
+    def marker_cameras(self):
+        return ("head_markers", "gripper")
+
+    def camera_points(self, camera, since):
+        if camera == "head_markers":
+            return [z for t, z in getattr(self, "mmeas", []) if t > since]
+        return super().camera_points(camera, since)
+
+    def _update_seen(self):
+        before = self.seen_t.get("head")
+        super()._update_seen()
+        pb = self.to_base(self.bottle_w)
+        if self.seen_t.get("head") != before and np.hypot(pb[0], pb[1]) < self.marker_range:
+            self._m = getattr(self, "_m", 0) + 1
+            if self._m % self.marker_every == 0:
+                self.mmeas = getattr(self, "mmeas", []) + [(self.t, pb.copy())]
+
+
+def test_markers_pick_the_bottle_over_a_closer_green_thing():
+    # a green blob 0.8 m away, on every frame (like the stowed gripper on robot 3061), and the real
+    # bottle 1.1 m away, seen less often: the markers decide
+    b = _at(-60, dist=1.1)
+    r = MarkerEyes(b)
+    r.extra = [(np.array(_at(60, dist=0.8)), 1)]
+    spot, _, res = _scan(r)
+    assert spot is not None, res.log
+    assert np.linalg.norm(spot[:2] - np.array(b[:2])) < 0.05, res.log
+    assert any(n == "UNCONFIRMED" for n, _ in res.log), res.log
+    assert any(n == "FOUND" and "markers confirm" in s for n, s in res.log), res.log
+
+
+def test_a_bottle_whose_markers_cant_be_read_is_still_found():
+    # nothing else around: no markers on the only spot (side-on, glare) doesn't lose the bottle
+    b = _at(30, dist=1.0)
+    r = MarkerEyes(b)
+    r.marker_every = 10 ** 9
+    spot, _, res = _scan(r)
+    assert spot is not None and np.linalg.norm(spot[:2] - np.array(b[:2])) < 0.05, res.log
+    assert any(n == "FOUND" and "NO markers" in s for n, s in res.log), res.log
+
+
+def test_a_far_bottle_needs_no_marker_look():
+    b = _at(-30, dist=2.0)
+    r = MarkerEyes(b)
+    spot, t, res = _scan(r)
+    assert spot is not None and np.linalg.norm(spot[:2] - np.array(b[:2])) < 0.05, res.log
+    assert any(n == "FOUND" and "too far" in s for n, s in res.log), res.log
+    assert not any(n == "UNCONFIRMED" for n, _ in res.log)

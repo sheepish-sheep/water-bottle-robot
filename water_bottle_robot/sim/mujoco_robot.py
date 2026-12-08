@@ -236,6 +236,10 @@ class SimStretch(PickupRobot):
     def now(self):
         return float(self.d.time)
 
+    def marker_cameras(self):
+        from water_bottle_robot.perception.detection import ArucoDetector
+        return tuple(c.spec.name for c in self.cameras if isinstance(c.spec.detector, ArucoDetector))
+
     def camera_points(self, camera, since):
         x, y, yaw = self.base_pose()
         c, s_ = math.cos(yaw), math.sin(yaw)

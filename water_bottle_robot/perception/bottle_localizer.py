@@ -30,7 +30,9 @@ Service
                            took it for the bottle and never measured the real one behind it. Off by
                            default; pickup_ros turns it on while the gripper is empty.
 
-Parameters (per camera: head.* and gripper.*)
+Parameters (per camera: head.*, gripper.* and head_markers.*; head_markers reads the HEAD's image for the
+bottle's ArUco markers, on only when head_markers.detector is set: the bottle file sets it when the
+head tracks the band and the bottle has markers)
   <cam>.enabled            true
   <cam>.image_topic        /camera/color/image_raw | /gripper_camera/color/image_rect_raw
   <cam>.info_topic         /camera/color/camera_info | /gripper_camera/color/camera_info
@@ -68,11 +70,15 @@ DEFAULTS = {
                  depth_topic="/camera/aligned_depth_to_color/image_raw", max_rate=30.0),
     "gripper": dict(image_topic="/gripper_camera/color/image_rect_raw", info_topic="/gripper_camera/color/camera_info",
                     depth_topic="", max_rate=30.0),
+    # the head's image again, read for the bottle's ArUco markers (confirms a band sighting up close)
+    "head_markers": dict(image_topic="/camera/color/image_raw", info_topic="/camera/color/camera_info",
+                         depth_topic="", max_rate=10.0),
 }
 SIM_TOPICS = {
     # the sim's head depth isn't aligned to its color image: don't use it
     "head": dict(image_topic="/camera/color/image_raw", info_topic="/camera/color/camera_info", depth_topic=""),
     "gripper": dict(image_topic="/gripper_camera/image_raw", info_topic="/gripper_camera/camera_info", depth_topic=""),
+    "head_markers": dict(image_topic="/camera/color/image_raw", info_topic="/camera/color/camera_info", depth_topic=""),
 }
 
 
@@ -261,10 +267,13 @@ def main(argv=None):
             self.tf_buffer = tf2_ros.Buffer()
             self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
             self.workers = []
-            for cam in ("head", "gripper"):
+            for cam in ("head", "gripper", "head_markers"):
                 base = {**DEFAULTS[cam], **(SIM_TOPICS[cam] if sim else {})}
                 cfg = {k: p(f"{cam}.{k}", v).value for k, v in base.items()}
-                cfg["detector"] = p(f"{cam}.detector", prof.get(f"{cam}.detector", "yolo:yolo11n.pt@320")).value
+                default = "" if cam == "head_markers" else "yolo:yolo11n.pt@320"
+                cfg["detector"] = p(f"{cam}.detector", prof.get(f"{cam}.detector", default)).value
+                if not cfg["detector"]:
+                    continue                         # head_markers: only with a bottle file that has markers
                 # height of the detected feature above the bottle's bottom (m); -1 = the whole bottle
                 # (YOLO box, collar/coaster markers already point at its middle)
                 cfg["feature_height"] = p(f"{cam}.feature_height", prof.get(f"{cam}.feature_height", -1.0)).value
@@ -403,7 +412,8 @@ def main(argv=None):
             cams = {w.name: {"fps": round(w.fps, 1), "detect_ms": round(w.ms, 1),
                              "method": (w.pipeline.last_box is not None),
                              "cands": getattr(w, "cands", 0), "skips": dict(getattr(w, "skips", {})),
-                             "frame_age": None if w.frame_t is None else round(time.time() - w.frame_t, 2)}
+                             "frame_age": None if w.frame_t is None else round(time.time() - w.frame_t, 2),
+                             "detector": w.cfg["detector"]}
                     for w in self.workers}
             for w in self.workers:
                 lm = getattr(w, "last_meas", None)

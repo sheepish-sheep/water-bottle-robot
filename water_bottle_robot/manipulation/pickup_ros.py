@@ -206,6 +206,11 @@ class RosPickupRobot(RosRobot, PickupRobot):
             with self._lock:
                 self.grid = None            # the old copy is stale; the localizer republishes every second
 
+    def marker_cameras(self):
+        with self._lock:
+            cams = (self.state or {}).get("cameras") or {}
+        return tuple(k for k, v in cams.items() if str(v.get("detector", "")).startswith("aruco"))
+
     def camera_frame_age(self, camera):
         with self._lock:
             st, st_t = self.state, self.state_t

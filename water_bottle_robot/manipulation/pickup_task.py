@@ -83,6 +83,11 @@ class PickupConfig:
     found_hits: int = 6                          # this many agreeing: the bottle (stop scanning)
     min_hits: int = 3                            # after a whole sweep, the best spot needs at least this many
     fix_time: float = 1.0                        # s looking straight at it (also maps the table under it)
+    # marker confirmation (when the head also reads the bottle's ArUco markers: robot.marker_cameras())
+    confirm_range: float = 1.2                   # m: within this the head can read the markers (1.8 cm ones:
+                                                 # ~17 px at 1 m, too few pixels much past 1.2 m)
+    confirm_time: float = 2.0                    # s: a centred look for markers on a spot that has none yet
+    marker_hits: int = 2                         # marker sightings near a spot: it's the bottle
     # PARK
     reach_arm: float = 0.30                      # m: arm extension we park for (0.155..0.48)...
     park_arms: tuple = (0.30, 0.34, 0.26, 0.38)  # ...or these, in order, if that pose isn't clear
@@ -160,6 +165,7 @@ class Ctx:
         self.gripper_saw = False   # the gripper camera saw it during this reach
         self.holding = False       # the bottle is in the gripper (travel pose goes higher, stays open)
         self.grip_empty_effort = None   # gripper effort closed on nothing, this run (grasp check)
+        self.marker_pts = []       # odom: marker sightings (either camera) during the scan
 
     def phase(self, name, note=""):
         self.res.phase = name
@@ -325,18 +331,22 @@ def _plausible(c, p, r=None):
         and not on_robot(p) and (r is None or not on_arm(r, c.kin, p))
 
 
-def _collect(ctx, since, into):
+def _collect(ctx, since, into, markers=None):
     """Add both cameras' own plausible measurements since `since` (now()) to `into`, in odom. The
     base holds still while they're taken (camera_points are in the current base frame). The
     gripper camera counts too: in the travel pose it looks out to the arm's side (robot 3061 saw
     the bottle with it during the sweep), and after parking it sees the bottle the stowed gripper
     hides from the head. Its own detections are never the gripper itself (no on_arm check)."""
     r, c = ctx.robot, ctx.cfg
-    for cam in ("head", "gripper"):
+    sure = r.marker_cameras()
+    for cam in ("head", "gripper", "head_markers"):
         for p in r.camera_points(cam, since):
             p = np.asarray(p, float)
             if _plausible(c, p, r if cam == "head" else None):
-                into.append(_odom3p(r, p))
+                o = _odom3p(r, p)
+                into.append(o)
+                if markers is not None and cam in sure:
+                    markers.append(o)
 
 
 def _densest(pts, dist):
@@ -406,9 +416,35 @@ def _look(ctx, since, pts, base, stretch, enough=None):
             seen = len(new)
             deadline = min(max(deadline, t + base), stretch)
     new = []
-    _collect(ctx, since, new)
+    _collect(ctx, since, new, ctx.marker_pts)
     pts.extend(new)
     return new, t
+
+
+def _markers_near(ctx, spot):
+    return sum(1 for p in ctx.marker_pts if np.linalg.norm(p - spot) < 2 * ctx.cfg.agree_dist)
+
+
+def _confirm(ctx, spot, pts):
+    """Is this spot the bottle by its markers? 'markers' (seen on it), 'far' (too far for the head
+    to read them: the gripper camera checks it up close), 'n/a' (the head doesn't read markers), or
+    'none' (close enough, a centred look, and still no marker on it: likely something else green,
+    e.g. robot 3061's own gripper on 2026-12-08)."""
+    r, c = ctx.robot, ctx.cfg
+    if not any(cam.startswith("head") for cam in r.marker_cameras()):
+        return "n/a"
+    if _markers_near(ctx, spot) >= c.marker_hits:
+        return "markers"
+    if np.hypot(*_base3(r, spot)[:2]) > c.confirm_range:
+        return "far"
+    r.look_at(_base3(r, spot), c.saccade_speed)
+    yield from _head_still(ctx)
+    yield from _look(ctx, r.now(), pts, c.confirm_time, c.confirm_time)
+    return "markers" if _markers_near(ctx, spot) >= c.marker_hits else "none"
+
+
+_CONFIRM_NOTE = {"markers": ": its markers confirm it", "n/a": "",
+                 "far": " (too far for the head to read its markers: the gripper camera checks it up close)"}
 
 
 def _check_spot(ctx, spot, pts):
@@ -431,7 +467,12 @@ def scan(ctx: Ctx):
     every candidate spot gets a centred look. It stops early on a strong look (found_hits in
     one look, at least found_hits per look_dwell: the bottle on about half the frames), and after
     the sweep it takes a spot seen found_hits times with nothing else close (half as many or
-    fewer) without looking again. Otherwise the candidates are
+    fewer) without looking again.
+
+    Markers: when the head also reads the bottle's ArUco markers (robot.marker_cameras()), a spot
+    within confirm_range must show them before it's taken (a centred look if it has none yet).
+    A close spot without markers isn't dropped: it's only taken if nothing better turns up. Far
+    spots go ahead (the gripper camera reads the markers up close). Otherwise the candidates are
     compared, not judged alone: the one seen on the most frames in its centred look wins (a far
     bottle seen now and then still wins when there's nothing better; something that flickers
     loses to the real bottle)."""
@@ -439,6 +480,18 @@ def scan(ctx: Ctx):
     ctx.phase("SCAN", f"one sweep all the way round ({len(c.scan_pans)} views, tilt {c.scan_tilt:.2f})")
     ctx.track = False
     pts, n = [], 0
+    ctx.marker_pts = []
+    weak = []                                    # close spots with no markers on them: only if nothing else
+
+    def unweak(ps):
+        return [p for p in ps if all(np.linalg.norm(p - w) >= 2 * c.agree_dist for w, _ in weak)]
+
+    def no_markers(spot, m):
+        weak.append((spot, m))
+        ctx.note("UNCONFIRMED", f"spot {np.round(spot, 2).tolist()} (odom), {m} views: no markers on it in a "
+                                f"{c.confirm_time:.0f} s look from {np.hypot(*_base3(r, spot)[:2]):.1f} m; "
+                                "looking for something better")
+
     passes = (((c.scan_tilt,), c.scan_pans, c.look_dwell), (c.rescan_tilts, c.rescan_pans, c.rescan_dwell))
     try:
         for k, (tilts, pans, dwell) in enumerate(passes):
@@ -455,31 +508,51 @@ def scan(ctx: Ctx):
                     yield from _head_still(ctx)
                     t0 = r.now()                 # frames from here on: the head is still
                     new, t = yield from _look(ctx, t0, pts, dwell, max(dwell, c.look_stretch), c.found_hits)
-                    spot, m = _densest(new, c.agree_dist)
+                    spot, m = _densest(unweak(new), c.agree_dist)
                     if m >= c.found_hits and m / t >= c.found_hits / dwell:   # strong: on most frames
-                        ctx.note("FOUND", f"at {np.round(spot, 2).tolist()} (odom): {m} views in one look")
-                        return spot
-            cands = _spots(pts, c.agree_dist, c.check_spots)
+                        ok = yield from _confirm(ctx, spot, pts)
+                        if ok != "none":
+                            ctx.note("FOUND", f"at {np.round(spot, 2).tolist()} (odom): {m} views in one look"
+                                              + _CONFIRM_NOTE[ok])
+                            return spot
+                        no_markers(spot, m)
+            cands = _spots(unweak(pts), c.agree_dist, c.check_spots)
             if cands and cands[0][1] >= c.found_hits and (len(cands) == 1 or cands[1][1] * 2 <= cands[0][1]):
                 # seen plenty in the sweep and nothing else comes close: no need to look again
                 spot, m = cands[0]
-                ctx.note("FOUND", f"at {np.round(spot, 2).tolist()} (odom): {m} views in the sweep"
-                                  + (f", the next spot only {cands[1][1]}" if len(cands) > 1 else ""))
-                return spot
+                ok = yield from _confirm(ctx, spot, pts)
+                if ok != "none":
+                    ctx.note("FOUND", f"at {np.round(spot, 2).tolist()} (odom): {m} views in the sweep"
+                                      + (f", the next spot only {cands[1][1]}" if len(cands) > 1 else "")
+                                      + _CONFIRM_NOTE[ok])
+                    return spot
+                no_markers(spot, m)
+                cands = _spots(unweak(pts), c.agree_dist, c.check_spots)
             best = None
             for spot, m in cands:
                 spot, n, t = yield from _check_spot(ctx, spot, pts)
                 rate = n / max(t, 1e-3)
                 ctx.note("CHECK", f"spot {np.round(spot, 2).tolist()} (odom): {m} views in the sweep, "
                                   f"{n} in a {t:.1f} s centred look")
-                if n >= c.min_hits and (best is None or rate > best[1]):
-                    best = (spot, rate, n)
+                if n < c.min_hits or (best is not None and rate <= best[1]):
+                    continue
+                ok = yield from _confirm(ctx, spot, pts)
+                if ok == "none":
+                    no_markers(spot, n)
+                    continue
+                best = (spot, rate, n, ok)
             if best is not None:
                 ctx.note("FOUND", f"at {np.round(best[0], 2).tolist()} (odom): {best[2]} views in a centred look"
-                                  f" ({best[1]:.1f}/s, the best of the candidates)")
+                                  f" ({best[1]:.1f}/s, the best of the candidates)" + _CONFIRM_NOTE[best[3]])
                 return best[0]
-            n = max([m for _, m in _spots(pts, c.agree_dist, 1)] or [0])
-        ctx.note("NOT_FOUND", f"{len(pts)} head views at a plausible height, the best spot only {n}")
+            n = max([m for _, m in _spots(unweak(pts), c.agree_dist, 1)] or [0])
+        if weak:
+            # never drop a real bottle whose markers the head just couldn't read: the best of them
+            spot, m = max(weak, key=lambda w: w[1])
+            ctx.note("FOUND", f"at {np.round(spot, 2).tolist()} (odom): {m} views, NO markers seen on it "
+                              "(nothing better anywhere): going on the band alone")
+            return spot
+        ctx.note("NOT_FOUND", f"{len(pts)} views at a plausible height, the best spot only {n}")
         return None
     finally:
         ctx.track = True
