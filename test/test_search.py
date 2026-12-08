@@ -243,8 +243,11 @@ def test_a_bottle_caught_on_only_a_few_frames_gets_a_longer_look():
     r.every = 10
     spot, t, res = _scan(r)
     assert spot is not None, res.log
-    checks = [s for n, s in res.log if n == "CHECK"]
-    assert checks and any(" s centred look" in s for s in checks)
+    # seen on enough frames over the sweep, and nothing else: taken from the sweep (no centred
+    # look, no second sweep)
+    names = [n for n, _ in res.log]
+    assert any(n == "FOUND" and "views in the sweep" in s for n, s in res.log), res.log
+    assert "CHECK" not in names and "RESCAN" not in names
 
 
 def test_the_robots_own_gripper_is_never_the_bottle():

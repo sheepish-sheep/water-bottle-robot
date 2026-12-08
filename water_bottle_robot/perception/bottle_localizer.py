@@ -24,6 +24,11 @@ Publishes
 Service
   /bottle/reset            std_srvs/Trigger: forget the bottle
   /bottle/clear_map        std_srvs/Trigger: start the obstacle map over (pickup_ros: before each survey)
+  /bottle/gripper_empty    std_srvs/SetBool: while true, the head ignores detections at the robot's own
+                           gripper (link_grasp_center): the stowed gripper sits on the arm's line, right
+                           where the head looks for a bottle beside the table, and on robot 3061 the head
+                           took it for the bottle and never measured the real one behind it. Off by
+                           default; pickup_ros turns it on while the gripper is empty.
 
 Parameters (per camera: head.* and gripper.*)
   <cam>.enabled            true
@@ -103,7 +108,7 @@ def main(argv=None):
     from rclpy.qos import QoSProfile, ReliabilityPolicy
     from sensor_msgs.msg import CameraInfo, Image
     from std_msgs.msg import String
-    from std_srvs.srv import Trigger
+    from std_srvs.srv import SetBool, Trigger
 
     from water_bottle_robot.perception.detection import make_detector
 
@@ -115,6 +120,7 @@ def main(argv=None):
             self.pipeline = CameraPipeline(name, make_detector(cfg["detector"], node.diameter / 2), node.diameter,
                                            up_shift=shift)
             self.K, self.latest, self.latest_depth = None, None, None
+            self.frame_t = None                 # time.time() of the last image received (stall check)
             self.cv = threading.Condition()
             self.fps, self.ms, self._times = 0.0, 0.0, []
             # RELIABLE on the robot: a 1280x720 frame is split into hundreds of packets, and best-effort
@@ -133,6 +139,7 @@ def main(argv=None):
             self.K = Intrinsics.from_camera_info(msg)
 
         def on_image(self, msg):
+            self.frame_t = time.time()
             with self.cv:
                 self.latest = msg
                 self.cv.notify()
@@ -192,6 +199,11 @@ def main(argv=None):
                 if n.on_robot(zf):       # the head looking down sees its own base, mast, status light
                     self.skips["robot"] = self.skips.get("robot", 0) + 1
                     n.get_logger().info(f"{self.name}: skipped a detection on the robot itself",
+                                        throttle_duration_sec=2.0)
+                    return False
+                if self.name == "head" and n.at_gripper(zf):
+                    self.skips["gripper"] = self.skips.get("gripper", 0) + 1
+                    n.get_logger().info(f"{self.name}: skipped a detection at the (empty) gripper",
                                         throttle_duration_sec=2.0)
                     return False
                 if not n.height_range[0] <= zf[2] <= n.height_range[1]:   # under the floor / too high
@@ -269,6 +281,8 @@ def main(argv=None):
             self.pub_est = self.create_publisher(PoseWithCovarianceStamped, "/bottle/estimate", 10)
             self.create_service(Trigger, "/bottle/reset", self.on_reset)
             self.create_service(Trigger, "/bottle/clear_map", self.on_clear_map)
+            self.gripper_empty = False
+            self.create_service(SetBool, "/bottle/gripper_empty", self.on_gripper_empty)
             self.create_timer(0.1, self.publish)
             self._checked_frame = False
             self._t_start = time.time()
@@ -291,6 +305,25 @@ def main(argv=None):
             x0, x1, y0, y1 = FOOTPRINT
             m = 0.05
             return x0 - m <= x <= x1 + m and y0 - m <= y <= y1 + m
+
+        GRIPPER_R, GRIPPER_DZ = 0.06, 0.10   # m: the false sighting was 1.6 cm from the grasp point;
+                                             # the reach stops 8 cm short of the bottle
+
+        def at_gripper(self, z):
+            """Is the point (fixed frame) at the robot's own gripper, while the gripper is empty?"""
+            if not self.gripper_empty:
+                return False
+            try:
+                g = self.tf_buffer.lookup_transform(self.fixed_frame, "link_grasp_center",
+                                                    rclpy.time.Time()).transform.translation
+            except Exception:
+                return False
+            return math.hypot(z[0] - g.x, z[1] - g.y) <= self.GRIPPER_R and abs(z[2] - g.z) <= self.GRIPPER_DZ
+
+        def on_gripper_empty(self, req, resp):
+            self.gripper_empty = bool(req.data)
+            resp.success, resp.message = True, f"gripper_empty={self.gripper_empty}"
+            return resp
 
         def add_to_map(self, depth, K, R, t):
             """Head depth -> obstacles, minus the bottle and the robot (its base and arm, from TF)."""
@@ -369,7 +402,8 @@ def main(argv=None):
             # cands: detections in the last frame; skips: candidates dropped so far, by reason
             cams = {w.name: {"fps": round(w.fps, 1), "detect_ms": round(w.ms, 1),
                              "method": (w.pipeline.last_box is not None),
-                             "cands": getattr(w, "cands", 0), "skips": dict(getattr(w, "skips", {}))}
+                             "cands": getattr(w, "cands", 0), "skips": dict(getattr(w, "skips", {})),
+                             "frame_age": None if w.frame_t is None else round(time.time() - w.frame_t, 2)}
                     for w in self.workers}
             for w in self.workers:
                 lm = getattr(w, "last_meas", None)

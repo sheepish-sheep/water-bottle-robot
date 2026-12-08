@@ -70,6 +70,8 @@ class RosPickupRobot(RosRobot, PickupRobot):
         self.node.create_subscription(OccupancyGrid, "/bottle/obstacles", self.on_map, 1)
         self.reset_client = self.node.create_client(Trigger, "/bottle/reset")
         self.clear_map_client = self.node.create_client(Trigger, "/bottle/clear_map")
+        from std_srvs.srv import SetBool
+        self.gripper_empty_client = self.node.create_client(SetBool, "/bottle/gripper_empty")
 
     # --- the base lidar (parking checks its way is clear) ---
     SCAN_MAX_AGE = 0.5           # s: an older scan isn't used (the head's map is, instead)
@@ -154,7 +156,9 @@ class RosPickupRobot(RosRobot, PickupRobot):
                                f"{self.joint('head_pan'):.3f}", f"{self.joint('head_tilt'):.3f}",
                                int(seen), "+".join(sorted((s.get("sources") or {}).keys())) if seen else "",
                                *(f"{c:.3f}" for c in (pos or (float("nan"),) * 3)),
-                               s.get("n", ""), s.get("generation", "")])
+                               s.get("n", ""), s.get("generation", ""),
+                               *(((s.get("cameras") or {}).get(cam) or {}).get(k, "")
+                                 for cam in ("head", "gripper") for k in ("frame_age", "cands"))])
 
     def on_map_high(self, msg):
         with self._lock:
@@ -201,6 +205,12 @@ class RosPickupRobot(RosRobot, PickupRobot):
             cli.call_async(Trigger.Request())
             with self._lock:
                 self.grid = None            # the old copy is stale; the localizer republishes every second
+
+    def gripper_empty(self, empty):
+        from std_srvs.srv import SetBool
+        cli = getattr(self, "gripper_empty_client", None)
+        if cli is not None and cli.service_is_ready():
+            cli.call_async(SetBool.Request(data=bool(empty)))
 
     def localizer_alive(self):
         return self.state is not None and time.time() - self.state_t < 2.0
@@ -573,7 +583,8 @@ def main(argv=None):
     node, Bool = make_node()
     log_path, log_file, log = new_log(["t", "phase", "lift", "arm", "wrist_yaw", "finger_rad", "arm_effort_pct",
                                          "gripper_effort", "head_pan", "head_tilt", "bottle_seen", "bottle_by",
-                                         "bottle_x_odom", "bottle_y_odom", "bottle_z", "bottle_n", "bottle_gen"])
+                                         "bottle_x_odom", "bottle_y_odom", "bottle_z", "bottle_n", "bottle_gen",
+                                         "head_frame_age", "head_cands", "gripper_frame_age", "gripper_cands"])
     robot = RosPickupRobot(node, args.close_pct, args.holding_pct, log, tug_sign=args.tug_sign)
     if not (args.release or args.give):
         robot.enable_localizer()
@@ -614,6 +625,11 @@ def main(argv=None):
         print("lidar:", "ok (parking checks its way is clear on it)" if robot.scan_points() is not None else
               "no fresh /scan_filtered: parking WON'T check its way is clear (pickup_robot.launch.py starts "
               "the lidar; lidar:=false turns it off)")
+        for cam, info in sorted((robot.state.get("cameras") or {}).items()):
+            age = info.get("frame_age")
+            if age is None or age > 2.0:
+                print(f"WARNING: the {cam} camera has sent no image " +
+                      ("at all" if age is None else f"for {age:.0f} s") + ": is its driver running?")
         if robot.state.get("frame") != "odom":
             print(f"the localizer is tracking in '{robot.state.get('frame')}', not odom: restart it after the "
                   "driver is publishing odom (broadcast_odom_tf:=True)")

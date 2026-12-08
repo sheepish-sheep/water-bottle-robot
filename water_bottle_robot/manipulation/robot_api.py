@@ -95,6 +95,10 @@ class PickupRobot(RobotInterface):
         """Optional: start the obstacle map over (before surveying around the bottle)."""
         return None
 
+    def gripper_empty(self, empty):
+        """Optional: tell the head's detector the gripper is empty (True) or about to hold the bottle
+        (False). While it's empty a detection at the gripper itself is never the bottle."""
+
     def scan_points(self):
         """Optional: the latest base lidar scan as odom (x, y) points (N x 2), or None if there's
         no fresh one. Parking checks its way is clear on it."""

@@ -153,7 +153,7 @@ class Ctx:
         # the bottle it hides part of it from the head
         self.ref = None            # odom (x, y, z)
         self.ref_view = None       # a BottleView at the spot (its covariance etc.)
-        self.ref_remembered = False   # no camera saw it since the base last moved (needs the gripper's view)
+        self.ref_remembered = False   # no camera saw it since the base last moved (grasps at the fixed spot)
         self.gripper_saw = False   # the gripper camera saw it during this reach
         self.holding = False       # the bottle is in the gripper (travel pose goes higher, stays open)
         self.grip_empty_effort = None   # gripper effort closed on nothing, this run (grasp check)
@@ -421,8 +421,10 @@ def scan(ctx: Ctx):
 
     Nothing is ever rejected on one look (debouncing): every plausible head measurement stays in
     the pile, a look goes on while hits keep coming, and before it gives up (or sweeps again)
-    every candidate spot gets a centred look. It stops early only on a strong look (found_hits in
-    one look, at least found_hits per look_dwell: the bottle on about half the frames). Otherwise the candidates are
+    every candidate spot gets a centred look. It stops early on a strong look (found_hits in
+    one look, at least found_hits per look_dwell: the bottle on about half the frames), and after
+    the sweep it takes a spot seen found_hits times with nothing else close (half as many or
+    fewer) without looking again. Otherwise the candidates are
     compared, not judged alone: the one seen on the most frames in its centred look wins (a far
     bottle seen now and then still wins when there's nothing better; something that flickers
     loses to the real bottle)."""
@@ -450,8 +452,15 @@ def scan(ctx: Ctx):
                     if m >= c.found_hits and m / t >= c.found_hits / dwell:   # strong: on most frames
                         ctx.note("FOUND", f"at {np.round(spot, 2).tolist()} (odom): {m} views in one look")
                         return spot
+            cands = _spots(pts, c.agree_dist, c.check_spots)
+            if cands and cands[0][1] >= c.found_hits and (len(cands) == 1 or cands[1][1] * 2 <= cands[0][1]):
+                # seen plenty in the sweep and nothing else comes close: no need to look again
+                spot, m = cands[0]
+                ctx.note("FOUND", f"at {np.round(spot, 2).tolist()} (odom): {m} views in the sweep"
+                                  + (f", the next spot only {cands[1][1]}" if len(cands) > 1 else ""))
+                return spot
             best = None
-            for spot, m in _spots(pts, c.agree_dist, c.check_spots):
+            for spot, m in cands:
                 spot, n, t = yield from _check_spot(ctx, spot, pts)
                 rate = n / max(t, 1e-3)
                 ctx.note("CHECK", f"spot {np.round(spot, 2).tolist()} (odom): {m} views in the sweep, "
@@ -1025,9 +1034,11 @@ def reach(ctx: Ctx, v0):
     v = yield from localize(ctx, sigma=c.final_sigma, timeout=c.final_wait, need="gripper")
     _reach_view(ctx, gen)                         # (notes whether the gripper camera has it)
     if v is None and not ctx.gripper_saw:
-        if ctx.ref_remembered:
-            raise BottleLost("the gripper camera never saw the bottle at its remembered spot: not grasping blind")
-        ctx.note("FINAL_BLIND", "gripper camera didn't confirm; going on the estimate from before the reach")
+        # The head fixed the spot (in odom) before the drive and the base parked on it: grasp there.
+        # Re-parking doesn't help (robot 3061, 2026-12-08: four identical re-parks, the bottle on the
+        # arm's line each time, never grasped); the grasp check after the lift catches a miss.
+        ctx.note("FINAL_BLIND", "the gripper camera didn't confirm it: grasping at "
+                 + ("the head's fixed spot" if ctx.ref_remembered else "the estimate from before the reach"))
     yield from line_up(ctx, gen, c.final_side_tol, " (final)")
     p, target, side = _check(ctx, _reach_view(ctx, gen), gen)
     ctx.note("APPROACH", f"arm -> {target:.3f} (planned {planned:.3f})")
@@ -1077,6 +1088,7 @@ def grasp_and_verify(ctx: Ctx, arm_grasp):
     try:
         if ctx.lock is not None:
             r.look_at(_base3(r, ctx.lock) + np.array([0.0, 0.0, c.verify_lift / 2]))
+        r.gripper_empty(False)                    # the head checks the bottle IN the gripper now
         r.set_gripper("closed")
         yield from ctx.wait(r.wait_gripper())
         yield from ctx.pause(0.3)
@@ -1133,6 +1145,7 @@ def back_off(ctx: Ctx):
     r, lim = ctx.robot, ctx.cfg.lim
     ctx.phase("BACK_OFF")
     r.set_gripper("open")
+    r.gripper_empty(True)
     yield from ctx.wait(r.wait_gripper())
     r.move("arm", max(0.0, r.joint("arm") - 0.12), lim.arm_approach_speed)
     yield from ctx.settle()
@@ -1147,6 +1160,8 @@ def pickup(robot, cfg: PickupConfig = PickupConfig(), res: Result = None):
     # a bottle the localizer remembers from an earlier run doesn't count: it must be seen now
     # (on the robot a stale false sighting made a full run skip the search altogether)
     robot.forget_bottle()
+    robot.gripper_empty(True)
+
     def travel_pose():
         yield from stow_for_driving(ctx)
         if ctx.grip_empty_effort is None and robot.joint("arm") < 0.05:

@@ -67,7 +67,7 @@ class FakeRobot(PickupRobot):
             if self.grip == "closed" and self.grasps and np.linalg.norm(pb[:2] - self.grasp_point_base()[:2]) < 0.1:
                 z = z + np.asarray(getattr(self, "gripped_head_bias", (0.0, 0.0, 0.0)))
             self.meas = getattr(self, "meas", []) + [(self.t, z)]
-        if self.j["wrist_yaw"] < 0.3 and self.j["arm"] > 0.05:
+        if self.j["wrist_yaw"] < 0.3 and self.j["arm"] > 0.05 and not getattr(self, "gripper_cam_off", False):
             gp = self.grasp_point_base()
             if np.linalg.norm(pb[:2] - gp[:2]) < 0.4:
                 self.seen_t["gripper"] = self.t
@@ -564,9 +564,19 @@ def test_a_head_estimate_that_slides_close_up_doesnt_derail_the_reach():
     assert not any("off the arm's line" in s for _, s in res.log), res.log
 
 
-def test_never_grasps_blind_at_a_remembered_spot():
-    # only remembered, and the gripper camera never sees it there (it was taken away): no blind
-    # grasp, and it gives up after a few tries at parking instead of looping
+def test_grasps_at_the_fixed_spot_when_the_gripper_camera_doesnt_see_it():
+    # robot 3061, 2026-12-08: the head fixed the spot, the base parked on it, the gripper camera
+    # never saw the bottle: it re-parked four times without ever grasping. It now grasps at the
+    # fixed spot (the grasp check catches a miss) instead of re-parking.
+    r = OccludedRobot((1.0, -0.9, 0.88))
+    r.gripper_cam_off = True
+    res = run(r)
+    assert res.ok and r.holding, res.log
+    names = [n for n, _ in res.log]
+    assert "FINAL_BLIND" in names and "REPARK" not in names, res.log
+
+
+def test_a_bottle_taken_away_fails_after_the_grasp_attempts_without_looping():
     r = OccludedRobot((1.0, -0.9, 0.88))
     res = Result()
     gen = pickup(r, PickupConfig(bottle_height=0.27), res)
@@ -574,10 +584,10 @@ def test_never_grasps_blind_at_a_remembered_spot():
         r._step()
         if any(n == "LOOK" for n, _ in res.log):
             r.visible = False                 # gone: neither camera will see it
-            r.j["wrist_yaw"] = 1.0            # (FakeRobot's gripper camera needs the wrist straight)
+            r.bottle_w = np.array([5.0, 5.0, 0.88])
         assert i < 30000
-    assert not res.ok and r.grasps == 0, res.log
-    assert "tries at parking" in res.reason
+    assert not res.ok and not r.holding, res.log
+    assert "attempts" in res.reason and "REPARK" not in [n for n, _ in res.log], res.log
 
 
 def test_off_the_arm_line_re_parks_without_using_up_a_grasp():
