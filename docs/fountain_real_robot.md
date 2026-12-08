@@ -106,6 +106,10 @@ What it can say:
 It's saved in `~/.ros/water_bottle_robot/fountains.yaml` on the robot. Recording again with
 the same name replaces the old spot.
 
+A copy of the WVH spot is kept in the repo in `config/fountains.yaml`. To use it without
+recording, run `cp ~/ament_ws/src/water-bottle-robot/config/fountains.yaml ~/.ros/water_bottle_robot/`
+(make the folder first with `mkdir -p ~/.ros/water_bottle_robot` if needed).
+
 ## 7. Move the robot away (MOVES)
 
 Drive it with teleop (step 5's command) to where you want to start, then press Ctrl+C. For the

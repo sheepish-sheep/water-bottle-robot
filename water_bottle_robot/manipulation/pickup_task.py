@@ -148,6 +148,8 @@ class PickupConfig:
     grip_effort_rejects: bool = False
                                                  # empty close that means it's squeezing the bottle
     attempts: int = 3
+    grasp_check_vision: bool = True              # False: decide held/missed from the gripper's finger
+    # position only (pickup_ros --grasp-check gripper): no verify lift, no head-camera check
     grasp_if_unsure: bool = True                 # if neither the cameras nor the effort can tell, assume
     # it's held and go on (the default). False = treat 'can't confirm' as a miss: retry, and abort
     # rather than drive off possibly empty (set it for the full trip -- pickup_ros --strict-grasp)
@@ -1470,6 +1472,9 @@ def grasp_and_verify(ctx: Ctx, arm_grasp):
         if senses and not r.gripper_holding():
             return False, "gripper closed on nothing"
         if c.scenario == "handoff":
+            return True, ""
+        if not c.grasp_check_vision and senses:
+            ctx.note("VERIFY", "gripper only: the fingers stopped on something")
             return True, ""
         before, nb = yield from _head_view(ctx, c.verify_look)
         lift0 = r.joint("lift")

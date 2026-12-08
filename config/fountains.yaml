@@ -1,0 +1,14 @@
+# Fountain spots on the WVH class map (frame: map; yaw in radians).
+# Recorded on the robot with `go_to_fountain --add-here fountain` on 2026-12-05.
+# Caveats from that recording: AMCL was unsure (about +-0.6 m), and Nav2's costmap was down, so
+# the reachability check didn't run. Re-record if the robot stops in the wrong place.
+#
+# go_to_fountain reads ~/.ros/water_bottle_robot/fountains.yaml by default. To use this copy:
+#   cp config/fountains.yaml ~/.ros/water_bottle_robot/fountains.yaml
+# or point at it:
+#   export WBR_FOUNTAINS_FILE=~/ament_ws/src/water-bottle-robot/config/fountains.yaml
+fountains:
+- name: fountain
+  x: 35.223
+  y: 17.149
+  yaw: 2.244

@@ -32,7 +32,7 @@ from water_bottle_robot.manipulation.handoff_real import Abort, new_log, step_ta
 from water_bottle_robot.manipulation.handoff_ros import RosRobot, make_node, preflight, shutdown_ros
 from water_bottle_robot.manipulation.pickup_task import PickupConfig, give, pickup, release_open, release_stow
 from water_bottle_robot.manipulation.robot_api import BottleView, PickupRobot
-from water_bottle_robot.manipulation.robot_defaults import CLOSE_PCT, TUG_FORCE, real_robot_limits
+from water_bottle_robot.manipulation.robot_defaults import CLOSE_PCT, GRIPPER_HOLDING_PCT, TUG_FORCE, real_robot_limits
 
 
 def yaw_of(q):
@@ -604,15 +604,22 @@ def main(argv=None):
                     help="if neither the cameras nor the gripper effort can confirm the grasp, treat it as a "
                          "MISS (retry, then abort) instead of going on as if held. Use for the full trip so "
                          "it never drives to the fountain empty-handed")
+    ap.add_argument("--grasp-check", choices=["camera", "gripper"], default="camera",
+                    help="how to tell the grasp worked. camera (default): the head watches the bottle rise. "
+                         "gripper: only the finger position (closed above --holding-pct = holding, default "
+                         f"{GRIPPER_HOLDING_PCT:g} with this)")
     ap.add_argument("--yes", action="store_true")
     args = ap.parse_args(argv)
     if args.release or args.give:
         args.no_nav = True
+    if args.grasp_check == "gripper" and args.holding_pct is None:
+        args.holding_pct = GRIPPER_HOLDING_PCT
 
     import dataclasses
     cfg = PickupConfig(scenario=args.scenario, hand_top_above_bottom=args.hand_top, stop_after=args.stop_after,
                        handover=args.handover, handover_timeout=args.handover_timeout, carry=args.carry,
-                       grasp_if_unsure=not args.strict_grasp)
+                       grasp_if_unsure=not args.strict_grasp,
+                       grasp_check_vision=args.grasp_check == "camera")
     if args.bottle:
         from water_bottle_robot import bottle_profile
         bottle = bottle_profile.load(args.bottle)
