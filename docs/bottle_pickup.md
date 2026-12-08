@@ -88,14 +88,8 @@ The stages (`manipulation/pickup_task.py`):
    one look (debouncing):** a look goes on while new hits keep coming (up to 2.5 s); a spot seen
    on most frames of one look (6 in 0.8 s) ends the sweep at once. After the sweep, a spot with
    6+ views and no other spot even half as strong is taken straight away (robot 3061, 2026-12-08:
-   the extra looks only cost time). **Marker confirmation:** the head's image is also read for
-   the bottle's ArUco markers (`head_markers` in the localizer, on when the bottle file has a
-   band for the head and markers). A spot within 1.2 m (where 1.8 cm markers are ~17 px or more)
-   must show its markers before it's taken, after a 2 s centred look if none came yet; a green
-   thing without them (robot 3061's own gripper, 2026-12-08) loses to one with them. A close spot
-   whose markers never show isn't dropped: it's taken only if nothing better turns up
-   (`FOUND ... NO markers`). Farther spots go ahead and the gripper camera reads the markers up
-   close. Otherwise every candidate spot (the best 3) gets a still look centred on it (3 s, up to 5 s while hits
+   the extra looks only cost time). The head's image is also read for
+   the bottle's ArUco markers (`head_markers`): those sightings count as views too. Otherwise every candidate spot (the best 3) gets a still look centred on it (3 s, up to 5 s while hits
    keep coming), and the candidates are **compared, not judged alone**: the one seen on the most
    frames per second wins, if it has at least 3. So a far bottle the detector only catches now
    and then still wins when there's nothing better, and something that flickers on 1 frame in 25

@@ -95,11 +95,6 @@ class PickupRobot(RobotInterface):
         """Optional: start the obstacle map over (before surveying around the bottle)."""
         return None
 
-    def marker_cameras(self):
-        """Optional: the camera streams that detect the bottle by its ArUco markers ('gripper',
-        'head_markers', ...): their sightings are certain to be the bottle. () if none/unknown."""
-        return ()
-
     def camera_frame_age(self, camera):
         """Optional: seconds since the camera's last image (inf: none at all), or None if the
         robot can't tell. Tells a stalled camera from one that just doesn't see the bottle."""
