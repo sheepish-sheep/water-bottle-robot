@@ -107,6 +107,9 @@ class PickupConfig:
     side_fix_max: float = 0.06                   # m: bigger side errors -> re-place the base
     final_sigma: float = 0.015                   # m: needed before the blind final approach
     final_wait: float = 2.0                      # s to wait for the gripper camera at the pre-grasp
+    gripper_extra_wait: float = 2.0              # s more at the pre-grasp while the gripper camera is sending
+                                                 # images but hasn't found the bottle yet (a slow detector)
+    gripper_stale: float = 1.0                   # s: a gripper camera with no image for longer is "not sending"
     gripper_look_back: float = 0.15              # m: without a gripper-camera view yet, the arm first goes out
                                                  # to this far short of the grasp and looks (the head's view up
                                                  # close is partly blocked by the gripper itself)
@@ -323,13 +326,17 @@ def _plausible(c, p, r=None):
 
 
 def _collect(ctx, since, into):
-    """Add the head's own plausible measurements since `since` (now()) to `into`, in odom. The
-    base holds still while they're taken (camera_points are in the current base frame)."""
+    """Add both cameras' own plausible measurements since `since` (now()) to `into`, in odom. The
+    base holds still while they're taken (camera_points are in the current base frame). The
+    gripper camera counts too: in the travel pose it looks out to the arm's side (robot 3061 saw
+    the bottle with it during the sweep), and after parking it sees the bottle the stowed gripper
+    hides from the head. Its own detections are never the gripper itself (no on_arm check)."""
     r, c = ctx.robot, ctx.cfg
-    for p in r.camera_points("head", since):
-        p = np.asarray(p, float)
-        if _plausible(c, p, r):
-            into.append(_odom3p(r, p))
+    for cam in ("head", "gripper"):
+        for p in r.camera_points(cam, since):
+            p = np.asarray(p, float)
+            if _plausible(c, p, r if cam == "head" else None):
+                into.append(_odom3p(r, p))
 
 
 def _densest(pts, dist):
@@ -981,11 +988,12 @@ def gripper_look(ctx: Ctx, gen, planned):
     if ctx.gripper_saw:
         return
     look = planned - c.gripper_look_back
-    if look <= r.joint("arm") + 0.02:
-        return
-    ctx.note("GRIPPER_LOOK", f"arm out to {look:.2f} m for the gripper camera's view")
-    r.move("arm", look, lim.arm_speed)
-    yield from ctx.settle()
+    if look > r.joint("arm") + 0.02:
+        ctx.note("GRIPPER_LOOK", f"arm out to {look:.2f} m for the gripper camera's view")
+        r.move("arm", look, lim.arm_speed)
+        yield from ctx.settle()
+    else:                                         # a short reach: it already looks from here
+        ctx.note("GRIPPER_LOOK", f"from here (arm {r.joint('arm'):.2f} m): the grasp is only {planned:.2f} m out")
     t = 0.0
     while t < c.final_wait and not ctx.gripper_saw:
         _reach_view(ctx, gen)
@@ -993,6 +1001,23 @@ def gripper_look(ctx: Ctx, gen, planned):
         t += r.dt
     if not ctx.gripper_saw:
         ctx.note("GRIPPER_LOOK", "the gripper camera doesn't see it from there: going on the earlier estimate")
+
+
+def _gripper_cam_live(ctx):
+    """Is the gripper camera sending images? (True if the robot can't tell.)"""
+    age = ctx.robot.camera_frame_age("gripper")
+    return age is None or age <= ctx.cfg.gripper_stale
+
+
+def _gripper_cam_status(ctx):
+    age = ctx.robot.camera_frame_age("gripper")
+    if age is None:
+        return "the gripper camera didn't see it"
+    if age <= ctx.cfg.gripper_stale:
+        return f"the gripper camera is sending images (last {age:.1f} s ago) but didn't see it"
+    if math.isinf(age):
+        return "the gripper camera has sent NO images this run (check its driver / USB)"
+    return f"the gripper camera has sent no image for {age:.0f} s (stalled? check its driver / USB)"
 
 
 def reach(ctx: Ctx, v0):
@@ -1033,12 +1058,16 @@ def reach(ctx: Ctx, v0):
     ctx.phase("FINAL", "")
     v = yield from localize(ctx, sigma=c.final_sigma, timeout=c.final_wait, need="gripper")
     _reach_view(ctx, gen)                         # (notes whether the gripper camera has it)
+    if v is None and not ctx.gripper_saw and _gripper_cam_live(ctx):
+        # it's sending images but hasn't found it yet: a little longer (the detector may be slow)
+        v = yield from localize(ctx, sigma=c.final_sigma, timeout=c.gripper_extra_wait, need="gripper")
+        _reach_view(ctx, gen)
     if v is None and not ctx.gripper_saw:
         # The head fixed the spot (in odom) before the drive and the base parked on it: grasp there.
         # Re-parking doesn't help (robot 3061, 2026-12-08: four identical re-parks, the bottle on the
         # arm's line each time, never grasped); the grasp check after the lift catches a miss.
-        ctx.note("FINAL_BLIND", "the gripper camera didn't confirm it: grasping at "
-                 + ("the head's fixed spot" if ctx.ref_remembered else "the estimate from before the reach"))
+        where = "the head's fixed spot" if ctx.ref_remembered else "the estimate from before the reach"
+        ctx.note("FINAL_BLIND", f"{_gripper_cam_status(ctx)}: grasping at {where}")
     yield from line_up(ctx, gen, c.final_side_tol, " (final)")
     p, target, side = _check(ctx, _reach_view(ctx, gen), gen)
     ctx.note("APPROACH", f"arm -> {target:.3f} (planned {planned:.3f})")

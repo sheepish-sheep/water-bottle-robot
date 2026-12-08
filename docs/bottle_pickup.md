@@ -81,11 +81,14 @@ The stages (`manipulation/pickup_task.py`):
    pan +1.70 to −4.00 (its limits), at tilt −0.45, 0.8 s each, with slow moves between them (the
    camera blurs above ~0.2 rad/s). The pan range (330°) plus the camera's ~42° view covers the
    whole circle, so **the base never turns to search**. Every head measurement at a plausible
-   height (the table band; not on the floor, not on the robot, not too high or too far) goes
-   into one pile in odom (heights get 5 cm of slack for depth noise). **Nothing is rejected on
+   height (the table band; not on the floor, not on the robot or its own empty gripper, not too
+   high or too far) from **either camera** goes into one pile in odom (in the travel pose the
+   gripper camera looks out to the arm's side and sees a bottle there that the stowed gripper
+   hides from the head) (heights get 5 cm of slack for depth noise). **Nothing is rejected on
    one look (debouncing):** a look goes on while new hits keep coming (up to 2.5 s); a spot seen
-   on most frames of one look (6 in 0.8 s) ends the sweep at once. Otherwise, after the sweep,
-   every candidate spot (the best 3) gets a still look centred on it (3 s, up to 5 s while hits
+   on most frames of one look (6 in 0.8 s) ends the sweep at once. After the sweep, a spot with
+   6+ views and no other spot even half as strong is taken straight away (robot 3061, 2026-12-08:
+   the extra looks only cost time). Otherwise every candidate spot (the best 3) gets a still look centred on it (3 s, up to 5 s while hits
    keep coming), and the candidates are **compared, not judged alone**: the one seen on the most
    frames per second wins, if it has at least 3. So a far bottle the detector only catches now
    and then still wins when there's nothing better, and something that flickers on 1 frame in 25
@@ -125,12 +128,15 @@ The stages (`manipulation/pickup_task.py`):
    measurements when it has them, else on the estimate taken before the arm moved: up close the
    gripper hides part of the bottle from the head, and the head's estimate slid 11 cm on the
    robot. Without a gripper-camera view yet, the arm first goes out to 15 cm short of the grasp
-   for one (`GRIPPER_LOOK`). Then the base fixes the side error and the lift goes to the grasp
+   for one (`GRIPPER_LOOK`; for a short reach it looks from where the arm is). Then the base fixes the side error and the lift goes to the grasp
    height, and the arm extends **in one continuous move** to 8 cm short of the bottle; every
    0.25 s the target is updated, and the motion profile simply carries on toward the new target
    (no stopping).
    At the pre-grasp the gripper camera dominates the fusion (its uncertainty is much
-   smaller); a correction happens there only if the bottle is over 1.5 cm off, then one slow
+   smaller). It waits 2 s for it there, 2 s more if the camera is sending images (a slow
+   detector). If it still hasn't seen the bottle it grasps at the head's fixed spot and logs why
+   (`FINAL_BLIND`: the camera sent no images, stalled, or sent images without the bottle);
+   the grasp check catches a miss. A correction happens there only if the bottle is over 1.5 cm off, then one slow
    final approach. (`<video>_motion.png` next to each sim video plots the arm and base
    speeds.)
 4. **Grasp and verify:** it closes, then lifts 4 cm with the head held still on the bottle,
@@ -151,13 +157,11 @@ The stages (`manipulation/pickup_task.py`):
    Vision decides when it's clear; else effort; else the gripper's own holding sense; else
    it carries on as held and logs `UNVERIFIED`.
 5. **Retry:** a missed grasp backs off and tries again from the same spot (3 grasps at most). If
-   the reach finds the bottle more than 6 cm off the arm's line, or the gripper camera never
-   sees it at the spot (it never grasps blind on a spot no camera has seen since the drive), it
-   pulls the arm in and parks again from the refined spot (4 parks at most). Neither goes back
+   the reach finds the bottle more than 6 cm off the arm's line, it pulls the arm in and parks again from the refined spot (4 parks at most). Neither goes back
    to SCAN: the bottle hasn't moved.
 
 Safety on the robot: it asks before moving; it refuses if not homed or the run-stop is
-pressed; it stops on Ctrl-C, the run-stop, a driver error or a stuck motion. Base moves
+pressed; it warns when a camera sends no images; it stops on Ctrl-C, the run-stop, a driver error or a stuck motion. Base moves
 are short: one curve of a meter or two, checked on the lidar. Longer trips belong to Nav2.
 
 ## Problem variations: which detector for which bottle

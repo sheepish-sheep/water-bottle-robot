@@ -95,6 +95,11 @@ class PickupRobot(RobotInterface):
         """Optional: start the obstacle map over (before surveying around the bottle)."""
         return None
 
+    def camera_frame_age(self, camera):
+        """Optional: seconds since the camera's last image (inf: none at all), or None if the
+        robot can't tell. Tells a stalled camera from one that just doesn't see the bottle."""
+        return None
+
     def gripper_empty(self, empty):
         """Optional: tell the head's detector the gripper is empty (True) or about to hold the bottle
         (False). While it's empty a detection at the gripper itself is never the bottle."""

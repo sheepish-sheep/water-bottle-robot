@@ -72,13 +72,18 @@ class FakeRobot(PickupRobot):
             if np.linalg.norm(pb[:2] - gp[:2]) < 0.4:
                 self.seen_t["gripper"] = self.t
                 self.hits = getattr(self, "hits", 0) + 1
+                self.gmeas = getattr(self, "gmeas", []) + [(self.t, pb + (self.bias if self.grasps < self.bias_until else 0.0))]
 
     # --- PickupRobot ---
     def now(self):
         return self.t
 
     def camera_points(self, camera, since):
-        return [z for t, z in getattr(self, "meas", []) if t > since] if camera == "head" else []
+        buf = getattr(self, "meas" if camera == "head" else "gmeas", [])
+        return [z for t, z in buf if t > since]
+
+    def camera_frame_age(self, camera):
+        return getattr(self, "frame_age", {}).get(camera)
 
     def scan_points(self):
         """A lidar: the obstacle points (odom N x 2) given as `lidar` (none = no lidar)."""
@@ -690,3 +695,65 @@ def test_the_arm_folds_into_the_travel_pose_while_the_head_scans():
     lifts = [lift for lift, _ in scan]
     assert min(lifts) < 0.3 and max(lifts) > 0.7               # the lift went up during the scan...
     assert len({round(pan, 2) for lift, pan in scan if lift < 0.3}) > 1   # ...while the head was already panning
+
+
+class GripperEyes(FakeRobot):
+    """The head never sees the bottle (the stowed gripper in its way, as on robot 3061); the
+    gripper camera does whenever the wrist is straight and the bottle is within 1 m of the
+    gripper, inside its +-35 deg view out to the arm's side, even with the arm in."""
+
+    def _update_seen(self):
+        self.head_blind = True
+        super()._update_seen()
+        if not self.visible or self.j["wrist_yaw"] > 0.3:
+            return
+        pb = self.to_base(self.bottle_w)
+        gp = self.grasp_point_base()
+        d = pb[:2] - gp[:2]
+        if 0.05 < np.linalg.norm(d) < 1.0 and abs(math.atan2(d[0], -d[1])) < math.radians(35):
+            self.seen_t["gripper"] = self.t
+            self.gmeas = getattr(self, "gmeas", []) + [(self.t, pb.copy())]
+
+
+def test_the_gripper_camera_alone_can_find_the_bottle_in_the_scan():
+    # bottle 0.9 m out to the arm's side: the head is blind, the stowed gripper camera sees it
+    r = GripperEyes((0.0, -1.3, 0.88))
+    res = run(r)
+    assert res.ok and r.holding, res.log
+    assert [n for n, _ in res.log].count("SCAN") == 1
+
+
+@pytest.mark.parametrize("age,expect", [(0.1, "sending images"), (float("inf"), "NO images"),
+                                        (12.0, "no image for 12 s")])
+def test_a_blind_grasp_says_why_the_gripper_camera_didnt_help(age, expect):
+    r = OccludedRobot((1.0, -0.9, 0.88))
+    r.gripper_cam_off = True
+    r.frame_age = {"gripper": age}
+    res = run(r)
+    assert res.ok and r.holding, res.log
+    blind = [s for n, s in res.log if n == "FINAL_BLIND"]
+    assert blind and expect in blind[0], blind
+
+
+def test_it_waits_longer_for_a_gripper_camera_that_is_sending_images():
+    def final_time(age):
+        r = OccludedRobot((1.0, -0.9, 0.88))
+        r.gripper_cam_off = True
+        r.frame_age = {"gripper": age}
+        res = Result()
+        t_final = None
+        for _ in pickup(r, PickupConfig(bottle_height=0.27), res):
+            r._step()
+            if res.phase == "FINAL" and t_final is None:
+                t_final = r.t
+            if res.phase == "GRASP":
+                return r.t - t_final
+    live, dead = final_time(0.1), final_time(float("inf"))
+    assert live > dead + 1.5, (live, dead)
+
+
+def test_a_short_reach_still_gives_the_gripper_camera_a_look():
+    r = FakeRobot((1.0, -0.9, 0.88))
+    res = run(r)
+    assert res.ok
+    assert any(n == "GRIPPER_LOOK" for n, _ in res.log), res.log

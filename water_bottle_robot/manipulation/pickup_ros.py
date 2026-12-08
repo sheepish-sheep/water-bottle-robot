@@ -206,6 +206,17 @@ class RosPickupRobot(RosRobot, PickupRobot):
             with self._lock:
                 self.grid = None            # the old copy is stale; the localizer republishes every second
 
+    def camera_frame_age(self, camera):
+        with self._lock:
+            st, st_t = self.state, self.state_t
+        if not st:
+            return None
+        info = (st.get("cameras") or {}).get(camera)
+        if info is None or "frame_age" not in info:
+            return None                     # the camera is disabled, or an older localizer
+        age = info["frame_age"]
+        return float("inf") if age is None else age + (time.time() - st_t)
+
     def gripper_empty(self, empty):
         from std_srvs.srv import SetBool
         cli = getattr(self, "gripper_empty_client", None)
