@@ -304,13 +304,22 @@ def _z_band(c):
     return c.table_top[0] + 0.02, c.table_top[1] + c.bottle_height
 
 
-def _plausible(c, p):
+def on_arm(r, kin, p):
+    """Is a base-frame point on the robot's own arm or gripper, wherever the arm is now (any height)?
+    The straight gripper sticks out on the arm side in the travel pose, right in the head's view
+    when it looks that way: on robot 3061 the head's detector reported it as the bottle (at the
+    grasp point, 1.05 m up). The bottle can't be there while the gripper is empty."""
+    tip = kin.gy0 - r.joint("arm") - 0.12               # past the fingertips
+    return abs(p[0] - kin.gx) <= 0.12 and tip <= p[1] <= -0.10
+
+
+def _plausible(c, p, r=None):
     """A base-frame head measurement where the bottle could be: at table (or hand) height, not
-    too far, not on the robot itself (the floor, the robot and the walls were the false
-    sightings on robot 3061)."""
+    too far, not on the robot itself or its arm (the floor, the robot, its gripper and the walls
+    were the false sightings on robot 3061)."""
     lo, hi = _z_band(c)
     return lo - c.z_slack <= p[2] <= hi + c.z_slack and math.hypot(p[0], p[1]) <= c.scan_range \
-        and not on_robot(p)
+        and not on_robot(p) and (r is None or not on_arm(r, c.kin, p))
 
 
 def _collect(ctx, since, into):
@@ -319,7 +328,7 @@ def _collect(ctx, since, into):
     r, c = ctx.robot, ctx.cfg
     for p in r.camera_points("head", since):
         p = np.asarray(p, float)
-        if _plausible(c, p):
+        if _plausible(c, p, r):
             into.append(_odom3p(r, p))
 
 

@@ -245,3 +245,16 @@ def test_a_bottle_caught_on_only_a_few_frames_gets_a_longer_look():
     assert spot is not None, res.log
     checks = [s for n, s in res.log if n == "CHECK"]
     assert checks and any(" s centred look" in s for s in checks)
+
+
+def test_the_robots_own_gripper_is_never_the_bottle():
+    # robot 3061, 2026-12-08: in the travel pose (wrist straight, arm in) the head's detector saw
+    # the open gripper at the grasp point, 1.05 m up, every time it looked to the arm side
+    from water_bottle_robot.manipulation.handoff_controller import Kinematics
+    k = Kinematics()
+    r = Extra(_at(150), visible=True)
+    r.j["arm"], r.j["wrist_yaw"] = 0.0, 0.0
+    gripper = r._R() @ np.array([k.gx - 0.005, k.gy0 - 0.015, 1.05])     # where the robot saw it (odom)
+    r.extra = [(gripper, 1)]
+    spot, _, res = _scan(r)
+    assert spot is not None and np.linalg.norm(spot[:2] - np.array(_at(150)[:2])) < 0.03, res.log
