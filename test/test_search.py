@@ -133,13 +133,15 @@ class Extra(RealisticRobot):
                 self.meas = getattr(self, "meas", []) + [(self.t, pb)]
 
 
-def test_one_off_false_detections_lose_to_the_bottle():
-    # a green thing on a shelf seen now and then, before the head gets to the bottle
-    r = Extra(_at(-120))
-    r.extra = [(np.array([1.2, 0.8, 1.0]), 7), (np.array([-0.5, 1.4, 0.7]), 9)]
-    spot, _, res = _scan(r)
-    assert spot is not None and np.linalg.norm(spot[:2] - np.array(_at(-120)[:2])) < 0.03, res.log
-
+def test_it_goes_for_the_bottle_the_first_time_it_sees_it():
+    # robot 3061, 2026-12-08: centred re-checks only cost time. The first look with min_hits
+    # views on one spot ends the scan: no CHECK, no second sweep
+    b = _at(-120)
+    r = RealisticRobot(b)
+    spot, t, res = _scan(r)
+    assert spot is not None and np.linalg.norm(spot[:2] - np.array(b[:2])) < 0.03, res.log
+    names = [n for n, _ in res.log]
+    assert names == ["SCAN", "FOUND"] and "in one look" in res.log[-1][1], res.log
 
 def test_detections_on_the_floor_and_the_robot_are_ignored():
     r = Extra((1.0, 0.2, 0.88), visible=False)
@@ -213,41 +215,14 @@ def test_no_table_on_the_map_gives_no_edge():
     assert table_edge(g, (1.6, 0.0, 0.88), (0.0, 0.0)) == (None, None)
 
 
-class FlakyWithGhost(Flaky):
-    """A far bottle seen on 1 frame in 8, and something else that flickers on 1 frame in 25."""
-    every = 8
-    ghost = np.array([0.4, 1.6, 0.9])
-
-    def _update_seen(self):
-        super()._update_seen()
-        pb = self.to_base(self.ghost)
-        d = (math.atan2(pb[1], pb[0]) - self.j["head_pan"] + math.pi) % (2 * math.pi) - math.pi
-        self._g = getattr(self, "_g", 0) + 1
-        if abs(d) < self.head_fov and self._g % 25 == 0:
-            self.meas = getattr(self, "meas", []) + [(self.t, pb)]
-
-
-def test_a_weak_bottle_isnt_dropped_and_beats_a_weaker_flicker():
-    b = _at(-60, dist=2.4)
-    r = FlakyWithGhost(b)
-    spot, _, res = _scan(r)
-    assert spot is not None, res.log
-    assert np.linalg.norm(spot[:2] - np.array(b[:2])) < 0.05, res.log
-    names = [n for n, _ in res.log]
-    assert "CHECK" in names                                   # chosen after a centred look, not on the sweep
-
-
 def test_a_bottle_caught_on_only_a_few_frames_gets_a_longer_look():
     # the look stretches while hits keep coming: more than the bare 0.8 s per view
     r = Flaky(_at(20, dist=2.5))
     r.every = 10
     spot, t, res = _scan(r)
     assert spot is not None, res.log
-    # seen on enough frames over the sweep, and nothing else: taken from the sweep (no centred
-    # look, no second sweep)
-    names = [n for n, _ in res.log]
-    assert any(n == "FOUND" and "views in the sweep" in s for n, s in res.log), res.log
-    assert "CHECK" not in names and "RESCAN" not in names
+    assert np.linalg.norm(spot[:2] - np.array(_at(20, dist=2.5)[:2])) < 0.05, res.log
+    assert "RESCAN" not in [n for n, _ in res.log], res.log
 
 
 def test_the_robots_own_gripper_is_never_the_bottle():
@@ -262,58 +237,3 @@ def test_the_robots_own_gripper_is_never_the_bottle():
     spot, _, res = _scan(r)
     assert spot is not None and np.linalg.norm(spot[:2] - np.array(_at(150)[:2])) < 0.03, res.log
 
-
-class MarkerEyes(Extra):
-    """The head also reads the bottle's markers (head_markers): every `marker_every`-th frame the
-    real bottle is in view and within `marker_range` m. The `extra` points (green things) never
-    have markers."""
-    marker_every, marker_range = 3, 1.2
-
-    def marker_cameras(self):
-        return ("head_markers", "gripper")
-
-    def camera_points(self, camera, since):
-        if camera == "head_markers":
-            return [z for t, z in getattr(self, "mmeas", []) if t > since]
-        return super().camera_points(camera, since)
-
-    def _update_seen(self):
-        before = self.seen_t.get("head")
-        super()._update_seen()
-        pb = self.to_base(self.bottle_w)
-        if self.seen_t.get("head") != before and np.hypot(pb[0], pb[1]) < self.marker_range:
-            self._m = getattr(self, "_m", 0) + 1
-            if self._m % self.marker_every == 0:
-                self.mmeas = getattr(self, "mmeas", []) + [(self.t, pb.copy())]
-
-
-def test_markers_pick_the_bottle_over_a_closer_green_thing():
-    # a green blob 0.8 m away, on every frame (like the stowed gripper on robot 3061), and the real
-    # bottle 1.1 m away, seen less often: the markers decide
-    b = _at(-60, dist=1.1)
-    r = MarkerEyes(b)
-    r.extra = [(np.array(_at(60, dist=0.8)), 1)]
-    spot, _, res = _scan(r)
-    assert spot is not None, res.log
-    assert np.linalg.norm(spot[:2] - np.array(b[:2])) < 0.05, res.log
-    assert any(n == "UNCONFIRMED" for n, _ in res.log), res.log
-    assert any(n == "FOUND" and "markers confirm" in s for n, s in res.log), res.log
-
-
-def test_a_bottle_whose_markers_cant_be_read_is_still_found():
-    # nothing else around: no markers on the only spot (side-on, glare) doesn't lose the bottle
-    b = _at(30, dist=1.0)
-    r = MarkerEyes(b)
-    r.marker_every = 10 ** 9
-    spot, _, res = _scan(r)
-    assert spot is not None and np.linalg.norm(spot[:2] - np.array(b[:2])) < 0.05, res.log
-    assert any(n == "FOUND" and "NO markers" in s for n, s in res.log), res.log
-
-
-def test_a_far_bottle_needs_no_marker_look():
-    b = _at(-30, dist=2.0)
-    r = MarkerEyes(b)
-    spot, t, res = _scan(r)
-    assert spot is not None and np.linalg.norm(spot[:2] - np.array(b[:2])) < 0.05, res.log
-    assert any(n == "FOUND" and "too far" in s for n, s in res.log), res.log
-    assert not any(n == "UNCONFIRMED" for n, _ in res.log)

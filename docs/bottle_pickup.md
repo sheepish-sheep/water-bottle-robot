@@ -84,23 +84,15 @@ The stages (`manipulation/pickup_task.py`):
    height (the table band; not on the floor, not on the robot or its own empty gripper, not too
    high or too far) from **either camera** goes into one pile in odom (in the travel pose the
    gripper camera looks out to the arm's side and sees a bottle there that the stowed gripper
-   hides from the head) (heights get 5 cm of slack for depth noise). **Nothing is rejected on
-   one look (debouncing):** a look goes on while new hits keep coming (up to 2.5 s); a spot seen
-   on most frames of one look (6 in 0.8 s) ends the sweep at once. After the sweep, a spot with
-   6+ views and no other spot even half as strong is taken straight away (robot 3061, 2026-12-08:
-   the extra looks only cost time). **Marker confirmation:** the head's image is also read for
-   the bottle's ArUco markers (`head_markers` in the localizer, on when the bottle file has a
-   band for the head and markers). A spot within 1.2 m (where 1.8 cm markers are ~17 px or more)
-   must show its markers before it's taken, after a 2 s centred look if none came yet; a green
-   thing without them (robot 3061's own gripper, 2026-12-08) loses to one with them. A close spot
-   whose markers never show isn't dropped: it's taken only if nothing better turns up
-   (`FOUND ... NO markers`). Farther spots go ahead and the gripper camera reads the markers up
-   close. Otherwise every candidate spot (the best 3) gets a still look centred on it (3 s, up to 5 s while hits
-   keep coming), and the candidates are **compared, not judged alone**: the one seen on the most
-   frames per second wins, if it has at least 3. So a far bottle the detector only catches now
-   and then still wins when there's nothing better, and something that flickers on 1 frame in 25
-   loses to it. With nothing at all: one slower sweep (1.8 s looks), the same checks, then it
-   gives up (~75 s in all).
+   hides from the head) (heights get 5 cm of slack for depth noise). **It goes for the bottle the first time it
+   sees it:** the first look with 3 views on one spot ends the scan (no centred re-checks or
+   marker confirmation: on robot 3061 on 2026-12-08 they only held the real bottle back). A look
+   goes on while new hits keep coming (up to 2.5 s), so a bottle caught on only some frames
+   still gets its views, and views that agree across looks count too (after a sweep, the
+   densest spot with 3). The head's image is also read for the bottle's ArUco markers
+   (`head_markers`): those sightings count as views as well. With nothing at all: one slower
+   sweep (1.8 s looks), then it gives up. The trade-off: something else green at table height
+   seen before the bottle wins, so keep the band's colour rare in the room.
 2. **FIX:** 1 s looking straight at it; the median of the head's measurements there is **the
    spot** (`ctx.lock`, odom) from here on. The head aims at it through every turn and drive.
    Losing sight of it (driving, the stowed gripper between the head and the bottle at the
