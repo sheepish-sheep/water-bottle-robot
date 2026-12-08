@@ -86,6 +86,8 @@ class PickupConfig:
     reach_band: tuple = (0.22, 0.38)             # m: handoff: no base move if the grasp arm falls in here
     edge_clearance: float = 0.06                 # m: the parked base this far from the table's edge at least
     lidar_margin: float = 0.05                   # m around the base that must be free of lidar points
+    park_waits: int = 3                          # nowhere clear to park: wait this many times for it to clear
+    park_wait: float = 3.0                       # s each (a person standing next to the base blocks every way)
     turn_speed: float = 0.6                      # rad/s. Robot 3061, 2026-12-08: at 1.0 rad/s and 0.30 m/s every
     drive_speed: float = 0.16                    # m/s   park ended 20-35 cm off its pose (one into a table's base)
     parks: int = 4                               # re-parks allowed in all (a reach that ends up off the line)
@@ -587,25 +589,14 @@ def park_goal(ctx, arm):
 DETOURS = tuple(math.radians(a) for a in (-20, 20, -40, 40, -60, 60))   # leave this far off the chord
 
 
-def park(ctx: Ctx):
-    """PARK (table): to the pose alongside the table's edge, with the bottle on the arm's line, on
-    one smooth curve (turn-drive-turn on robots that can't drive by velocity), checked clear on
-    the lidar. Then a fresh look at the spot. Raises TaskFailed if no pose / way is clear."""
-    from water_bottle_robot.manipulation.base_path import PathAborted, curves_to, path_clear_of_points
+def _plan_park(ctx, pose, scan_pts):
+    """The first arm extension (reach_arm, then park_arms) with a parking pose out of the table and
+    a way there clear on the lidar: (arm, goal, out, path, tried); arm None if there's none.
+    path None with an arm: already there."""
+    from water_bottle_robot.manipulation.base_path import curves_to, path_clear_of_points
     from water_bottle_robot.perception.occupancy import FOOTPRINT
     r, c = ctx.robot, ctx.cfg
-    ctx.phase("PARK")
-    pose = r.base_pose()
-    scan_pts = _lidar_points(ctx)
-    if scan_pts is None:
-        ctx.note("NO_LIDAR", "no lidar scan: parking without checking the way is clear")
     tried = []
-    if _parked_already(ctx):
-        ctx.note("PARKED", "the bottle is already on the arm's line, within reach")
-        yield from _face_arm(ctx)
-        n = yield from fix(ctx, ctx.lock, seconds=1.0, tag="LOOK")
-        ctx.ref_remembered = n < c.min_hits and ctx.spot_by != "gripper"
-        return
     for arm in [c.reach_arm] + [a for a in c.park_arms if a != c.reach_arm]:
         goal, out = park_goal(ctx, arm)
         if out < c.edge_clearance:
@@ -613,8 +604,7 @@ def park(ctx: Ctx):
             continue
         if math.hypot(goal[0] - pose[0], goal[1] - pose[1]) < 0.015 and abs(_wrap(goal[2] - pose[2])) < math.radians(1.5):
             ctx.note("PARKED", "already there")
-            break
-        path = None
+            return arm, goal, out, None, tried
         for detours in ((), DETOURS):          # the direct curves first; then ones that bow around
             cands = sorted(curves_to(pose, goal, detours=detours), key=lambda kp: _drive_time(kp[1], c))
             if not r.drives_velocity:            # turn-drive-turn only: the straight candidates
@@ -622,10 +612,53 @@ def park(ctx: Ctx):
             path = next((p for _, p in cands
                          if path_clear_of_points(scan_pts, p, pose[2], FOOTPRINT, c.lidar_margin)), None)
             if path is not None:
-                break
-        if path is None:
-            tried.append(f"arm {arm:.2f}: the lidar sees something in the way")
-            continue
+                return arm, goal, out, path, tried
+        tried.append(f"arm {arm:.2f}: the lidar sees something in the way")
+    return None, None, None, None, tried
+
+
+def _nearest_obstacle(ctx, scan_pts):
+    """Where the lidar point nearest the base is, in words (to tell a person standing there)."""
+    if scan_pts is None or not len(scan_pts):
+        return "nothing on the lidar"
+    x, y, yaw = ctx.robot.base_pose()
+    d = np.hypot(scan_pts[:, 0] - x, scan_pts[:, 1] - y)
+    k = int(np.argmin(d))
+    a = math.degrees(_wrap(math.atan2(scan_pts[k, 1] - y, scan_pts[k, 0] - x) - yaw))
+    side = ("in front" if abs(a) <= 45 else "behind" if abs(a) >= 135 else
+            "on its left" if a > 0 else "on its right (the arm side)")
+    return f"the nearest thing the lidar sees is {d[k] * 100:.0f} cm from the base's center, {side}"
+
+
+def park(ctx: Ctx):
+    """PARK (table): to the pose alongside the table's edge, with the bottle on the arm's line, on
+    one smooth curve (turn-drive-turn on robots that can't drive by velocity), checked clear on
+    the lidar. Then a fresh look at the spot. Raises TaskFailed if no pose / way is clear."""
+    from water_bottle_robot.manipulation.base_path import PathAborted
+    r, c = ctx.robot, ctx.cfg
+    ctx.phase("PARK")
+    pose = r.base_pose()
+    scan_pts = _lidar_points(ctx)
+    if scan_pts is None:
+        ctx.note("NO_LIDAR", "no lidar scan: parking without checking the way is clear")
+    if _parked_already(ctx):
+        ctx.note("PARKED", "the bottle is already on the arm's line, within reach")
+        yield from _face_arm(ctx)
+        n = yield from fix(ctx, ctx.lock, seconds=1.0, tag="LOOK")
+        ctx.ref_remembered = n < c.min_hits and ctx.spot_by != "gripper"
+        return
+    for wait in range(c.park_waits + 1):
+        arm, goal, out, path, tried = _plan_park(ctx, pose, scan_pts)
+        if arm is not None:
+            break
+        if wait == c.park_waits or not any("lidar" in t for t in tried):
+            raise TaskFailed("no clear place beside the table to grasp from (" + "; ".join(tried) + "; "
+                             + _nearest_obstacle(ctx, scan_pts) + ")")
+        ctx.note("BLOCKED", f"no clear way to the table: {_nearest_obstacle(ctx, scan_pts)}. Waiting "
+                            f"{c.park_wait:.0f} s for it to clear ({wait + 1}/{c.park_waits})")
+        yield from ctx.pause(c.park_wait)
+        pose, scan_pts = r.base_pose(), _lidar_points(ctx)
+    if path is not None:
         ctx.note("PATH", f"arm {arm:.2f}: {path.describe()}"
                          + ("" if ctx.edge is None else f" (base {out * 100:.0f} cm out from the edge)"))
         yield from stow_for_driving(ctx)
@@ -638,9 +671,6 @@ def park(ctx: Ctx):
             ctx.note("ARRIVED", f"{err * 100:.1f} cm, {math.degrees(err_yaw):.1f} deg from the pose")
         else:
             yield from drive_route(ctx, [], goal)
-        break
-    else:
-        raise TaskFailed("no clear place beside the table to grasp from (" + "; ".join(tried) + ")")
     yield from _face_arm(ctx)
     n = yield from fix(ctx, ctx.lock, seconds=1.0, tag="LOOK")
     ctx.ref_remembered = n < c.min_hits and ctx.spot_by != "gripper"

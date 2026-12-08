@@ -386,6 +386,22 @@ def test_no_clear_place_beside_the_table_fails_cleanly():
     assert r.velocity_drives == 0 and r.j["arm"] == 0.0
 
 
+def test_waits_for_a_person_next_to_the_base_to_step_away():
+    # robot 3061, 2026-12-08: something right beside the base blocked every way to the table (most
+    # likely someone's legs); it gave up at once. Now it waits, says where, and goes once it's clear
+    r = FakeRobot((1.4, 0.0, 0.88))
+    legs = np.array([(x, y) for x in (0.22, 0.28) for y in np.linspace(-0.4, 0.4, 12)])   # right in front
+    r.lidar = legs
+    res = Result()
+    for _ in pickup(r, PickupConfig(bottle_height=0.27), res):
+        r._step()
+        if any(n == "BLOCKED" for n, _ in res.log):
+            r.lidar = None                                                   # stepped away
+    assert res.ok, res.log
+    blocked = [s for n, s in res.log if n == "BLOCKED"]
+    assert len(blocked) == 1 and "in front" in blocked[0], blocked
+
+
 def test_parks_beside_a_table_it_maps_with_one_smooth_curve():
     """The table's edge comes from the head's map (here turned 20 deg from the robot's heading):
     the base parks alongside it, out of the table, the bottle on the arm's line."""
