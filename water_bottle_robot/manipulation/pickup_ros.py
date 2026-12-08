@@ -158,7 +158,15 @@ class RosPickupRobot(RosRobot, PickupRobot):
                                *(f"{c:.3f}" for c in (pos or (float("nan"),) * 3)),
                                s.get("n", ""), s.get("generation", ""),
                                *(((s.get("cameras") or {}).get(cam) or {}).get(k, "")
-                                 for cam in ("head", "gripper") for k in ("frame_age", "cands"))])
+                                 for cam in ("head", "gripper") for k in ("frame_age", "cands")),
+                               *self._pose_cols()])
+
+    def _pose_cols(self):
+        try:
+            x, y, yaw = self.base_pose()
+            return f"{x:.3f}", f"{y:.3f}", f"{yaw:.3f}"
+        except Exception:
+            return "", "", ""
 
     def on_map_high(self, msg):
         with self._lock:
@@ -595,7 +603,8 @@ def main(argv=None):
     log_path, log_file, log = new_log(["t", "phase", "lift", "arm", "wrist_yaw", "finger_rad", "arm_effort_pct",
                                          "gripper_effort", "head_pan", "head_tilt", "bottle_seen", "bottle_by",
                                          "bottle_x_odom", "bottle_y_odom", "bottle_z", "bottle_n", "bottle_gen",
-                                         "head_frame_age", "head_cands", "gripper_frame_age", "gripper_cands"])
+                                         "head_frame_age", "head_cands", "gripper_frame_age", "gripper_cands",
+                                         "base_x_odom", "base_y_odom", "base_yaw_odom"])
     robot = RosPickupRobot(node, args.close_pct, args.holding_pct, log, tug_sign=args.tug_sign)
     if not (args.release or args.give):
         robot.enable_localizer()

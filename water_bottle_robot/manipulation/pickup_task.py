@@ -86,8 +86,8 @@ class PickupConfig:
     reach_band: tuple = (0.22, 0.38)             # m: handoff: no base move if the grasp arm falls in here
     edge_clearance: float = 0.06                 # m: the parked base this far from the table's edge at least
     lidar_margin: float = 0.05                   # m around the base that must be free of lidar points
-    turn_speed: float = 1.0                      # rad/s (Hello Robot's own default is about this)
-    drive_speed: float = 0.30                    # m/s (the lidar checks the way first)
+    turn_speed: float = 0.6                      # rad/s. Robot 3061, 2026-12-08: at 1.0 rad/s and 0.30 m/s every
+    drive_speed: float = 0.16                    # m/s   park ended 20-35 cm off its pose (one into a table's base)
     parks: int = 4                               # re-parks allowed in all (a reach that ends up off the line)
     # reach (closed loop)
     side_tol: float = 0.01                       # m off the arm's line that we accept (before extending)
