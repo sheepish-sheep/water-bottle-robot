@@ -2,11 +2,13 @@
 """
 The whole water-bottle trip, one stage after another:
 
-  1. remember where the robot starts (map pose, from AMCL)
+  1. remember where the robot starts (map pose, from AMCL). --init X,Y,YAW: tell AMCL the robot is
+     there first (instead of '2D Pose Estimate' in RViz)
   2. PICKUP   find the bottle (on a table, or held out by a person) and grab it, ending in the
               travel pose                          -> pickup_ros --scenario table|handoff
   3. FOUNTAIN drive there with the bottle (Nav2 + our avoidance, then the finish step into the
               nook), stay --wait s (standing in for filling it), and drive back to the start
+              (--stay: stop at the fountain instead, e.g. to hand the bottle over there)
                                                    -> go_to_fountain --no-stow --wait 5 --return-to ...
   4. GIVE     (--handover) hold the bottle out; let go when the person tugs -> pickup_ros --give
 
@@ -54,6 +56,47 @@ def start_pose(timeout=15.0):
     return pose
 
 
+def set_initial_pose(pose, timeout=20.0):
+    """Tell AMCL the robot is at pose (map x, y, yaw), like '2D Pose Estimate' in RViz, and wait until
+    its estimate is within 0.3 m and 15 deg of it. Returns True when it is."""
+    import rclpy
+    from rclpy.node import Node
+    from rclpy.qos import QoSProfile, DurabilityPolicy
+    from geometry_msgs.msg import PoseWithCovarianceStamped
+    x, y, yaw = pose
+    rclpy.init()
+    node = Node("fountain_trip_init")
+    pub = node.create_publisher(PoseWithCovarianceStamped, "/initialpose", 10)
+    got = {}
+    latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+    node.create_subscription(PoseWithCovarianceStamped, "/amcl_pose", lambda m: got.update(m=m), latched)
+    msg = PoseWithCovarianceStamped()
+    msg.header.frame_id = "map"
+    msg.pose.pose.position.x, msg.pose.pose.position.y = x, y
+    msg.pose.pose.orientation.z, msg.pose.pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
+    cov = [0.0] * 36
+    cov[0] = cov[7] = 0.05 ** 2 * 4          # (10 cm)^2: we know the spot well
+    cov[35] = math.radians(5) ** 2 * 4       # (10 deg)^2
+    msg.pose.covariance = cov
+    end, ok, sent = time.monotonic() + timeout, False, 0.0
+    while time.monotonic() < end and not ok:
+        if time.monotonic() - sent > 2.0:     # resend until AMCL answers (it may not be subscribed yet)
+            msg.header.stamp = node.get_clock().now().to_msg()
+            pub.publish(msg)
+            sent = time.monotonic()
+            got.pop("m", None)
+        rclpy.spin_once(node, timeout_sec=0.1)
+        m = got.get("m")
+        if m is not None:
+            p, q = m.pose.pose.position, m.pose.pose.orientation
+            myaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+            dyaw = abs(math.atan2(math.sin(myaw - yaw), math.cos(myaw - yaw)))
+            ok = math.hypot(p.x - x, p.y - y) < 0.3 and dyaw < math.radians(15)
+    node.destroy_node()
+    rclpy.shutdown()
+    return ok
+
+
 def commands(args, start):
     """The stages: (name, what moves, command)."""
     pick = ["ros2", "run", "water_bottle_robot", "pickup_ros", "--scenario", args.scenario,
@@ -66,8 +109,9 @@ def commands(args, start):
         pick += ["--bottle", args.bottle]
     go = ["ros2", "run", "water_bottle_robot", "go_to_fountain", "--localize", "none", "--no-stow",
           "--max-v", str(args.max_v), "--finish", args.finish, "--wait", str(args.wait),
-          "--return-to=" + ",".join(f"{v:.3f}" for v in start),    # '=': a negative x isn't read as an option
           "--controller", args.controller]
+    if not args.stay:
+        go.append("--return-to=" + ",".join(f"{v:.3f}" for v in start))   # '=': a negative x isn't read as an option
     give = ["ros2", "run", "water_bottle_robot", "pickup_ros", "--give",
             "--handover-timeout", str(args.handover_timeout)]
     if args.yes:
@@ -75,7 +119,8 @@ def commands(args, start):
         go.append("--yes")
         give.append("--yes")
     stages = [("PICKUP", "the head looks around, the base turns and drives a little, the arm reaches out", pick),
-              ("FOUNTAIN", "drives to the fountain with the bottle, waits, drives back to the start", go)]
+              ("FOUNTAIN", "drives to the fountain with the bottle, waits" +
+               ("" if args.stay else ", drives back to the start"), go)]
     if args.handover:
         stages.append(("GIVE", "the arm holds the bottle out to the robot's RIGHT", give))
     return stages
@@ -100,14 +145,32 @@ def main():
     ap.add_argument("--from", dest="start_stage", choices=["pickup", "fountain", "give"], default="pickup",
                     help="skip the stages before this one (e.g. the robot already holds the bottle)")
     ap.add_argument("--start", metavar="X,Y,YAW", help="the pose to return to (default: where the robot is now)")
+    ap.add_argument("--init", metavar="X,Y,YAW",
+                    help="the robot's pose on the map now (m, m, deg): set AMCL there before the trip, "
+                         "instead of '2D Pose Estimate' in RViz")
+    ap.add_argument("--stay", action="store_true",
+                    help="stop at the fountain instead of driving back to the start (the hand-over is then there)")
     ap.add_argument("--yes", action="store_true", help="don't ask before each stage")
     ap.add_argument("--dry-run", action="store_true", help="print the stages' commands, run nothing")
     args = ap.parse_args()
 
+    if args.init and not args.dry_run:
+        try:
+            ix, iy, iyaw = (float(v) for v in args.init.split(","))
+        except ValueError:
+            sys.exit(f"--init needs X,Y,YAW (map m, m, deg), not {args.init!r}")
+        print(f"Setting the robot's map pose to ({ix:.2f}, {iy:.2f}) facing {iyaw:.0f} deg ...")
+        if not set_initial_pose((ix, iy, math.radians(iyaw))):
+            sys.exit("AMCL didn't take the pose (no /amcl_pose near it within 20 s). Is the navigation launch running?")
+        time.sleep(1.0)                      # let the map -> odom transform catch up
+        print("AMCL is localized there.")
     if args.start:
         start = tuple(float(v) for v in args.start.split(","))
     elif args.dry_run:
         start = (0.0, 0.0, 0.0)
+        if args.init:
+            ix, iy, iyaw = (float(v) for v in args.init.split(","))
+            start = (ix, iy, math.radians(iyaw))
     else:
         start = start_pose()
         if start is None:
